@@ -376,12 +376,29 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
         health = health.with_ingestion(control.clone());
     }
     let health = Arc::new(health);
-    // A warm start's standing projection is valid and readable from the first
-    // request, but its phase says live only once its runners tail its roots
-    // (`drive_live_runners`). Until then it is taking its inventory, and a
-    // line appended meanwhile waits for that: said any earlier, live told a
-    // reader that appended one, or that had just enrolled a runtime, that
-    // nothing more was coming. The phase stays discovering until then.
+    if warm_live {
+        // The standing canonical projection is already valid and readable.
+        // Offline catch-up is live maintenance, not another cold backfill, so
+        // returning users must never see their room veiled as stale.
+        //
+        // Consent this projection has never honoured is the exception: the
+        // runtime it names has still to be found and read. Saying live before
+        // that tells a reader who just asked for it that nothing is coming,
+        // and a host that polls a finished index slowly would not look again
+        // for a long while. The phase stays discovering until the warm serve
+        // has taken its inventory and says what it owes.
+        let unread = match &enrollment {
+            Some(enrollment) => {
+                let persisted = rosetta_store::queries::all_runtimes(store.conn())
+                    .map_err(|error| format!("reading enrolled runtimes: {error:?}"))?;
+                crate::enroll::names_unread_consent(enrollment, &adapters, &flags.home, &persisted)
+            }
+            None => false,
+        };
+        if !unread {
+            health.ingest_live();
+        }
+    }
     let hub = Arc::new(Hub::new(HubConfig::default(), now_ms() as u64));
     hub.set_hide_pending(fresh_fast);
     let consent = Arc::new(ConsentGate::new());
@@ -1934,8 +1951,6 @@ fn drive_live_runners(
 ) -> Result<u64, String> {
     store.observe_meta_effects();
     store.observe_effects();
-    // The runners own ingest from here, each tailing its root from its
-    // catch-up on: this, and nothing before it, says live.
     health.ingest_live();
     let mut absorbed = absorb_effects(store, hub)? as u64;
 

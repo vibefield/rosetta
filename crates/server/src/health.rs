@@ -237,8 +237,8 @@ impl DaemonHealth {
 
     /// Call after every active runtime's bounded metadata is public. Record
     /// that first boundary once, independently of the phase: a fresh start
-    /// may already be streaming, and a warm start says live only after it,
-    /// once its runners tail. Metadata-audit mode deliberately remains here.
+    /// may already be streaming, and a warm start stays live throughout its
+    /// inventory catch-up. Metadata-audit mode deliberately remains here.
     /// Neither later phases nor repeated observations move the stamp.
     pub fn ingest_metadata_ready(&self, now_ms: Ms) {
         let mut ingest = self.ingest.lock().expect("ingest state poisoned");

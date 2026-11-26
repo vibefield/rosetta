@@ -127,12 +127,13 @@ fn add_conversations(bench: &Bench, count: usize) {
     }
 }
 
-/// A warm start serves its standing rows at once, but says `live` only once
-/// its runners tail its roots: never while it is still taking its
-/// inventory, whose end the metadata stamp marks. Said any earlier, a reader
-/// told `live` that appends a line waits as long as the inventory takes.
+/// A warm start's standing projection is whole and readable, so its phase is
+/// `live` from its first answer and stays so through its inventory: a
+/// returning reader's lists are never veiled as if a first import were
+/// running. A host reads `discovering` with no metadata stamp as exactly
+/// that. The stamp still marks the end of the inventory.
 #[test]
-fn a_warm_start_says_live_only_once_its_inventory_is_taken() {
+fn a_warm_start_is_live_from_its_first_answer_through_its_inventory() {
     let bench = Bench::new();
     add_conversations(&bench, 1_500);
     assert_success(&bench.serve_once(&[]));
@@ -146,24 +147,21 @@ fn a_warm_start_says_live_only_once_its_inventory_is_taken() {
         "the standing rows answer at once: {sessions}"
     );
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut phases: Vec<String> = Vec::new();
+    let mut answers = 0_usize;
     loop {
         let status = http_get(&origin, "/api/status");
         let ingest = &status["daemon"]["ingest"];
-        let phase = ingest["phase"].as_str().unwrap_or_default().to_owned();
-        if phases.last() != Some(&phase) {
-            phases.push(phase.clone());
-        }
-        if phase == "live" {
-            assert!(
-                ingest["metadata_ready_at"].is_i64(),
-                "live before the inventory was taken (phases {phases:?}): {status}"
-            );
+        answers += 1;
+        assert_eq!(
+            ingest["phase"], "live",
+            "answer {answers} of a warm start is not live: {status}"
+        );
+        if ingest["metadata_ready_at"].is_i64() {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "never live (phases {phases:?}): {status}"
+            "the inventory never ended: {status}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
