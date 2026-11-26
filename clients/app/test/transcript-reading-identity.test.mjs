@@ -427,3 +427,26 @@ describe("a closed run", () => {
     }
   });
 });
+
+/* ── a reading block's identity ───────────────────────────────────────── */
+
+describe("a reading block's identity", () => {
+  it("is kept by every block but the last when one row arrives at the end", () => {
+    // 65 turns: two sittings, either side of the pause before the fiftieth.
+    const rows = conversation(520);
+    const before = readingOf(rows);
+    assert.equal(before.length, 2);
+    const at = rows.at(-1);
+    const prompt = entry({ type: "user", text: inline("And the next step."), attachments: [] },
+      { timeline_id: "r521", ordinal: 521, at: at.at + 1000, group: { id: "u-next", kind: "user_turn", derivation: "native" } });
+    const after = readingOf([...rows, prompt], before);
+    const old = blocksOf(before);
+    const next = blocksOf(after);
+    assert.equal(next.length, old.length + 1, "the prompt is one new block");
+    const same = next.slice(0, -1).filter((block, index) => block === old[index]).length;
+    console.log(`identity: ${same} of ${old.length} blocks are the same object after one arriving prompt`);
+    assert.equal(same, old.length, "every block but the last is the previous object");
+    assert.equal(after.slice(0, -1).every((sitting, index) => sitting === before[index]), true,
+      "every sitting but the last is the previous object");
+  });
+});

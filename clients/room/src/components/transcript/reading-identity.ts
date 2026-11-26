@@ -1,8 +1,73 @@
 import type { TimelineEntry } from "@vibefield/rosetta-protocol";
-import type { ReadingSitting } from "./activity-plan";
-import { activityRowKey } from "./activity-plan";
+import type { ReadingBlock, ReadingSitting } from "./activity-plan";
+import { activityRowKey, activityRows } from "./activity-plan";
 
 type Identity = { readonly key: string; readonly rows: readonly TimelineEntry[] };
+
+/** Every row a reading block draws, in order. */
+export function readingBlockRows(block: ReadingBlock): readonly TimelineEntry[] {
+  switch (block.kind) {
+    case "prompt": return block.prompts.flatMap(prompt => prompt.rows);
+    case "reply": return [block.segment.row];
+    case "activity": return block.rows;
+    case "request": return activityRows(block.item);
+    case "gap":
+    case "watermark": return [];
+  }
+}
+
+/** A derived value past this depth is never called equal: the document is
+ * plain data a few levels deep, and a cycle must not recurse forever. */
+const MAX_DEPTH = 48;
+
+/** Structural equality over the document's plain data: arrays, maps and sets
+ * in order, own keys of plain objects, and identity for everything else. A
+ * row that is the same object is equal without being read. */
+export function sameValue(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null || depth > MAX_DEPTH) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let index = 0; index < a.length; index += 1) if (!sameValue(a[index], b[index], depth + 1)) return false;
+    return true;
+  }
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) return false;
+    const right = b.entries();
+    for (const [key, value] of a) {
+      const next = right.next().value as [unknown, unknown];
+      if (!Object.is(key, next[0]) || !sameValue(value, next[1], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (a instanceof Set || b instanceof Set) {
+    if (!(a instanceof Set) || !(b instanceof Set) || a.size !== b.size) return false;
+    const right = b.values();
+    for (const value of a) if (!sameValue(value, right.next().value, depth + 1)) return false;
+    return true;
+  }
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!sameValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1)) return false;
+  }
+  return true;
+}
+
+function sameRows(a: readonly TimelineEntry[], b: readonly TimelineEntry[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) if (a[index] !== b[index]) return false;
+  return true;
+}
+
+/** The same rows, as the same objects in the same order, and every other
+ * field equal: the block draws exactly what it drew. */
+function sameBlock(previous: ReadingBlock, next: ReadingBlock): boolean {
+  return previous.kind === next.kind && previous.key === next.key
+    && sameRows(readingBlockRows(previous), readingBlockRows(next)) && sameValue(previous, next);
+}
 
 /** Prefer the largest surviving overlap, with one owner per old key. Inserting
  * older rows must not remount an existing sitting, fold, or attachment rail.
@@ -36,17 +101,35 @@ function retainedKeys(previous: readonly Identity[], next: readonly Identity[]):
   });
 }
 
+/** Keys survive as before; beyond that, a block whose rows did not change is
+ * handed back as the PREVIOUS object, and a sitting whose blocks all came back
+ * is the previous sitting. A memoised view of either then skips its render, so
+ * one arriving row costs the blocks it changed and not the document. */
 export function retainReadingIdentity(previous: readonly ReadingSitting[], next: readonly ReadingSitting[]): ReadingSitting[] {
-  const sittingKeys = retainedKeys(previous.map(x => ({ ...x.sitting, key: x.renderKey ?? x.sitting.key })), next.map(x => x.sitting));
+  const renderKeyOf = (entry: ReadingSitting) => entry.renderKey ?? entry.sitting.key;
+  const previousByKey = new Map(previous.map(entry => [renderKeyOf(entry), entry]));
+  const sittingKeys = retainedKeys(previous.map(entry => ({ key: renderKeyOf(entry), rows: entry.sitting.rows })),
+    next.map(entry => entry.sitting));
   return next.map(({ sitting, blocks }, index) => {
-    const old = previous.find(x => (x.renderKey ?? x.sitting.key) === sittingKeys[index]);
+    const renderKey = sittingKeys[index]!;
+    const old = previousByKey.get(renderKey);
     const groups = blocks.filter(block => block.kind === "activity");
     const keys = retainedKeys(old?.blocks.filter(block => block.kind === "activity") ?? [], groups);
+    const oldByKey = new Map((old?.blocks ?? []).map(block => [block.key, block]));
     let groupIndex = 0;
-    return {
-      sitting,
-      renderKey: sittingKeys[index]!,
-      blocks: blocks.map(block => block.kind === "activity" ? { ...block, key: keys[groupIndex++]! } : block),
-    };
+    let unchanged = old !== undefined && old.renderKey === renderKey && old.blocks.length === blocks.length;
+    const kept = blocks.map((block, at) => {
+      let keyed: ReadingBlock = block;
+      if (block.kind === "activity") {
+        const key = keys[groupIndex++]!;
+        if (key !== block.key) keyed = { ...block, key };
+      }
+      const prior = oldByKey.get(keyed.key);
+      const result = prior !== undefined && sameBlock(prior, keyed) ? prior : keyed;
+      if (unchanged && old!.blocks[at] !== result) unchanged = false;
+      return result;
+    });
+    if (unchanged && sameValue(old!.sitting, sitting)) return old!;
+    return { sitting, renderKey, blocks: kept };
   });
 }
