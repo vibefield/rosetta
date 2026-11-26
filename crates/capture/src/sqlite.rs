@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use rusqlite::OpenFlags;
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::types::ValueRef;
-use serde_json::{Map, Value};
 
 use crate::{CaptureError, io_error};
+
+mod rows;
 
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
@@ -193,70 +193,13 @@ impl DbSnapshot {
     /// name. Blobs become `{"$base64": "..."}`; everything else maps to its
     /// natural JSON type. Serialization is deterministic: serde_json orders
     /// object keys, so identical rows always produce identical bytes — the
-    /// property the per-session revision hash depends on.
+    /// property the per-session revision hash depends on. Every database
+    /// read serializes through `rows`, so the bytes never depend on the read.
     pub fn query_rows(&self, sql: &str, bind: Option<&str>) -> Result<Vec<String>, CaptureError> {
-        let mut stmt = self
-            .conn
-            .prepare(sql)
-            .map_err(|error| CaptureError::InvalidConfig(format!("preparing query: {error}")))?;
-        let column_names: Vec<String> = stmt
-            .column_names()
-            .iter()
-            .map(|name| name.to_string())
-            .collect();
-        let mut rows = match bind {
-            Some(value) => stmt.query(rusqlite::params![value]),
-            None => stmt.query([]),
-        }
-        .map_err(|error| CaptureError::InvalidConfig(format!("running query: {error}")))?;
-
-        let mut out = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|error| CaptureError::InvalidConfig(format!("reading row: {error}")))?
-        {
-            let mut object = Map::with_capacity(column_names.len());
-            for (index, name) in column_names.iter().enumerate() {
-                let value = match row.get_ref(index).map_err(|error| {
-                    CaptureError::InvalidConfig(format!("reading column {name}: {error}"))
-                })? {
-                    ValueRef::Null => Value::Null,
-                    ValueRef::Integer(value) => Value::from(value),
-                    ValueRef::Real(value) => Value::from(value),
-                    ValueRef::Text(text) => Value::from(String::from_utf8_lossy(text).into_owned()),
-                    ValueRef::Blob(bytes) => {
-                        let mut object = Map::with_capacity(1);
-                        object.insert("$base64".to_string(), Value::from(base64(bytes)));
-                        Value::Object(object)
-                    }
-                };
-                object.insert(name.clone(), value);
-            }
-            out.push(Value::Object(object).to_string());
-        }
-        Ok(out)
+        rows::prepare(&self.conn, sql)
+            .and_then(|mut stmt| rows::collect(&mut stmt, bind))
+            .map_err(rows::RowsError::into_capture)
     }
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for at in 0..4 {
-            if at <= chunk.len() {
-                out.push(ALPHABET[((n >> (18 - 6 * at)) & 0x3F) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
