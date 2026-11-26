@@ -302,6 +302,113 @@ fn a_stopped_skim_reads_no_further_and_applies_nothing() {
     assert!(sessions(&store) > 0);
 }
 
+/// Every session and project row, as text, in id order.
+fn metadata_rows(store: &Store) -> Vec<String> {
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT * FROM session ORDER BY id",
+        "SELECT * FROM project ORDER BY id",
+    ] {
+        let mut statement = store.conn().prepare(sql).unwrap();
+        let columns = statement.column_count();
+        let mut query = statement.query([]).unwrap();
+        while let Some(row) = query.next().unwrap() {
+            let values: Vec<rusqlite::types::Value> =
+                (0..columns).map(|index| row.get(index).unwrap()).collect();
+            rows.push(format!("{values:?}"));
+        }
+    }
+    rows
+}
+
+/// A re-skim of an inventory whose metadata did not move applies none of its
+/// sessions or projects: each of their upserts would leave the row as it
+/// stands, so no session reaches the metadata effects, whose mirror refresh a
+/// warm start would otherwise pay once per session. A session whose
+/// metadata moved, and a new one, are applied as before.
+#[test]
+fn a_reskim_applies_only_the_metadata_that_moved() {
+    let home = TempDir::new().unwrap();
+    let root = expand_data_root(&ClaudeCodeAdapter.layout().data_root, home.path());
+    claude_tree(&root);
+    let skim = |store: &mut Store| {
+        let discovery = discovered(&ClaudeCodeAdapter, home.path());
+        let mut runtime = discovery.runtime.clone();
+        runtime.enabled = true;
+        crate::meta::meta_ingest_inventory_into(
+            &ClaudeCodeAdapter,
+            &runtime,
+            &discovery.root,
+            store,
+            &discovery.inventory,
+            discovery.walk_truncated,
+            &IngestOptions::default(),
+            &Instrument::new(),
+            None,
+        )
+        .unwrap()
+        .0
+    };
+    let session_id = |store: &Store, native: &str| -> String {
+        store
+            .conn()
+            .query_row(
+                "SELECT id FROM session WHERE native_session_id = ?1",
+                [native],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let first = skim(&mut store);
+    assert!(first.sessions > 20, "{first:?}");
+    let standing = metadata_rows(&store);
+    store.observe_meta_effects();
+
+    let again = skim(&mut store);
+    assert_eq!(again.sessions, first.sessions);
+    let effects = store.drain_meta_effects();
+    assert!(
+        effects.sessions.is_empty() && effects.projects.is_empty(),
+        "an unchanged re-skim re-applied rows: {effects:?}"
+    );
+    assert_eq!(effects.runtimes.len(), 1, "{effects:?}");
+    assert_eq!(
+        metadata_rows(&store),
+        standing,
+        "every row stands as it was"
+    );
+
+    // s03 is retitled at its tail; s99 is new.
+    let path = root.join("projects/-w-3/s03.jsonl");
+    let mut s03 = std::fs::read_to_string(&path).unwrap();
+    s03.push_str(
+        &(serde_json::json!({"type":"custom-title","customTitle":"renamed s03","sessionId":"s03"})
+            .to_string()
+            + "\n"),
+    );
+    std::fs::write(&path, s03).unwrap();
+    write(
+        &root,
+        "projects/-w-4/s99.jsonl",
+        &(record("s99", "s99-0", serde_json::json!({})) + "\n"),
+    );
+    skim(&mut store);
+    let effects = store.drain_meta_effects();
+    let moved: std::collections::BTreeSet<String> =
+        [session_id(&store, "s03"), session_id(&store, "s99")].into();
+    assert_eq!(effects.sessions, moved, "{effects:?}");
+    let title: String = store
+        .conn()
+        .query_row(
+            "SELECT title FROM session WHERE native_session_id = 's03'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(title, "renamed s03");
+}
+
 #[test]
 fn the_first_failing_source_in_inventory_order_fails_the_pass() {
     let home = TempDir::new().unwrap();

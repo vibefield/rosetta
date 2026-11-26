@@ -176,6 +176,9 @@ pub fn meta_ingest_into(
 /// [`PipelineError::Cancelled`], before anything is journaled or applied: a
 /// daemon taking an inventory, at a warm start or a live admission, stops
 /// without first reading the rest of the runtime.
+///
+/// The whole batch is journaled; a live projection is then sent only the
+/// upserts that change one of its rows (`Store::retain_changing_metadata`).
 #[allow(clippy::too_many_arguments)]
 pub fn meta_ingest_inventory_into(
     adapter: &dyn AgentAdapter,
@@ -188,7 +191,7 @@ pub fn meta_ingest_inventory_into(
     instrument: &Instrument,
     ledger: Option<&mut rosetta_capture::Ledger>,
 ) -> Result<(MetaReport, Vec<SessionFile>), PipelineError> {
-    let (mut report, files, ops) = plan_inventory(
+    let (mut report, files, mut ops) = plan_inventory(
         adapter,
         runtime,
         root,
@@ -228,6 +231,12 @@ pub fn meta_ingest_inventory_into(
             Ok(())
         })?;
     }
+    // The ledger keeps the whole batch: a rebuild replays it onto nothing.
+    // This projection needs only the upserts that change one of its rows. A
+    // re-skim over a runtime it already holds otherwise rewrites every
+    // session and project, and the mirror then refreshes each session, which
+    // at a warm start is most of the time before a new line is readable.
+    store.retain_changing_metadata(&runtime.id, &mut ops)?;
     report.stats = instrument.apply(
         store,
         &Batch {

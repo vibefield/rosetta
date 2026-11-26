@@ -808,6 +808,22 @@ impl Store {
         self.mode == StoreMode::Bulk
     }
 
+    /// Leave out of a re-skim's metadata batch every session and project
+    /// upsert that would leave its row exactly as it stands, and return how
+    /// many ops were left out (`apply::metadata`). Only a live projection
+    /// that keeps no planned batches is judged; any other store keeps the
+    /// batch whole, since its batches are also replayed into other stores.
+    pub fn retain_changing_metadata(
+        &self,
+        runtime_id: &str,
+        ops: &mut Vec<rosetta_core::IngestOp>,
+    ) -> Result<usize, StoreError> {
+        if self.mode != StoreMode::Live || self.planned_batches.is_some() {
+            return Ok(0);
+        }
+        apply::retain_changing_metadata(&self.conn, runtime_id, ops)
+    }
+
     /// Admit final ordinals supplied by a closed cold planner. Call this
     /// before applying any source batch; live and progressive writers must
     /// continue deriving order from committed state.
