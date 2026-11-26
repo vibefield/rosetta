@@ -5,13 +5,14 @@
 // + `FileSource` pair the worktree supplies, so thumbnails and inline image
 // markers open the established image view instead of navigating the page.
 // Addresses come from the host's asset source; bytes ride the reading
-// session's client.
+// session's client. Both are read from the parts' own context, which the room
+// provides and a view with no room around it provides alone.
 
 import { useMemo } from "react";
 import type { AssetRef } from "@vibefield/rosetta-protocol";
 import type { AttachmentFact } from "../../lib/transcript";
 import type { AssetSource, AssetUrl } from "../../ports";
-import { useReadingSession, useRoom } from "../../room-context";
+import { useParts, useReadingSession } from "../../parts-context";
 import { resolveKind } from "../file-viewer";
 import type { FileHandle, FileSource } from "../file-viewer";
 import type { ImageResource } from "../file-viewer/types";
@@ -133,7 +134,7 @@ export function createAttachmentReader(assets: AssetSource, readAsset: AssetRead
 /** The attachment reader for the document being read here: the host's
  * addresses, and bytes through the reading session's client. */
 export function useAttachmentReader(): AttachmentReader {
-  const { assets, sessions } = useRoom();
+  const { assets, sessions } = useParts();
   const sessionId = useReadingSession();
   return useMemo(() => createAttachmentReader(assets, (asset, signal) => {
     if (sessionId === null) return Promise.reject(new Error("No session is open to read that attachment"));

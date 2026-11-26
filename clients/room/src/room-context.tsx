@@ -1,8 +1,12 @@
 // The ports, as the room's parts read them. `HistoryRoom` provides them; a
-// harness that mounts one column on its own wraps it in `RoomProvider`.
-import { createContext, useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
+// harness that mounts one column on its own wraps it in `RoomProvider`. The
+// room also provides the transcript's shared parts their own context
+// (`PartsContext`) from the same values, so a part that reads only that one
+// draws the same here as under a view with no room around it.
+import { createContext, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import type { AssetSource, CatalogPort, HostPort, RoomPorts } from "./ports";
+import { PartsContext } from "./parts-context";
 import { createSessionLeases } from "./lib/session-leases";
 import type { SessionLeases } from "./lib/session-leases";
 import { createFaviconStore } from "./lib/transcript/favicons";
@@ -119,7 +123,12 @@ export function RoomProvider({
     }),
     [catalog, sessions, assets, ingestion, host, initialSummaryTab, favicons, portalContainer, overlays, storage, tints, fold],
   );
-  return <RoomContext.Provider value={room}>{children}</RoomContext.Provider>;
+  const parts = useMemo<PartsContext>(() => ({ assets, sessions, host, storage }), [assets, sessions, host, storage]);
+  return (
+    <RoomContext.Provider value={room}>
+      <PartsContext.Provider value={parts}>{children}</PartsContext.Provider>
+    </RoomContext.Provider>
+  );
 }
 
 export function useRoom(): Room {
@@ -143,29 +152,12 @@ export function useRoomOverlayOpen(): boolean {
   return useSyncExternalStore(overlays.subscribe, () => overlays.count() > 0, () => false);
 }
 
-/** The room's one way to put words on the system clipboard: the host's copy
- * door when it has one, else the page's own clipboard. It rejects when either
- * refuses, and the part that asked says so in its receipt. A part mounted
- * outside any room (a harness) writes the page's clipboard. */
-export function useCopyText(): (text: string) => Promise<void> {
-  const host = useContext(RoomContext)?.host ?? null;
-  return useCallback(
-    (text: string) =>
-      host?.copyText !== undefined ? host.copyText(text) : navigator.clipboard.writeText(text),
-    [host],
-  );
-}
+// The room's one way to put words on the system clipboard, and the session
+// being read here, live beside the parts that read them; the room's own parts
+// keep importing them from here.
+export { ReadingSessionProvider, useCopyText, useReadingSession } from "./parts-context";
 
 /** Where the room portals its dialogs: the host's container, or the body. */
 export function useRoomPortal(): HTMLElement | undefined {
   return useContext(RoomContext)?.portalContainer ?? undefined;
-}
-
-/** The session whose document is being read here. Reads that name no session
- * of their own — a stored text member, an attachment's bytes — ride its client. */
-const ReadingSessionContext = createContext<string | null>(null);
-export const ReadingSessionProvider = ReadingSessionContext.Provider;
-
-export function useReadingSession(): string | null {
-  return useContext(ReadingSessionContext);
 }

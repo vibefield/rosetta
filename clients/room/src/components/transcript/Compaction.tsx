@@ -1,14 +1,18 @@
 // §03 G — generated continuation context belongs to the system marker.
+//
+// The marker and its body read the parts' own context, never the room's: the
+// body is drawn by History's reader and by a view with no room around it.
 import { useEffect, useState } from "react";
 import type { CanonicalText } from "@vibefield/rosetta-protocol";
-import { useCopyText, useReadingSession, useRoom } from "../../room-context";
+import { useCopyText, useParts, useReadingSession } from "../../parts-context";
 import { MessagePreview } from "./MessagePreview";
 import { LineChevron } from "./glyphs";
 import { useRowDisclosure } from "./disclosure-state";
 
 /** Loaded only on disclosure. Oversized summaries are content-addressed;
- * their preview must never be presented or copied as the complete recap. */
-function SummaryBody({
+ * their preview must never be presented or copied as the complete recap. A
+ * stored summary is read through the reading session's client. */
+export function SummaryBody({
   canonical,
   messageKey,
   matched,
@@ -21,7 +25,7 @@ function SummaryBody({
 }) {
   const [loaded, setLoaded] = useState<{ text: string | null; error: string | null } | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const { sessions } = useRoom();
+  const { sessions } = useParts();
   const copy = useCopyText();
   const readingSession = useReadingSession();
   useEffect(() => {

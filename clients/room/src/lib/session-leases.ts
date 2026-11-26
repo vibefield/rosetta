@@ -2,38 +2,46 @@
 // parts of the room read it, and one close when the last of them lets go. A
 // host whose port mints a credential per open therefore mints one per session
 // the reader is actually looking at, not one per component.
-import type { SessionClient, SessionPort } from "../ports";
+//
+// The leases are generic over the client they hand out: the room leases its
+// whole `SessionClient`; the transcript's shared parts lease only the reads
+// they make (`PartsClient`), so a view with no room around it hands them a
+// port of its own.
+import type { SessionClient } from "../ports";
 
-export interface SessionLease {
+export interface SessionLease<C = SessionClient> {
   /** The client, once the port has answered; null while it opens. */
-  readonly client: SessionClient | null;
+  readonly client: C | null;
   /** Settles with the client, or rejects with the port's refusal. */
-  readonly ready: Promise<SessionClient>;
+  readonly ready: Promise<C>;
   /** Give the session back. Idempotent; the last holder's release closes it. */
   release(): void;
 }
 
-export interface SessionLeases {
-  acquire(sessionId: string): SessionLease;
+export interface SessionLeases<C = SessionClient> {
+  acquire(sessionId: string): SessionLease<C>;
   /** One read through a session's client, held only for the read. */
-  run<T>(sessionId: string, read: (client: SessionClient) => Promise<T>): Promise<T>;
+  run<T>(sessionId: string, read: (client: C) => Promise<T>): Promise<T>;
 }
 
-interface OpenSession {
+interface OpenSession<C> {
   holders: number;
-  client: SessionClient | null;
-  readonly ready: Promise<SessionClient>;
+  client: C | null;
+  readonly ready: Promise<C>;
 }
 
 function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
   return typeof (value as { then?: unknown } | null)?.then === "function";
 }
 
-export function createSessionLeases(port: SessionPort): SessionLeases {
-  const open = new Map<string, OpenSession>();
+export function createSessionLeases<C>(port: {
+  open(sessionId: string): C | PromiseLike<C>;
+  close(sessionId: string): void;
+}): SessionLeases<C> {
+  const open = new Map<string, OpenSession<C>>();
 
-  function openSession(sessionId: string): OpenSession {
-    let answered: SessionClient | PromiseLike<SessionClient>;
+  function openSession(sessionId: string): OpenSession<C> {
+    let answered: C | PromiseLike<C>;
     try {
       answered = port.open(sessionId);
     } catch (error) {
@@ -42,7 +50,7 @@ export function createSessionLeases(port: SessionPort): SessionLeases {
     if (!isPromiseLike(answered)) {
       return { holders: 0, client: answered, ready: Promise.resolve(answered) };
     }
-    const session: OpenSession = { holders: 0, client: null, ready: Promise.resolve(answered) };
+    const session: OpenSession<C> = { holders: 0, client: null, ready: Promise.resolve(answered) };
     session.ready.then(
       (client) => {
         session.client = client;
@@ -53,7 +61,7 @@ export function createSessionLeases(port: SessionPort): SessionLeases {
     return session;
   }
 
-  function acquire(sessionId: string): SessionLease {
+  function acquire(sessionId: string): SessionLease<C> {
     let session = open.get(sessionId);
     if (session === undefined) {
       session = openSession(sessionId);
@@ -79,7 +87,7 @@ export function createSessionLeases(port: SessionPort): SessionLeases {
     };
   }
 
-  async function run<T>(sessionId: string, read: (client: SessionClient) => Promise<T>): Promise<T> {
+  async function run<T>(sessionId: string, read: (client: C) => Promise<T>): Promise<T> {
     const lease = acquire(sessionId);
     try {
       return await read(lease.client ?? (await lease.ready));

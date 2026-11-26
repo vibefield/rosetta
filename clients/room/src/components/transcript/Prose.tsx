@@ -19,7 +19,7 @@ import { parseMarkdown } from "../file-viewer/markdown";
 import type { Block } from "../file-viewer/markdown";
 import { MarkdownBlocks } from "../file-viewer/markdown/render";
 import { highlight, languageFor, PLAIN_TEXT } from "../file-viewer/syntax";
-import { useCopyText } from "../../room-context";
+import { useCopyText } from "../../parts-context";
 import { markTerms, useMatchTerms } from "./reader-context";
 
 /** The hover acts. Today the room has exactly one honest act on a segment —
