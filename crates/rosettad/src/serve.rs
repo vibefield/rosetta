@@ -1731,27 +1731,68 @@ fn run_warm_live_serve(
     let mut runners = Vec::new();
     let mut metadata_complete = true;
     let mut first_readings = BTreeSet::new();
+
+    // THE FIRST TAIL. Every runtime's inventory reads the head and tail of
+    // every file it has, which on a large history is most of a restart. A
+    // line appended while the daemon was down to a session the projection
+    // already holds needs none of that: each runtime's runner is built from
+    // its known sources and caught up on them first, and its rows are
+    // published, before any runtime's inventory starts.
+    let mut early_published = 0;
+    let mut tailing = Vec::new();
     for target in consented_targets(targets, consented) {
-        let adapter = target.adapter;
-        let name = target.name();
         if !target.active() {
             eprintln!(
-                "{name}: enrolled data root is unavailable; standing canonical data remains public"
+                "{}: enrolled data root is unavailable; standing canonical data remains public",
+                target.name()
             );
             continue;
         }
         if stop.load(Ordering::SeqCst) {
+            return Ok((store, 0));
+        }
+        let started = Instant::now();
+        let before = instrument.snapshot();
+        let tailed = warm_tail(
+            target,
+            opts,
+            live,
+            instrument,
+            &mut store,
+            public_ledgers,
+            hub,
+            &wake,
+            stop,
+        )?;
+        let Some(runner) = tailed.filter(|_| !stop.load(Ordering::SeqCst)) else {
+            return Ok((store, 0));
+        };
+        early_published += absorb_effects(&mut store, hub)? as u64;
+        search_worker.wake();
+        if flags.json && flags.profile {
+            crate::bench::emit_command_stage_profile(
+                "serve",
+                "warm-tail",
+                Some(target.kind()),
+                started,
+                &before,
+                instrument,
+            );
+        }
+        tailing.push((target, runner));
+    }
+
+    // THE INVENTORY, per runtime as before, into the runner that tailed it.
+    for (target, mut runner) in tailing {
+        let adapter = target.adapter;
+        let name = target.name();
+        if stop.load(Ordering::SeqCst) {
             metadata_complete = false;
             break;
         }
-
-        // Watch before the bounded current inventory is skimmed. The forced
-        // catch-up below then combines queued hints with cursor-relative stat
-        // evidence, closing both the offline and scan/watch races.
-        let watcher = NotifyEvents::watch_with_wake(&target.root, &wake)
-            .map_err(|error| error.to_string())?;
+        let started = Instant::now();
+        let before = instrument.snapshot();
         let runtime = target.enabled_runtime();
-        let mut ledger = open_runtime_ledger(public_ledgers, &runtime)?;
         let (meta, roster) = match meta_ingest_inventory_into(
             adapter,
             &runtime,
@@ -1761,7 +1802,7 @@ fn run_warm_live_serve(
             target.census.walk_truncated,
             opts,
             instrument,
-            Some(&mut ledger),
+            runner.ledger_mut(),
         ) {
             Ok(result) => result,
             Err(PipelineError::Cancelled) if stop.load(Ordering::SeqCst) => return Ok((store, 0)),
@@ -1797,17 +1838,17 @@ fn run_warm_live_serve(
         } else {
             health.ingest_done(&runtime.id, 0, 0);
         }
-        let runner = LiveRunner::resume_from_roster(
-            adapter,
-            runtime,
-            target.root.clone(),
-            Box::new(watcher),
-            roster,
-            opts.clone(),
-            live.clone(),
-            Some(ledger),
-        )
-        .with_admission_sources(meta.admission_sources);
+        runner.take_inventory(roster, meta.admission_sources);
+        if flags.json && flags.profile {
+            crate::bench::emit_command_stage_profile(
+                "serve",
+                "warm-skim",
+                Some(target.kind()),
+                started,
+                &before,
+                instrument,
+            );
+        }
         runners.push((target.identity(), runner));
     }
 
@@ -1818,7 +1859,7 @@ fn run_warm_live_serve(
     if stop.load(Ordering::SeqCst) {
         return Ok((store, 0));
     }
-    let metadata_absorbed = absorb_effects(&mut store, hub)? as u64;
+    let metadata_absorbed = early_published + absorb_effects(&mut store, hub)? as u64;
     if metadata_complete {
         health.ingest_metadata_ready(now_ms());
     }
@@ -1905,6 +1946,62 @@ fn run_warm_live_serve(
         stop,
     )?;
     Ok((store, metadata_absorbed + first_absorbed + absorbed))
+}
+
+/// One runtime's first tail at a warm start, before any inventory: arm its
+/// watcher, open its ledger, build its runner from the sources the projection
+/// already holds (one store read, the census discovery took) and catch those
+/// up. The rows are committed; the caller publishes them. `None` when a stop
+/// arrived.
+#[allow(clippy::too_many_arguments)]
+fn warm_tail(
+    target: &RuntimeTarget,
+    opts: &IngestOptions,
+    live: &LiveOptions,
+    instrument: &Instrument,
+    store: &mut Store,
+    public_ledgers: &Path,
+    hub: &Hub,
+    wake: &SourceWake,
+    stop: &AtomicBool,
+) -> Result<Option<LiveRunner<'static>>, String> {
+    let name = target.name();
+    // Watch before anything is tailed or skimmed: both passes are scans after
+    // the watch. The forced catch-up after the inventory combines queued
+    // hints with cursor-relative stat evidence, closing the offline and
+    // scan/watch races for whatever the first tail leaves.
+    let watcher =
+        NotifyEvents::watch_with_wake(&target.root, wake).map_err(|error| error.to_string())?;
+    let runtime = target.enabled_runtime();
+    let ledger = open_runtime_ledger(public_ledgers, &runtime)?;
+    let known = instrument
+        .time(Metric::LivePollCheckpointNanos, || {
+            queries::known_sources(store.conn(), &runtime.id, None)
+        })
+        .map_err(|error| format!("{name} known sources: {error:?}"))?;
+    let mut runner = match LiveRunner::from_known_sources(
+        target.adapter,
+        runtime,
+        target.root.clone(),
+        Box::new(watcher),
+        known,
+        &target.census.inventory,
+        opts.clone(),
+        live.clone(),
+        Some(ledger),
+        instrument,
+    ) {
+        Ok(runner) => runner,
+        Err(PipelineError::Cancelled) if stop.load(Ordering::SeqCst) => return Ok(None),
+        Err(error) => return Err(format!("{name} warm tail: {error}")),
+    };
+    // A reader may already hold one of these sessions open. Its rows reach
+    // the hub as the cold paths' do: scoped to the sessions readers watch,
+    // so nothing else is held for nobody until the live loop widens it.
+    store.observe_effects_watched(hub.watched_sessions());
+    live_step(runner.catch_up(store, instrument), stop)
+        .map_err(|error| format!("{name} warm tail: {error}"))?;
+    Ok(Some(runner))
 }
 
 /// A startup catch-up shorter than this is routine repair, not an import
