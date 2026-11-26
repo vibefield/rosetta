@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use rosetta_core::rows::{Ms, SessionActivity};
 use rosetta_core::{TimelineBody, TimelineEntry};
-use rusqlite::{Connection, params};
+use rusqlite::{CachedStatement, Connection, params};
 
 use crate::StoreError;
 
@@ -45,11 +45,54 @@ pub(crate) fn touch_tool(
     Ok(())
 }
 
+/// How every walk down a session family, and every read of one session's
+/// children, names the index it seeks them on. Statistics are gathered only
+/// when an import is finalized or rebuilt (`bulk::build_indexes`), so a
+/// projection whose import held no child session keeps saying that
+/// `session_parent` holds one key, however many children arrive later. From
+/// that statistic SQLite plans the step as a scan of the session table (or an
+/// automatic index built over all of it), once per walk or once per member,
+/// and a warm start that reads every session's row paid that for each. Named,
+/// the step is one seek per member whatever the statistic says. The family
+/// statements also say `family CROSS JOIN session child`, so the walk's queue
+/// drives the step: given the index but not the order, SQLite still planned
+/// the admitted walk as a full pass over the index for every member.
+pub(crate) const FAMILY_INDEX: &str = " INDEXED BY session_parent";
+
+/// Prepare a statement that names [`FAMILY_INDEX`]. The index is in the base
+/// DDL that every projection open runs (`schema::init`), and no cold load
+/// drops it, so every projection this crate opens holds it. A file whose
+/// index was removed by hand, read before any open restored it, still
+/// answers: the statement is prepared without the hint, as the statistic
+/// would plan it.
+pub(crate) fn prepare_family<'conn>(
+    conn: &'conn Connection,
+    sql: &str,
+) -> Result<CachedStatement<'conn>, StoreError> {
+    match conn.prepare_cached(sql) {
+        Err(error) if names_a_missing_index(&error) => {
+            Ok(conn.prepare_cached(&sql.replace(FAMILY_INDEX, ""))?)
+        }
+        prepared => Ok(prepared?),
+    }
+}
+
+fn names_a_missing_index(error: &rusqlite::Error) -> bool {
+    let message = match error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) => message,
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        _ => return false,
+    };
+    message.starts_with("no such index")
+}
+
 /// One session's family rollup, every member counted.
 const FAMILY_ACTIVITY: &str = "WITH RECURSIVE family(id) AS (
              SELECT id FROM session WHERE id = ?1
              UNION
-             SELECT child.id FROM session child JOIN family ON child.parent_session_id = family.id
+             SELECT child.id FROM family
+             CROSS JOIN session child INDEXED BY session_parent
+                     ON child.parent_session_id = family.id
          )
          SELECT MIN((SELECT MIN(activity_first_at) FROM message
                      WHERE session_id = family.id)),
@@ -63,7 +106,9 @@ const FAMILY_ACTIVITY: &str = "WITH RECURSIVE family(id) AS (
 const ADMITTED_FAMILY_ACTIVITY: &str = "WITH RECURSIVE family(id) AS (
              SELECT id FROM session WHERE id = ?1 AND stream_state != 'pending'
              UNION
-             SELECT child.id FROM session child JOIN family ON child.parent_session_id = family.id
+             SELECT child.id FROM family
+             CROSS JOIN session child INDEXED BY session_parent
+                     ON child.parent_session_id = family.id
              WHERE child.stream_state != 'pending'
          )
          SELECT MIN((SELECT MIN(activity_first_at) FROM message
@@ -87,8 +132,7 @@ pub(crate) fn session_activity(
     } else {
         FAMILY_ACTIVITY
     };
-    let (first, last): (Option<Ms>, Option<Ms>) = conn
-        .prepare_cached(sql)?
+    let (first, last): (Option<Ms>, Option<Ms>) = prepare_family(conn, sql)?
         .query_row(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(first
         .zip(last)
@@ -198,6 +242,10 @@ pub(crate) fn ancestors(conn: &Connection, session_id: &str) -> Result<Vec<Strin
         .query_map(params![session_id], |row| row.get(0))?
         .collect::<Result<_, _>>()?)
 }
+
+#[cfg(test)]
+#[path = "activity_walk_tests.rs"]
+mod walk_tests;
 
 #[cfg(test)]
 mod tests {

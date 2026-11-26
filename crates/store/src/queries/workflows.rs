@@ -19,18 +19,20 @@ use crate::{StoreError, message_codec};
 
 /// Child runtime profiles, every child shown. This is the published join,
 /// unchanged; [`PROFILES_ADMITTED`] is the same join behind the barrier.
-const PROFILES: &str = "SELECT m.session_id, m.model, m.effort
-         FROM message m
-         JOIN session child ON child.id = m.session_id
+/// Both seek the children on their index and then each child's rows
+/// (`crate::activity::FAMILY_INDEX`).
+pub(crate) const PROFILES: &str = "SELECT m.session_id, m.model, m.effort
+         FROM session child INDEXED BY session_parent
+         CROSS JOIN message m ON m.session_id = child.id
          WHERE child.parent_session_id = ?1
            AND (m.model IS NOT NULL OR m.effort IS NOT NULL)
          ORDER BY m.id";
 
 /// [`PROFILES`] while a fresh build is unpublished: a Pending child's rows
 /// are not public yet, so its observed model and effort are not either.
-const PROFILES_ADMITTED: &str = "SELECT m.session_id, m.model, m.effort
-         FROM message m
-         JOIN session child ON child.id = m.session_id
+pub(crate) const PROFILES_ADMITTED: &str = "SELECT m.session_id, m.model, m.effort
+         FROM session child INDEXED BY session_parent
+         CROSS JOIN message m ON m.session_id = child.id
          WHERE child.parent_session_id = ?1
            AND child.stream_state != 'pending'
            AND (m.model IS NOT NULL OR m.effort IS NOT NULL)
@@ -86,11 +88,14 @@ pub(super) fn hydrate_workflows(
     }
 
     let mut profiles = BTreeMap::<String, (Vec<String>, Vec<String>)>::new();
-    let mut statement = conn.prepare_cached(if hide_pending {
-        PROFILES_ADMITTED
-    } else {
-        PROFILES
-    })?;
+    let mut statement = crate::activity::prepare_family(
+        conn,
+        if hide_pending {
+            PROFILES_ADMITTED
+        } else {
+            PROFILES
+        },
+    )?;
     let rows = statement.query_map(params![session_id], |row| {
         Ok((
             row.get::<_, String>(0)?,

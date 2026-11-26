@@ -13,7 +13,7 @@ use rosetta_core::{TimelineBody, TimelineEntry};
 
 use crate::{StoreError, message_codec};
 
-mod workflows;
+pub(crate) mod workflows;
 use workflows::hydrate_workflows;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
