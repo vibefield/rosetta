@@ -1,0 +1,225 @@
+//! server::stores — what a daemon of several stores hands the transport.
+//!
+//! A store is a named folder of its own: a projection, a search sidecar, a
+//! media folder with its renditions. One daemon serves every store it holds.
+//! Lists, `/ws/meta` and the meta snapshot read the hub's merged mirror
+//! ([`crate::hub::Hub`]), and a session is read from the store that OWNS it
+//! ([`crate::hub::Hub::owner`]): the first store in record order that holds
+//! it listed and published. A daemon whose record names no store serves one,
+//! [`HOME_STORE`], at its own `--db`.
+//!
+//! Two traits are the daemon's side of the seam. [`StoreSelection`] answers
+//! whether a store's sources select a session; it decides what a reload
+//! copies, never which store is read. [`StoreControl`] answers the store
+//! routes: the list, one store's sessions, a reload and a delete. Neither is
+//! implemented here: the transport only holds them.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use rosetta_protocol::{
+    DeleteStoreResponse, ReloadResponse, StoreSessionsResponse, StoresResponse,
+};
+use rosetta_search::SearchBackend;
+
+use crate::consent::BoostLedger;
+use crate::health::DaemonHealth;
+use crate::http::images::ImageCache;
+use crate::http::{ProjectionReader, RawCommandReader};
+
+/// The one store of a daemon whose record names none: today's `--db`.
+pub const HOME_STORE: &str = "_home";
+
+/// Whether a store's sources select a session of a runtime. A store selects;
+/// it owns a session only once it holds it listed and published.
+pub trait StoreSelection: Send + Sync {
+    fn selects(&self, runtime_id: &str, native_session_id: &str, cwd: Option<&str>) -> bool;
+}
+
+/// The store routes' answers, from the daemon that runs the stores. Each
+/// call is synchronous: the transport runs it off its async workers.
+pub trait StoreControl: Send + Sync {
+    /// `GET /api/stores`: every store folder the daemon holds, in record
+    /// order.
+    fn list(&self) -> StoresResponse;
+    /// `GET /api/stores/{name}/sessions`: the top-level sessions the store
+    /// owns, by session id, at most `limit` after `cursor`.
+    fn sessions(
+        &self,
+        name: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<StoreSessionsResponse, ControlError>;
+    /// `POST /api/enrollment/reload`: re-read the record and apply it,
+    /// answering once every newly selected session is listed or `wait` ends.
+    fn reload(&self, wait: Duration) -> Result<ReloadResponse, ControlError>;
+    /// `POST /api/stores/{name}/delete`: delete one store and its folder.
+    fn delete(&self, name: &str) -> Result<DeleteStoreResponse, ControlError>;
+}
+
+/// Why a store call was refused. The transport maps each variant to the
+/// status its doc names; nothing here speaks HTTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlError {
+    /// 400: the request, or the record it asked to apply, is refused. The
+    /// text says why.
+    Invalid(String),
+    /// 409: the store's state does not allow it now (the record still names
+    /// it, a split is running, the record's format differs).
+    Conflict(String),
+    /// 404: no store of that name.
+    NotFound(String),
+    /// 503: the daemon is stopping.
+    ShuttingDown,
+    /// 500: the daemon failed to do what it should have.
+    Internal(String),
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(why)
+            | Self::Conflict(why)
+            | Self::NotFound(why)
+            | Self::Internal(why) => f.write_str(why),
+            Self::ShuttingDown => f.write_str("the daemon is shutting down"),
+        }
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+/// One store, as the transport reads it: where its folder is, its canonical
+/// read target, its search, and what a live engine attaches.
+pub struct StoreHandle {
+    pub name: String,
+    /// The store's projection path; its media and search folders derive
+    /// from it.
+    pub db: Arc<PathBuf>,
+    pub projection: Arc<ProjectionReader>,
+    pub search: Arc<dyn SearchBackend>,
+    pub raw_commands: Option<Arc<dyn RawCommandReader>>,
+    pub health: Option<Arc<DaemonHealth>>,
+    pub boost: Option<Arc<BoostLedger>>,
+    /// Display renditions, built on this store's own media folder, so they
+    /// live and go with its folder.
+    pub(crate) images: Arc<ImageCache>,
+}
+
+impl StoreHandle {
+    /// A store over `db`, its renditions cached beside its own media.
+    pub fn new(
+        name: impl Into<String>,
+        db: PathBuf,
+        projection: Arc<ProjectionReader>,
+        search: Arc<dyn SearchBackend>,
+    ) -> Self {
+        let images = Arc::new(ImageCache::new(&db));
+        Self::sharing(name, Arc::new(db), projection, search, images)
+    }
+
+    /// A store over objects the caller already holds (the one store a
+    /// single-store [`crate::http::AppState`] builds over its own).
+    pub(crate) fn sharing(
+        name: impl Into<String>,
+        db: Arc<PathBuf>,
+        projection: Arc<ProjectionReader>,
+        search: Arc<dyn SearchBackend>,
+        images: Arc<ImageCache>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            db,
+            projection,
+            search,
+            raw_commands: None,
+            health: None,
+            boost: None,
+            images,
+        }
+    }
+
+    /// Attach the store's append-only-ledger reader.
+    pub fn with_raw_commands(mut self, reader: Arc<dyn RawCommandReader>) -> Self {
+        self.raw_commands = Some(reader);
+        self
+    }
+
+    /// Attach the store engine's health surface.
+    pub fn with_health(mut self, health: Arc<DaemonHealth>) -> Self {
+        self.health = Some(health);
+        self
+    }
+
+    /// Attach the store engine's boost queue.
+    pub fn with_boost(mut self, boost: Arc<BoostLedger>) -> Self {
+        self.boost = Some(boost);
+        self
+    }
+}
+
+/// The stores a daemon serves, in record order. Names are unique: a handle
+/// of a name already held replaces it in place.
+#[derive(Default)]
+pub struct StoreSet {
+    stores: RwLock<Vec<Arc<StoreHandle>>>,
+}
+
+impl StoreSet {
+    pub fn new(stores: Vec<Arc<StoreHandle>>) -> Self {
+        let set = Self::default();
+        for store in stores {
+            set.insert(store);
+        }
+        set
+    }
+
+    /// Every store, in record order.
+    pub fn all(&self) -> Vec<Arc<StoreHandle>> {
+        self.read().clone()
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<StoreHandle>> {
+        self.read().iter().find(|store| store.name == name).cloned()
+    }
+
+    /// Add a store at the end of the order, or replace the handle of the
+    /// same name where it stands (a reload restarts a store's engine).
+    pub fn insert(&self, store: Arc<StoreHandle>) {
+        let mut stores = self.write();
+        match stores.iter_mut().find(|held| held.name == store.name) {
+            Some(held) => *held = store,
+            None => stores.push(store),
+        }
+    }
+
+    /// Put the named stores first, in the order given; a store the list does
+    /// not name keeps its place after them, in its old order. A name the set
+    /// does not hold is skipped.
+    pub fn set_order(&self, names: &[String]) {
+        let mut stores = self.write();
+        let mut rest = std::mem::take(&mut *stores);
+        for name in names {
+            if let Some(at) = rest.iter().position(|store| &store.name == name) {
+                stores.push(rest.remove(at));
+            }
+        }
+        stores.append(&mut rest);
+    }
+
+    pub fn remove(&self, name: &str) -> Option<Arc<StoreHandle>> {
+        let mut stores = self.write();
+        let at = stores.iter().position(|store| store.name == name)?;
+        Some(stores.remove(at))
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<StoreHandle>>> {
+        self.stores.read().expect("store set poisoned")
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<StoreHandle>>> {
+        self.stores.write().expect("store set poisoned")
+    }
+}

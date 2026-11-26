@@ -40,7 +40,7 @@ use crate::hub::Hub;
 
 mod activity;
 mod artifacts;
-mod images;
+pub(crate) mod images;
 mod ingestions;
 pub mod members;
 mod shared_reads;
@@ -90,6 +90,12 @@ pub struct AppState {
     /// Where the artifact export door may place a capture (`--export-root`,
     /// RO-32). Absent, the door answers `not_ready`.
     pub export_root: Option<Arc<ExportRoot>>,
+    /// Every store this daemon serves, in record order. A daemon whose
+    /// record names no store serves one, `_home`, over the fields above.
+    pub stores: Arc<crate::stores::StoreSet>,
+    /// The daemon's answers to the store routes; `None` where nothing runs
+    /// stores (a one-store daemon, a static reader).
+    pub control: Option<Arc<dyn crate::stores::StoreControl>>,
 }
 
 pub trait RawCommandReader: Send + Sync {
@@ -116,7 +122,10 @@ impl AppState {
             enrolled: Arc::default(),
             auth: Arc::default(),
             export_root: None,
+            stores: Arc::default(),
+            control: None,
         }
+        .with_home_store()
     }
 
     /// Inject a backend while retaining the same canonical projection. Used
@@ -136,7 +145,66 @@ impl AppState {
             enrolled: Arc::default(),
             auth: Arc::default(),
             export_root: None,
+            stores: Arc::default(),
+            control: None,
         }
+        .with_home_store()
+    }
+
+    /// The state of a daemon that serves several stores: `stores` in record
+    /// order, the daemon's `control` of them, its home `db` path and the
+    /// search merged over every store. Until every route resolves a store of
+    /// its own, the single-store fields (`projection`, `raw_commands`,
+    /// `health`, `boost`, the renditions) are the first store's in record
+    /// order, and a file reader over `db` when the set is empty.
+    pub fn with_stores(
+        hub: Arc<Hub>,
+        stores: Arc<crate::stores::StoreSet>,
+        control: Option<Arc<dyn crate::stores::StoreControl>>,
+        db: PathBuf,
+        search: Arc<dyn SearchBackend>,
+    ) -> Self {
+        let first = stores.all().into_iter().next();
+        let (projection, images) = match &first {
+            Some(store) => (store.projection.clone(), store.images.clone()),
+            None => (
+                Arc::new(ProjectionReader::file(db.clone())),
+                Arc::new(images::ImageCache::new(&db)),
+            ),
+        };
+        Self {
+            hub,
+            projection,
+            images,
+            members: Arc::default(),
+            db: Arc::new(db),
+            search,
+            health: first.as_ref().and_then(|store| store.health.clone()),
+            consent: None,
+            boost: first.as_ref().and_then(|store| store.boost.clone()),
+            raw_commands: first.as_ref().and_then(|store| store.raw_commands.clone()),
+            enrolled: Arc::default(),
+            auth: Arc::default(),
+            export_root: None,
+            stores,
+            control,
+        }
+    }
+
+    /// The one store, `_home`, of a single-store state: its own `db`,
+    /// projection, search and renditions, shared as they are now. A later
+    /// builder that replaces one of them (`with_projection`) leaves the
+    /// store's copy as it was.
+    fn with_home_store(mut self) -> Self {
+        let home = crate::stores::StoreHandle::sharing(
+            crate::stores::HOME_STORE,
+            self.db.clone(),
+            self.projection.clone(),
+            self.search.clone(),
+            self.images.clone(),
+        );
+        self.stores = Arc::new(crate::stores::StoreSet::new(vec![Arc::new(home)]));
+        self
     }
 
     /// Attach this start's enrolled-runtime presentation (the serve loop
