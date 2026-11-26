@@ -35,8 +35,9 @@ pub use segment_index::{
     segment_filter, segment_filter_through,
 };
 pub use sqlite::{
-    DbSnapshot, DbStamp, SnapshotOutcome, SqliteFileStatus, db_stamp, is_db_sidecar,
-    snapshot as snapshot_db, sqlite_file_status,
+    DbReader, DbSnapshot, DbStamp, InPlaceOutcome, ReadStats, ReadTxn, SnapshotOutcome,
+    SqliteFileStatus, db_stamp, is_db_sidecar, open_in_place, snapshot as snapshot_db,
+    sqlite_file_status,
 };
 pub use tailer::{
     CommittedVerification, RawRecord, TailBatch, TailCheckpoint, TailConfig, TailItem, TailRead,

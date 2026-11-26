@@ -25,6 +25,13 @@ pub(super) enum RowsError {
 }
 
 impl RowsError {
+    pub(super) fn sqlite(&self) -> &rusqlite::Error {
+        match self {
+            Self::Prepare(error) | Self::Run(error) | Self::Row(error) => error,
+            Self::Column { error, .. } => error,
+        }
+    }
+
     pub(super) fn into_capture(self) -> CaptureError {
         CaptureError::InvalidConfig(match self {
             Self::Prepare(error) => format!("preparing query: {error}"),

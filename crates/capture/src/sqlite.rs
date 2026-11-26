@@ -20,9 +20,21 @@ use rusqlite::backup::{Backup, StepResult};
 
 use crate::{CaptureError, io_error};
 
+mod in_place;
 mod rows;
 
+pub use in_place::{DbReader, InPlaceOutcome, ReadStats, ReadTxn, open_in_place};
+
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// How long a statement waits on another connection's lock before SQLite
+/// answers busy. The copy and the in-place reader share it.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How many busy answers in a row a read tolerates before it gives up, and
+/// the pause before each try again. The copy's backup steps and the in-place
+/// reader's transactions share the bound.
+const BUSY_STALLS: u32 = 400;
+const BUSY_PAUSE: Duration = Duration::from_millis(5);
 
 /// Classification of a walked path before it is admitted as a snapshot
 /// source. Database layout globs commonly include sidecars (for example
@@ -150,7 +162,7 @@ pub fn snapshot(db_path: &Path) -> Result<SnapshotOutcome, CaptureError> {
         }
     };
     source
-        .busy_timeout(Duration::from_secs(2))
+        .busy_timeout(BUSY_TIMEOUT)
         .map_err(|error| CaptureError::InvalidConfig(format!("configuring snapshot: {error}")))?;
     let mut conn = rusqlite::Connection::open(&copy)
         .map_err(|error| CaptureError::InvalidConfig(format!("opening snapshot: {error}")))?;
@@ -167,10 +179,10 @@ pub fn snapshot(db_path: &Path) -> Result<SnapshotOutcome, CaptureError> {
                 StepResult::More => stalled = 0,
                 StepResult::Busy | StepResult::Locked => {
                     stalled += 1;
-                    if stalled > 400 {
+                    if stalled > BUSY_STALLS {
                         return Ok(SnapshotOutcome::Unstable);
                     }
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(BUSY_PAUSE);
                 }
                 _ => return Ok(SnapshotOutcome::Unstable),
             }
