@@ -15,8 +15,9 @@ pub mod time;
 pub mod tool;
 
 pub use adapter::{
-    AgentAdapter, ColdAdmission, FileStat, LineOutcome, LineStatus, NormalizeCtx, ProjectHint,
-    SkimResult, SnapshotPlan, SnapshotQuery, StreamDriver,
+    AgentAdapter, BoundPlan, ColdAdmission, FileStat, FolderIndex, LineOutcome, LineStatus,
+    NamedPath, NormalizeCtx, ProjectHint, ProjectTakeIn, SkimResult, SnapshotPlan, SnapshotQuery,
+    StreamDriver,
 };
 pub use glob::Glob;
 pub use time::rfc3339_ms;

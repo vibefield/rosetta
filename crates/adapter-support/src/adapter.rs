@@ -7,6 +7,7 @@
 //! and tail the pipeline chose to read.
 
 use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rosetta_core::fold::CumulativeUsage;
 use rosetta_core::rows::{Ms, SessionDelegation, SessionRole, TitleKind};
@@ -91,6 +92,62 @@ pub struct SnapshotQuery {
     pub name: String,
     pub sql: String,
 }
+
+/// Statements over a shared [`StreamDriver::SqliteSnapshot`] database that
+/// read only the native sessions a pass chose, in place.
+///
+/// SQL contract: `?1` binds text, a JSON array of native session ids (for
+/// example `["0b6c…","9f1e…"]`). No statement selects a column of a session
+/// outside `?1`, except an ancestor's id and parent (to walk up to a root),
+/// every session's id and parent (a `children_sql` where no index serves the
+/// parent column), and every session's id and working folder
+/// (`folders_sql`). The plan's per-session record queries keep binding one
+/// native id, as [`SnapshotPlan::record_queries`] do.
+#[derive(Debug, Clone, Default)]
+pub struct BoundPlan {
+    /// Rows in [`SnapshotPlan::sessions_sql`]'s aliases and order, only for
+    /// the ids in `?1` that exist.
+    pub sessions_sql: String,
+    /// One column, `native_session_id`: the direct children of the ids in
+    /// `?1`. `None`: the database records no children to follow.
+    pub children_sql: Option<String>,
+    /// Exactly `native_session_id` and `cwd`, one row per session, no other
+    /// column. `None`: the database has no working-folder column.
+    pub folders_sql: Option<String>,
+}
+
+/// A path's place in one session's tree, read from its name alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedPath {
+    /// Native id of the ROOT session whose tree holds this path.
+    pub owner: String,
+    /// The native id this path's own skim must report, when the name says
+    /// it. A child's path under its root has `session != owner`, which also
+    /// says that `session`'s tree root is `owner`.
+    pub session: Option<String>,
+    /// The name proves nothing alone: keep the path only once a database
+    /// confirmed `owner`.
+    pub confirm: bool,
+}
+
+/// How an agent can find the sessions that worked under a folder without
+/// opening any other session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectTakeIn {
+    /// It cannot: a take-in by project applies only where the whole root is
+    /// read anyway, and the session's recorded working folder decides.
+    #[default]
+    None,
+    /// The root's names say it: [`AgentAdapter::folder_index_paths`] and
+    /// [`AgentAdapter::folder_of_path`].
+    Names,
+    /// A database column says it: [`BoundPlan::folders_sql`].
+    Columns,
+}
+
+/// Small index files read whole, by path relative to the runtime root, for
+/// [`AgentAdapter::folder_of_path`].
+pub type FolderIndex = BTreeMap<String, Vec<u8>>;
 
 /// What the pipeline knows about a source file without reading its body.
 #[derive(Debug, Clone)]
@@ -367,6 +424,76 @@ pub trait AgentAdapter: Send + Sync {
         None
     }
 
+    /// The extraction plan for a database whose table names are `tables`.
+    /// The default ignores the tables and answers
+    /// [`AgentAdapter::snapshot_plan`]; an agent whose schema took different
+    /// shapes across releases overrides it to pick the plan for the shape on
+    /// disk. `None`, as for `snapshot_plan`: the stream has no plan.
+    fn snapshot_plan_for_tables(
+        &self,
+        stream_id: &str,
+        _tables: &BTreeSet<String>,
+    ) -> Option<SnapshotPlan> {
+        self.snapshot_plan(stream_id)
+    }
+
+    /// Statements bound to chosen native ids, for a shared database read in
+    /// place (see [`BoundPlan`]). `None` (the default): this database cannot
+    /// be read for chosen sessions alone, so a pass that opens only chosen
+    /// sessions does not open it. A pass over the whole root never asks.
+    fn bound_plan(&self, _stream_id: &str, _tables: &BTreeSet<String>) -> Option<BoundPlan> {
+        None
+    }
+
+    /// The one native session a per-session database belongs to, read from
+    /// its path. `None` (the default): the database is shared by many
+    /// sessions, or the stream keeps no database per session.
+    fn database_owner(&self, _stream_id: &str, _relative_path: &str) -> Option<String> {
+        None
+    }
+
+    /// A path's place in one session's tree, from its name alone (relative to
+    /// the runtime root). Pure: no IO. `None` (the default): the name does not
+    /// say which session holds the path, so a pass that opens only chosen
+    /// sessions never picks it by name. A pass over the whole root never asks.
+    fn named_path(&self, _relative_path: &str) -> Option<NamedPath> {
+        None
+    }
+
+    /// A transcript's own source id, from its name alone, for an agent whose
+    /// transcript continues an earlier one it names by that id. It lets a pass
+    /// that opens only chosen sessions find such a base transcript by name.
+    /// `None` (the default): the name carries no such id, and a base that was
+    /// not picked is not looked for by name.
+    fn transcript_source_id(&self, _relative_path: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether, and how, this agent can find the sessions that worked under a
+    /// folder without opening other sessions. [`ProjectTakeIn::None`] (the
+    /// default): it cannot, so a take-in by project picks nothing by name or
+    /// column here, and applies only where the whole root is read anyway.
+    fn project_take_in(&self) -> ProjectTakeIn {
+        ProjectTakeIn::None
+    }
+
+    /// The small non-transcript files, chosen from the root's relative
+    /// `names`, that [`AgentAdapter::folder_of_path`] needs to map a session
+    /// directory to a working folder. The pipeline reads each whole, at most
+    /// 4 MiB. Empty (the default): none is needed, or folders are not named.
+    fn folder_index_paths(&self, _names: &[&str]) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The working folder a path's session directory stands for, from its
+    /// name and the index files read whole. Pure; consulted only when
+    /// [`AgentAdapter::project_take_in`] answers [`ProjectTakeIn::Names`].
+    /// `None` (the default): the name does not say, and the path is not
+    /// picked by project.
+    fn folder_of_path(&self, _relative_path: &str, _index: &FolderIndex) -> Option<String> {
+        None
+    }
+
     /// Convert one `sessions_sql` result object into native session facts.
     /// The default consumes the standardized aliases documented on
     /// [`SnapshotPlan`]. Adapters whose stable compatibility query is
@@ -508,4 +635,150 @@ pub trait AgentAdapter: Send + Sync {
     /// parse and normalize stages; each adapter keeps its `parse_line` public
     /// so the stages stay independently testable and benchable.
     fn ingest_line(&self, ctx: &mut NormalizeCtx, stream_id: &str, line: &[u8]) -> LineOutcome;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An adapter with only what the trait requires, plus one snapshot plan,
+    /// so every default is exercised as it ships.
+    struct Bare {
+        layout: GroundTruthDoc,
+    }
+
+    impl Bare {
+        fn new() -> Self {
+            Self {
+                layout: GroundTruthDoc::parse(
+                    r#"{"agent":"bare","data_root":"~/.bare","streams":[]}"#,
+                )
+                .unwrap(),
+            }
+        }
+    }
+
+    impl AgentAdapter for Bare {
+        fn kind(&self) -> &'static str {
+            "bare"
+        }
+
+        fn layout(&self) -> &GroundTruthDoc {
+            &self.layout
+        }
+
+        fn stream_driver(&self, stream_id: &str) -> Option<StreamDriver> {
+            (stream_id == "db").then_some(StreamDriver::SqliteSnapshot)
+        }
+
+        fn normalizer_version(&self) -> u32 {
+            1
+        }
+
+        fn snapshot_plan(&self, stream_id: &str) -> Option<SnapshotPlan> {
+            (stream_id == "db").then(|| SnapshotPlan {
+                sessions_sql: "SELECT id AS native_session_id FROM sessions ORDER BY id".into(),
+                record_queries: vec![SnapshotQuery {
+                    name: "messages".into(),
+                    sql: "SELECT * FROM messages WHERE session_id = ?1 ORDER BY id".into(),
+                }],
+            })
+        }
+
+        fn skim(&self, _: &str, _: &FileStat, _: &[u8], _: &[u8]) -> SkimResult {
+            SkimResult::default()
+        }
+
+        fn ingest_line(&self, _: &mut NormalizeCtx, _: &str, _: &[u8]) -> LineOutcome {
+            LineOutcome::parsed(Vec::new())
+        }
+    }
+
+    fn tables(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn every_selection_default_answers_none_or_empty() {
+        let bare = Bare::new();
+        // Through the trait object, as the pipeline's registry holds adapters.
+        let adapter: &dyn AgentAdapter = &bare;
+        let all = tables(&["messages", "sessions"]);
+        assert_eq!(adapter.named_path("sessions/abc/abc.jsonl"), None);
+        assert_eq!(adapter.named_path(""), None);
+        assert_eq!(adapter.transcript_source_id("sessions/abc/abc.jsonl"), None);
+        assert_eq!(adapter.project_take_in(), ProjectTakeIn::None);
+        assert!(
+            adapter
+                .folder_index_paths(&["index.json", "sessions/abc/abc.jsonl"])
+                .is_empty()
+        );
+        assert!(adapter.folder_index_paths(&[]).is_empty());
+        let index = FolderIndex::from([("index.json".to_owned(), b"{}".to_vec())]);
+        assert_eq!(
+            adapter.folder_of_path("sessions/abc/abc.jsonl", &index),
+            None
+        );
+        assert_eq!(
+            adapter.folder_of_path("sessions/abc/abc.jsonl", &FolderIndex::new()),
+            None
+        );
+        assert!(adapter.bound_plan("db", &all).is_none());
+        assert!(adapter.bound_plan("other", &BTreeSet::new()).is_none());
+        assert_eq!(adapter.database_owner("db", "conversations/abc.db"), None);
+    }
+
+    #[test]
+    fn the_new_types_default_to_nothing() {
+        assert_eq!(ProjectTakeIn::default(), ProjectTakeIn::None);
+        let plan = BoundPlan::default();
+        assert!(plan.sessions_sql.is_empty());
+        assert!(plan.children_sql.is_none());
+        assert!(plan.folders_sql.is_none());
+        let named = NamedPath {
+            owner: "abc".into(),
+            session: Some("def".into()),
+            confirm: false,
+        };
+        assert_ne!(
+            named,
+            NamedPath {
+                session: None,
+                ..named.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn a_plan_for_tables_delegates_to_the_stream_plan() {
+        let bare = Bare::new();
+        let adapter: &dyn AgentAdapter = &bare;
+        let direct = adapter.snapshot_plan("db").expect("the stream's plan");
+        for names in [
+            &[][..],
+            &["sessions"][..],
+            &["messages", "sessions"][..],
+            &["x"][..],
+        ] {
+            let plan = adapter
+                .snapshot_plan_for_tables("db", &tables(names))
+                .expect("the default answers the stream's plan whatever the tables");
+            assert_eq!(plan.sessions_sql, direct.sessions_sql, "{names:?}");
+            let queries = |plan: &SnapshotPlan| {
+                plan.record_queries
+                    .iter()
+                    .map(|query| (query.name.clone(), query.sql.clone()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(queries(&plan), queries(&direct), "{names:?}");
+            assert!(
+                adapter
+                    .snapshot_plan_for_tables("other", &tables(names))
+                    .is_none(),
+                "{names:?}"
+            );
+        }
+        // The metadata-only promise still reads the plain plan.
+        assert!(!adapter.snapshot_is_metadata_only("db"));
+    }
 }
