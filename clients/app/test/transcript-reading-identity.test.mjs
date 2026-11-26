@@ -450,3 +450,39 @@ describe("a reading block's identity", () => {
       "every sitting but the last is the previous object");
   });
 });
+
+/* ── one arriving row ─────────────────────────────────────────────────── */
+
+describe("one arriving row", () => {
+  it("renders at most three reading blocks, and a closed run mounts nothing, at 200 rows and at 5,188", async () => {
+    // Measured for both sizes first, then held to the budget: the pair is
+    // printed on a tree that misses it too.
+    const measured = [];
+    for (const count of [200, 5188]) {
+      const rows = conversation(count);
+      const next = arriving(rows);
+      const before = readingOf(rows);
+      const old = new Set(blocksOf(before));
+      const reused = blocksOf(readingOf(next, before)).filter((block) => old.has(block)).length;
+      const reader = await mount({ rows });
+      try {
+        const elements = elementsUnder(reader.container).length;
+        const inside = lists(reader.container).reduce((sum, list) => sum + elementsUnder(list).length, 0);
+        const renders = await counted(() => reader.render({ rows: next }));
+        const runs = blocksOf(before).filter((block) => block.kind === "activity").length;
+        console.log(`pair: rows=${count} runs=${runs} blocks=${old.size} sittings=${before.length} · ` +
+          `elements mounted with every run closed=${elements} (inside closed lists ${inside}) · ` +
+          `blocks reused across one arrival=${reused} of ${old.size} · renders for one arrival: ` +
+          Object.entries(renders).map(([name, value]) => `${name}=${value}`).join(" "));
+        measured.push({ count, inside, renders });
+      } finally {
+        await reader.unmount();
+      }
+    }
+    for (const { count, inside, renders } of measured) {
+      assert.equal(inside, 0, `${count} rows: no element inside a closed run's list`);
+      assert.ok(renders.ReadingBlockView > 0, `${count} rows: an arrival renders its own block`);
+      assert.ok(renders.ReadingBlockView <= 3, `${count} rows: ${renders.ReadingBlockView} blocks rendered for one arrival`);
+    }
+  });
+});
