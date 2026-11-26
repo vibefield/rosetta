@@ -3,6 +3,8 @@
 //! size yields the same report, sources and metadata batch, op for op.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rosetta_adapter_antigravity::AntigravityAdapter;
 use rosetta_adapter_claude_code::ClaudeCodeAdapter;
@@ -247,6 +249,57 @@ fn every_claude_source_shape_skims_identically_on_the_pool() {
         "the fallback scan found a title"
     );
     assert!(serial.contains("files_inventory_only: 24"), "{serial}");
+}
+
+/// A stop reaches the skim. A pass asked to stop reads no further source and
+/// applies nothing, so a daemon stopped while it takes an inventory (at a
+/// start, or at a live admission) exits at once rather than after the whole
+/// runtime; the next pass takes the same inventory whole.
+#[test]
+fn a_stopped_skim_reads_no_further_and_applies_nothing() {
+    let home = TempDir::new().unwrap();
+    let root = expand_data_root(&ClaudeCodeAdapter.layout().data_root, home.path());
+    claude_tree(&root);
+    let discovery = discovered(&ClaudeCodeAdapter, home.path());
+    let mut runtime = discovery.runtime.clone();
+    runtime.enabled = true;
+    let stop = Arc::new(AtomicBool::new(true));
+    let opts = IngestOptions {
+        cancel: Some(stop.clone()),
+        ..IngestOptions::default()
+    };
+    let skim = |store: &mut Store| {
+        crate::meta::meta_ingest_inventory_into(
+            &ClaudeCodeAdapter,
+            &runtime,
+            &discovery.root,
+            store,
+            &discovery.inventory,
+            discovery.walk_truncated,
+            &opts,
+            &Instrument::new(),
+            None,
+        )
+    };
+    let sessions = |store: &Store| -> i64 {
+        store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
+            .unwrap()
+    };
+    let mut store = Store::open_in_memory().unwrap();
+
+    let stopped = skim(&mut store);
+    assert!(
+        matches!(stopped, Err(crate::PipelineError::Cancelled)),
+        "{stopped:?}"
+    );
+    assert_eq!(sessions(&store), 0, "a stopped skim applies nothing");
+
+    stop.store(false, Ordering::SeqCst);
+    let (report, files) = skim(&mut store).unwrap();
+    assert!(report.sessions > 0 && !files.is_empty(), "{report:?}");
+    assert!(sessions(&store) > 0);
 }
 
 #[test]

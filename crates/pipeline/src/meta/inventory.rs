@@ -92,6 +92,9 @@ pub(super) fn read_inventory(
         },
         |next| -> Result<(), PipelineError> {
             for (file, entry) in inventory.iter().zip(&entries) {
+                // A stop ends the pass here, between two sources; the pool
+                // stops claiming sources once this returns.
+                opts.check_cancelled()?;
                 let (stream, driver) = match *entry {
                     Entry::Unclaimed => continue,
                     Entry::InventoryOnly => {

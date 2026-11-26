@@ -139,6 +139,7 @@ pub fn meta_ingest_into(
     instrument: &Instrument,
     ledger: Option<&mut rosetta_capture::Ledger>,
 ) -> Result<(MetaReport, Vec<SessionFile>), PipelineError> {
+    opts.check_cancelled()?;
     let layout = adapter.layout();
     let walk = instrument.time(Metric::WalkNanos, || {
         rosetta_capture::walk_classified(
@@ -170,6 +171,11 @@ pub fn meta_ingest_into(
 /// Sources are read on a bounded pool (see `skim`); everything that merges
 /// their facts — sessions, projects, counters, databases — runs in inventory
 /// order, so the batch and its ledger frame match a serial skim exactly.
+///
+/// A stop (`IngestOptions::cancel`) ends the pass between two sources with
+/// [`PipelineError::Cancelled`], before anything is journaled or applied: a
+/// daemon taking an inventory, at a warm start or a live admission, stops
+/// without first reading the rest of the runtime.
 #[allow(clippy::too_many_arguments)]
 pub fn meta_ingest_inventory_into(
     adapter: &dyn AgentAdapter,
@@ -193,6 +199,7 @@ pub fn meta_ingest_inventory_into(
         instrument,
         crate::skim::skim_threads(),
     )?;
+    opts.check_cancelled()?;
     if let Some(ledger) = ledger {
         let mut semantic_ops = ops.clone();
         for op in &mut semantic_ops {
@@ -317,6 +324,7 @@ pub(crate) fn plan_inventory(
     // phase already indexed stays indexed. One read for the whole runtime:
     // every id this pass names derives from the runtime (`ids::session_id`),
     // so the runtime's own rows are all it can match.
+    opts.check_cancelled()?;
     if !output.sessions.is_empty() {
         let standing = rosetta_store::queries::session_stream_states(store.conn(), &runtime.id)?;
         for session in &mut output.sessions {
