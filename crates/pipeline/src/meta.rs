@@ -314,10 +314,15 @@ pub(crate) fn plan_inventory(
     settle_projects(&mut output);
 
     // A re-skim must never regress ingest progress: a session the stream
-    // phase already indexed stays indexed.
-    for session in &mut output.sessions {
-        if let Some(existing) = rosetta_store::queries::session(store.conn(), &session.id)? {
-            session.stream_state = existing.stream_state;
+    // phase already indexed stays indexed. One read for the whole runtime:
+    // every id this pass names derives from the runtime (`ids::session_id`),
+    // so the runtime's own rows are all it can match.
+    if !output.sessions.is_empty() {
+        let standing = rosetta_store::queries::session_stream_states(store.conn(), &runtime.id)?;
+        for session in &mut output.sessions {
+            if let Some(state) = standing.get(&session.id) {
+                session.stream_state = *state;
+            }
         }
     }
     output

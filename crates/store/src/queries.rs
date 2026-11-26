@@ -3,7 +3,7 @@
 //! docs/canonical-model.html; higher scopes are query-time sums through
 //! `session` (session-grain-only cache).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -744,6 +744,30 @@ pub fn session_stream_state(
         .query_row(params![session_id], |row| row.get::<_, String>(0))
         .optional()?
         .map(|state| parse_state(&state)))
+}
+
+/// The statement [`session_stream_states`] runs.
+pub(crate) const RUNTIME_STREAM_STATES: &str =
+    "SELECT id, stream_state FROM session WHERE runtime_id = ?1";
+
+/// Every session of one runtime with its readiness, in one statement: what a
+/// re-skim reads so that it never regresses a session's progress. Asking
+/// [`session`] for each one would also roll up each one's family, which the
+/// skim never looks at.
+pub fn session_stream_states(
+    conn: &Connection,
+    runtime_id: &str,
+) -> Result<HashMap<String, StreamState>, StoreError> {
+    let mut stmt = conn.prepare_cached(RUNTIME_STREAM_STATES)?;
+    let rows = stmt.query_map([runtime_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut states = HashMap::new();
+    for row in rows {
+        let (id, state) = row?;
+        states.insert(id, parse_state(&state));
+    }
+    Ok(states)
 }
 
 /// Every session still behind the admission barrier.

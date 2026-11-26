@@ -290,6 +290,53 @@ fn every_projection_open_holds_the_family_index() {
     assert!(held(Store::open_progressive(&path).unwrap().conn()));
 }
 
+/// What a warm start's skim reads of the projection: every session's
+/// readiness for the runtime, in one statement whose cost per session does
+/// not grow with the number of sessions.
+#[test]
+fn a_runtime_reads_its_sessions_readiness_in_one_statement() {
+    let cost = |sessions: usize| -> i64 {
+        let store = stale(sessions);
+        let conn = store.conn();
+        conn.execute(
+            "UPDATE session SET stream_state = 'streaming' WHERE id = 's00001'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE session SET stream_state = 'pending' WHERE id = 'c2'",
+            [],
+        )
+        .unwrap();
+        steps(conn, crate::queries::RUNTIME_STREAM_STATES);
+        let states = crate::queries::session_stream_states(conn, RUNTIME).unwrap();
+        let cost = steps(conn, crate::queries::RUNTIME_STREAM_STATES);
+        assert_eq!(states.len(), sessions + 3);
+        for (id, state) in &states {
+            assert_eq!(
+                crate::queries::session_stream_state(conn, id).unwrap(),
+                Some(*state),
+                "{id}"
+            );
+        }
+        assert_eq!(states["s00001"], StreamState::Streaming);
+        assert_eq!(states["c2"], StreamState::Pending);
+        assert!(
+            crate::queries::session_stream_states(conn, "another")
+                .unwrap()
+                .is_empty()
+        );
+        cost
+    };
+    let few = cost(100);
+    let many = cost(2_000);
+    // Per session, 2,003 rows cost no more than 103 did.
+    assert!(
+        many * 103 <= few * 2_003,
+        "{few} steps for 103 sessions, {many} for 2,003"
+    );
+}
+
 /// A projection whose index was dropped by hand still answers every walk,
 /// with the same rows: each statement falls back to the plan the statistic
 /// picks.
