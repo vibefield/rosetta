@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rosetta_bench_corpus::shape::{self, ShapeSpec};
-use rosetta_bench_corpus::{Agent, CorpusSpec, generate, snapshot};
+use rosetta_bench_corpus::{Agent, CorpusSpec, claude_code, generate, snapshot};
 
 const USAGE: &str = "\
 bench-corpus — deterministic synthetic corpora for rosetta's benches
@@ -27,6 +27,8 @@ OPTIONS:
     --seed S             PRNG seed; same seed + params = byte-identical corpus
     --out DIR            output root; the agent's layout is created underneath
     --tool-ratio F       fraction of turns that call a tool (default 0.30)
+    --subagent-every N   claude-code: give every Nth session one subagent transcript, built
+                         from its first records (the children a history gains after import)
     --json               print the report as JSON instead of a table
     -h, --help           print this help
 
@@ -41,6 +43,7 @@ SNAPSHOT:
 EXAMPLES:
     bench-corpus gen claude-code --sessions 2000 --lines 1M --seed 42 --out /tmp/cc
     bench-corpus gen codex --sessions 500 --lines 250k --seed 42 --out /tmp/cx
+    bench-corpus gen claude-code --sessions 6000 --lines 180k --seed 60 --subagent-every 10 --out /tmp/kids
     bench-corpus snapshot --shape macbook-shape-v1 --out ~/frozen/macbook-shape-v1
 ";
 
@@ -93,6 +96,7 @@ fn generate_command(args: &[String]) -> Result<String, String> {
     let mut seed = None;
     let mut out: Option<PathBuf> = None;
     let mut tool_ratio = 0.3;
+    let mut subagent_every = None;
     let mut as_json = false;
 
     let mut rest = args[1..].iter();
@@ -116,6 +120,13 @@ fn generate_command(args: &[String]) -> Result<String, String> {
                     return Err("`--tool-ratio` must be between 0 and 1".to_string());
                 }
             }
+            "--subagent-every" => {
+                let every = parse_count(&value()?, flag)?;
+                if every == 0 {
+                    return Err("`--subagent-every` must be positive".to_string());
+                }
+                subagent_every = Some(every as usize);
+            }
             "--json" => as_json = true,
             "-h" | "--help" => return Ok(USAGE.to_string()),
             other => return Err(format!("unknown option `{other}`")),
@@ -129,16 +140,36 @@ fn generate_command(args: &[String]) -> Result<String, String> {
     if sessions == 0 || lines == 0 {
         return Err("`--sessions` and `--lines` must be positive".to_string());
     }
+    if subagent_every.is_some() && agent != Agent::ClaudeCode {
+        return Err("`--subagent-every` is for claude-code".to_string());
+    }
 
     let spec = CorpusSpec::new(agent, sessions, lines, seed).with_tool_ratio(tool_ratio);
     let report = generate(&spec, &out).map_err(|error| format!("{}: {error}", out.display()))?;
+    let subagents = match subagent_every {
+        Some(every) => Some(
+            claude_code::add_subagents(&out, every, seed)
+                .map_err(|error| format!("{}: {error}", out.display()))?,
+        ),
+        None => None,
+    };
 
     if as_json {
-        serde_json::to_string_pretty(&report)
+        let mut value = serde_json::to_value(&report).map_err(|error| error.to_string())?;
+        if let Some(subagents) = subagents {
+            value["subagents"] = serde_json::Value::from(subagents);
+        }
+        serde_json::to_string_pretty(&value)
             .map(|text| format!("{text}\n"))
             .map_err(|error| error.to_string())
     } else {
-        Ok(report.table())
+        let mut table = report.table();
+        if let (Some(subagents), Some(every)) = (subagents, subagent_every) {
+            table.push_str(&format!(
+                "subagent transcripts: {subagents} (one per {every} sessions)\n"
+            ));
+        }
+        Ok(table)
     }
 }
 
@@ -262,6 +293,19 @@ mod tests {
             ))
             .is_err()
         );
+        assert!(
+            run(args(
+                "gen codex --sessions 1 --lines 20 --seed 1 --out /tmp/x --subagent-every 2"
+            ))
+            .unwrap_err()
+            .contains("claude-code")
+        );
+        assert!(
+            run(args(
+                "gen claude-code --sessions 1 --lines 20 --seed 1 --out /tmp/x --subagent-every 0"
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -295,6 +339,14 @@ mod tests {
         let report: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(report["agent"], "claude-code");
         assert_eq!(report["streams"][0]["lines"], 60);
+        assert!(report.get("subagents").is_none());
+        let _ = std::fs::remove_dir_all(&out);
+
+        let kids = run(args(&format!("{command} --subagent-every 1 --json"))).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&kids).unwrap();
+        assert_eq!(report["subagents"], 3);
+        let table = run(args(&format!("{command} --subagent-every 2"))).unwrap();
+        assert!(table.contains("subagent transcripts: 1 (one per 2 sessions)"));
         let _ = std::fs::remove_dir_all(&out);
     }
 }

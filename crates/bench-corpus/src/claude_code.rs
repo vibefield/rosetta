@@ -20,6 +20,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::clock::{self, BASE_EPOCH_MS, MS_PER_DAY};
 use crate::prng::Rng;
@@ -605,6 +606,257 @@ impl Session {
     }
 }
 
+/// How many of a conversation's opening `user` and `assistant` records a
+/// subagent transcript added by [`add_subagents`] is built from.
+const SUBAGENT_RECORDS: usize = 6;
+
+/// Give every `every`th conversation under `claude_root` (the directory that
+/// holds `projects/`) one subagent transcript, as a history whose children
+/// arrive after its first import has them: `projects/<slug>/<session>/
+/// subagents/agent-<id>.jsonl`, the subagent stream of the layout.
+///
+/// Conversations are counted in path order (project folder, then file name),
+/// so the same tree, `every` and `seed` add the same files byte for byte. A
+/// subagent is built from its parent's first records: each is marked
+/// `isSidechain` with the subagent's own `agentId`, keeps the parent's
+/// `sessionId` (the link a reader follows to the root), and gets uuids,
+/// message ids and request ids of its own, chained in order. A conversation
+/// with no `user` or `assistant` record gets none. Returns how many were
+/// written.
+pub fn add_subagents(claude_root: &Path, every: usize, seed: u64) -> io::Result<usize> {
+    if every == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "every must be at least 1",
+        ));
+    }
+    let projects = claude_root.join("projects");
+    let mut seen = 0usize;
+    let mut made = 0usize;
+    for folder in sorted_entries(&projects)? {
+        if !folder.is_dir() {
+            continue;
+        }
+        for transcript in sorted_entries(&folder)? {
+            if !transcript.is_file() || transcript.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            seen += 1;
+            if !seen.is_multiple_of(every) {
+                continue;
+            }
+            let mut rng = Rng::stream(seed, seen as u64);
+            let Some((session, agent, text)) = subagent_from(&transcript, &mut rng)? else {
+                continue;
+            };
+            let dir = folder.join(&session).join("subagents");
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join(format!("agent-{agent}.jsonl")), text)?;
+            made += 1;
+        }
+    }
+    Ok(made)
+}
+
+/// The subagent transcript built from `transcript`'s opening records: its
+/// parent's session id, its own agent id and its bytes.
+fn subagent_from(transcript: &Path, rng: &mut Rng) -> io::Result<Option<(String, String, String)>> {
+    let text = fs::read_to_string(transcript)?;
+    let records: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| matches!(record["type"].as_str(), Some("user" | "assistant")))
+        .take(SUBAGENT_RECORDS)
+        .collect();
+    let Some(first) = records.first() else {
+        return Ok(None);
+    };
+    let session = match first["sessionId"].as_str() {
+        Some(id) => id.to_owned(),
+        None => match transcript.file_stem() {
+            Some(stem) => stem.to_string_lossy().into_owned(),
+            None => return Ok(None),
+        },
+    };
+    let agent = format!("a{}", rng.hex(16));
+    let mut renamed = std::collections::BTreeMap::new();
+    let mut parent = Value::Null;
+    let mut out = String::new();
+    for mut record in records {
+        let uuid = rng.uuid(4);
+        if let Some(old) = record["uuid"].as_str() {
+            renamed.insert(old.to_owned(), uuid.clone());
+        }
+        let map = record.as_object_mut().expect("record is an object");
+        map.insert("uuid".into(), json!(uuid));
+        map.insert("parentUuid".into(), parent);
+        map.insert("isSidechain".into(), json!(true));
+        map.insert("agentId".into(), json!(agent));
+        map.insert("sessionId".into(), json!(session));
+        if let Some(call) = map
+            .get("sourceToolAssistantUUID")
+            .and_then(Value::as_str)
+            .and_then(|old| renamed.get(old))
+        {
+            map.insert("sourceToolAssistantUUID".into(), json!(call));
+        }
+        if map.get("type").and_then(Value::as_str) == Some("assistant") {
+            map.insert(
+                "requestId".into(),
+                json!(format!("req_synth_{}", rng.hex(24))),
+            );
+            if let Some(message) = map.get_mut("message").and_then(Value::as_object_mut) {
+                message.insert("id".into(), json!(format!("msg_synth_{}", rng.hex(24))));
+            }
+        }
+        parent = json!(uuid);
+        out.push_str(&serde_json::to_string(&record).map_err(io::Error::other)?);
+        out.push('\n');
+    }
+    Ok(Some((session, agent, out)))
+}
+
+/// The entries of `dir`, in path order.
+fn sorted_entries(dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+    let mut entries = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort();
+    Ok(entries)
+}
+
+/// How much of a transcript's end [`append_assistant_line`] reads first; it
+/// reads further back, doubling, until it finds what it needs.
+const APPEND_TAIL_BYTES: u64 = 64 * 1024;
+
+/// Append one assistant reply holding `text` to `transcript`, as the agent
+/// would write it while a reader watches: a clone of the file's last
+/// `assistant` record with a new `uuid`, `requestId` and `message.id`, one
+/// text block, chained onto the file's last timeline record (`parentUuid`)
+/// and stamped one second after it. The line is written whole, in one write.
+///
+/// Only the file's end is read, so a large transcript costs no more than a
+/// small one. Nothing here reads a clock or draws at random: the new ids are
+/// derived from the record it chains onto and from `text`, so the same file
+/// and `text` give the same line, and two different texts two different ids.
+pub fn append_assistant_line(transcript: &Path, text: &str) -> io::Result<()> {
+    let (leaf, template) = tail_records(transcript)?;
+    let leaf_uuid = leaf["uuid"].as_str().unwrap_or_default().to_owned();
+    let mut digest = Sha256::new();
+    digest.update(leaf_uuid.as_bytes());
+    digest.update([0]);
+    digest.update(text.as_bytes());
+    let digest = digest.finalize();
+    let mut rng = Rng::new(u64::from_be_bytes(
+        digest[..8]
+            .try_into()
+            .expect("a digest is longer than 8 bytes"),
+    ));
+
+    let mut record = template;
+    let map = record.as_object_mut().expect("record is an object");
+    map.insert("uuid".into(), json!(rng.uuid(4)));
+    map.insert("parentUuid".into(), json!(leaf_uuid));
+    if let Some(stamp) = leaf["timestamp"].as_str().and_then(parse_iso8601) {
+        map.insert("timestamp".into(), json!(clock::iso8601(stamp + 1_000)));
+    }
+    map.insert(
+        "requestId".into(),
+        json!(format!("req_synth_{}", rng.hex(24))),
+    );
+    let message = map
+        .get_mut("message")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| io::Error::other("the last assistant record has no message"))?;
+    message.insert("id".into(), json!(format!("msg_synth_{}", rng.hex(24))));
+    message.insert("content".into(), json!([{ "type": "text", "text": text }]));
+    message.insert("stop_reason".into(), json!("end_turn"));
+
+    let mut line = serde_json::to_string(&record).map_err(io::Error::other)?;
+    line.push('\n');
+    fs::OpenOptions::new()
+        .append(true)
+        .open(transcript)?
+        .write_all(line.as_bytes())
+}
+
+/// The last record that carries a `uuid` (the chain's leaf) and the last
+/// `assistant` record, read from the end of `transcript`.
+fn tail_records(transcript: &Path) -> io::Result<(Value, Value)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(transcript)?;
+    let len = file.metadata()?.len();
+    let mut window = APPEND_TAIL_BYTES.min(len);
+    loop {
+        let start = len - window;
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::with_capacity(window as usize);
+        (&mut file).take(window).read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<&str> = text.lines().collect();
+        if start > 0 && !lines.is_empty() {
+            // The window's first line may begin inside a record.
+            lines.remove(0);
+        }
+        let mut leaf = None;
+        let mut template = None;
+        for line in lines.iter().rev() {
+            let Ok(record) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if leaf.is_none() && record["uuid"].is_string() {
+                leaf = Some(record.clone());
+            }
+            if template.is_none() && record["type"] == "assistant" && record["message"].is_object()
+            {
+                template = Some(record);
+            }
+            if leaf.is_some() && template.is_some() {
+                break;
+            }
+        }
+        if let (Some(leaf), Some(template)) = (leaf, template) {
+            return Ok((leaf, template));
+        }
+        if start == 0 {
+            return Err(io::Error::other(format!(
+                "{} holds no assistant record to clone",
+                transcript.display()
+            )));
+        }
+        window = (window * 2).min(len);
+    }
+}
+
+/// Milliseconds since the epoch of a `YYYY-MM-DDTHH:MM:SS[.fff]Z` stamp, the
+/// form [`clock::iso8601`] writes; `None` for anything else.
+fn parse_iso8601(stamp: &str) -> Option<i64> {
+    let bytes = stamp.as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[10] != b'T' || !stamp.ends_with('Z') {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| stamp.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    let milli = match stamp.get(19..stamp.len() - 1)? {
+        "" => 0,
+        fraction => {
+            let digits = fraction.strip_prefix('.')?;
+            let padded = format!("{digits:0<3}");
+            padded.get(..3)?.parse::<i64>().ok()?
+        }
+    };
+    // Howard Hinnant's `days_from_civil`, the inverse of the clock's.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * MS_PER_DAY + ((hour * 60 + minute) * 60 + second) * 1_000 + milli)
+}
+
 /// Exactly `len` bytes of plain ASCII words (no JSON escaping), each piece
 /// led by a space so it reads as more of the echoed prompt.
 fn synth_padding(len: usize) -> String {
@@ -616,7 +868,8 @@ fn synth_padding(len: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Session;
+    use super::{Session, parse_iso8601};
+    use crate::clock::{BASE_EPOCH_MS, MS_PER_DAY, iso8601};
     use crate::prng::Rng;
     use crate::report::LineSink;
     use serde_json::Value;
@@ -716,6 +969,35 @@ mod tests {
             .collect();
         assert!(stamps.len() > 10);
         assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn a_stamp_reads_back_to_the_milliseconds_it_was_written_from() {
+        for ms in [
+            BASE_EPOCH_MS,
+            BASE_EPOCH_MS + 13 * 3_600_000 + 7 * 60_000 + 42_000 + 375,
+            BASE_EPOCH_MS + 789 * MS_PER_DAY + 999,
+            0,
+            -MS_PER_DAY - 1,
+        ] {
+            assert_eq!(parse_iso8601(&iso8601(ms)), Some(ms), "{}", iso8601(ms));
+        }
+        assert_eq!(
+            parse_iso8601("2026-01-01T00:00:01Z"),
+            Some(BASE_EPOCH_MS + 1_000)
+        );
+        assert_eq!(
+            parse_iso8601("2026-01-01T00:00:00.5Z"),
+            Some(BASE_EPOCH_MS + 500)
+        );
+        for bad in [
+            "",
+            "2026-01-01",
+            "2026-01-01T00:00:00.000",
+            "not a stamp at all!",
+        ] {
+            assert_eq!(parse_iso8601(bad), None, "{bad}");
+        }
     }
 
     fn tool_use_blocks(lines: &[Value]) -> usize {
