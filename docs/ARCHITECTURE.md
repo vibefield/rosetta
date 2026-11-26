@@ -960,13 +960,18 @@ timing.
 > streaming earlier runtimes when the last skim lands. The stamp stays fixed through later
 > stages and live work; file-meter equality is not a completion signal. Metadata-audit mode
 > still exposes `metadata_ready` as its phase. Fresh, resumed, and warm starts record their
-> own boundary after metadata publication; warm inventory catch-up keeps the `live` phase.
+> own boundary after metadata publication. A warm start's phase stays `discovering` through its
+> inventory skim and says `live` only once its runners tail, after its stamp (2026-11-26; it
+> said `live` before binding its port, so a line appended in the skim waited for the whole skim
+> while the daemon said it was live).
 > A failed or interrupted metadata pass leaves the stamp null. It is a process-local RAM
 > observation, reset on restart, not a durable readiness flag. Canonical publication and search
 > readiness remain separate. The additive protocol-27 field defaults to null when an older
 > response omits it; TypeScript makes absence explicit, and consumers fall back to the older
 > phase heuristic only when the field is absent. Rosetta's list veil uses the stamp while cold
-> work remains active; an already-live warm catalog remains usable throughout its catch-up.
+> work remains active. A warm catalog answers every read throughout its skim and catch-up; while
+> it skims, the list veil says discovery, which it is: the skim names the sessions that arrived
+> while the daemon was down.
 >
 > **Cold pause and resume (issue #25, 2026-10-29).** Auto-started cold work owns one
 > stable run. `daemon.ingest.run` adds its id, logical `index_id`, control revision,
@@ -1198,9 +1203,17 @@ timing.
 > WAL, and no hub mutation off the writer thread. A refresh naming many sessions (a cold
 > runtime's admission names all of them) reads them in one pass: each member's own activity
 > bounds once, families rolled up in RAM along the parent links — the same answer as the
-> per-session family walk, which smaller refreshes keep. Row effects run SCOPED during cold: each pass
-> arms the store with `Hub::watched_sessions` (the open `/ws/session` subscriptions), so an open
-> transcript receives its prioritized cold rows — appends push precise rows; a cold seal, retry sweep,
+> per-session family walk, which smaller refreshes keep. Every walk down a family, and every read
+> of one session's children, names `session_parent` (`INDEXED BY`, driven from the parent's side;
+> 2026-11-26): `ANALYZE` runs only at finalization, so a projection imported with no child
+> session keeps a statistic saying the index holds one key, and SQLite then planned each walk's
+> step as a scan of the session table (or an automatic index over all of it); the turn spans'
+> walk also scanned the whole message table, and now seeks each member's rows. A warm start's skim
+> read every session that way, one session at a time; it now reads the runtime's readiness in
+> one statement. The index is in the base DDL every open runs and no cold load drops it; a file
+> whose index was removed by hand still answers, each statement prepared without the hint.
+> Row effects run SCOPED during cold: each pass arms the store with `Hub::watched_sessions` (the
+> open `/ws/session` subscriptions), so an open transcript receives its prioritized cold rows — appends push precise rows; a cold seal, retry sweep,
 > abandon, or append renumber pushes one `SessionSwept` marker and the subscriber re-snapshots —
 > while unwatched sessions pay no mutation log at all (their metadata still flows), and the live
 > handoff widens the scope to every session. The cold phase itself is one named unit,
