@@ -393,7 +393,6 @@ fn a_not_ready_backend_adds_no_hit_and_makes_the_composite_not_ready() {
     for readiness in [
         SearchReadiness::Failed,
         SearchReadiness::Building,
-        SearchReadiness::CatchingUp,
         SearchReadiness::Stale,
     ] {
         let composite = CompositeSearch::new(
@@ -410,4 +409,27 @@ fn a_not_ready_backend_adds_no_hit_and_makes_the_composite_not_ready() {
         assert_eq!(output.state.readiness, readiness);
         assert_eq!(ids(&output), vec!["a1"], "{readiness:?}");
     }
+}
+
+#[test]
+fn a_catching_up_backend_keeps_its_hits_and_makes_the_composite_catching_up() {
+    let composite = CompositeSearch::new(
+        named(vec![
+            (
+                "a",
+                fake(state(SearchReadiness::Ready, None), vec![hit("a1", 1.0)]),
+            ),
+            (
+                "b",
+                fake(
+                    state(SearchReadiness::CatchingUp, None),
+                    vec![hit("b1", -9.0)],
+                ),
+            ),
+        ]),
+        keep_all(),
+    );
+    let output = composite.search(query(5)).unwrap();
+    assert_eq!(output.state.readiness, SearchReadiness::CatchingUp);
+    assert_eq!(ids(&output), vec!["b1", "a1"]);
 }

@@ -85,6 +85,16 @@ fn readiness_rank(readiness: SearchReadiness) -> u8 {
     }
 }
 
+/// The readiness under which a backend's hits are believed: the set under which
+/// the detached FTS5 backend answers with hits at all. A catching-up index
+/// answers from a consistent snapshot of what it has indexed.
+fn serves_hits(readiness: SearchReadiness) -> bool {
+    matches!(
+        readiness,
+        SearchReadiness::Ready | SearchReadiness::CatchingUp
+    )
+}
+
 /// Best first: bm25 rank ascending (lower is better), then `timeline_id`.
 fn best_first(a: &SearchHit, b: &SearchHit) -> Ordering {
     a.score
@@ -122,7 +132,7 @@ impl SearchBackend for CompositeSearch {
         let single = answers.len() == 1;
         let mut hits: Vec<SearchHit> = Vec::new();
         for (name, output) in answers {
-            if !single && output.state.readiness != SearchReadiness::Ready {
+            if !single && !serves_hits(output.state.readiness) {
                 continue;
             }
             hits.extend(output.hits.into_iter().filter(|hit| (self.keep)(name, hit)));
