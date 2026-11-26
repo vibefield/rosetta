@@ -6,11 +6,11 @@ import type { TurnSpan } from "./TurnSpan";
  * One top-level session with recorded activity in an `/api/activity`
  * window: its row as `/api/sessions` serves it, and its tree's turns.
  */
-export type ActivitySession = { session: SessionRow,
+export type ActivitySession = { session: SessionRow, 
 /**
  * The session tree's turns touching the window, oldest first.
  */
-turns: Array<TurnSpan>,
+turns: Array<TurnSpan>, 
 /**
  * True while the session's rows are behind the cold admission barrier:
  * its turns are not public yet, so `turns` is empty without meaning

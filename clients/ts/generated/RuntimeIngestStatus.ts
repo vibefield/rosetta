@@ -22,4 +22,8 @@ live_rows: number,
  * Last tick that moved data (events, admissions, rescans, or rows) —
  * idle polling does not count as activity.
  */
-last_activity_ms: number | null, };
+last_activity_ms: number | null, 
+/**
+ * As [`RuntimeBackfill::store`]: rows are keyed by (store, runtime id).
+ */
+store?: string | null, };

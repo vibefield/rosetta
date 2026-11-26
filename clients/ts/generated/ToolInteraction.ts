@@ -7,7 +7,7 @@ import type { ToolFailure } from "./ToolFailure";
 import type { ToolStatusFact } from "./ToolStatusFact";
 import type { ToolTiming } from "./ToolTiming";
 
-export type ToolInteraction = { correlation: ToolCorrelation, native: NativeToolRef, status: ToolStatusFact, action: ToolAction,
+export type ToolInteraction = { correlation: ToolCorrelation, native: NativeToolRef, status: ToolStatusFact, action: ToolAction, 
 /**
  * Recorded output media, independent of the current files named by the request.
  */

@@ -8,11 +8,11 @@ import type { IngestionState } from "./IngestionState";
  * routes and `daemon.ingest.run`. Ordinary progress stays in that existing
  * ingest block; it is not persisted in the control receipt.
  */
-export type Ingestion = { id: string,
+export type Ingestion = { id: string, 
 /**
  * Stable logical-index identity; pin it when creating a command.
  */
-index_id: string, revision: number, state: IngestionState, phase: IngestionPhase | null, created_at: number, updated_at: number,
+index_id: string, revision: number, state: IngestionState, phase: IngestionPhase | null, created_at: number, updated_at: number, 
 /**
  * Changes whenever recovery resets the RAM progress baseline.
  */

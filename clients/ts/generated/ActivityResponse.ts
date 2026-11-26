@@ -6,7 +6,7 @@ import type { ActivitySession } from "./ActivitySession";
  * when, newest recorded activity first. `truncated` says sessions beyond
  * the limit were left out.
  */
-export type ActivityResponse = { since_ms: number, until_ms: number,
+export type ActivityResponse = { since_ms: number, until_ms: number, 
 /**
  * The threshold a silence inside a turn passed to be reported as a gap.
  */

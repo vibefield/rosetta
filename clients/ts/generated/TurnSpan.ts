@@ -5,7 +5,7 @@ import type { TurnGap } from "./TurnGap";
 /**
  * One message group's activity inside the window.
  */
-export type TurnSpan = { group_id: string, kind: GroupKind, first_at: number, last_at: number,
+export type TurnSpan = { group_id: string, kind: GroupKind, first_at: number, last_at: number, 
 /**
  * Oldest first; empty when the turn never paused longer than the threshold.
  */
