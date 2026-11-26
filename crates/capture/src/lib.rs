@@ -39,6 +39,8 @@ pub use sqlite::{
     SqliteFileStatus, db_stamp, is_db_sidecar, open_in_place, snapshot as snapshot_db,
     sqlite_file_status,
 };
+#[cfg(feature = "statement-audit")]
+pub use sqlite::{StatementAudit, audit_statement};
 pub use tailer::{
     CommittedVerification, RawRecord, TailBatch, TailCheckpoint, TailConfig, TailItem, TailRead,
     Tailer, Transition,

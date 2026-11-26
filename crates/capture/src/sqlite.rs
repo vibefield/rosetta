@@ -20,9 +20,13 @@ use rusqlite::backup::{Backup, StepResult};
 
 use crate::{CaptureError, io_error};
 
+#[cfg(feature = "statement-audit")]
+mod audit;
 mod in_place;
 mod rows;
 
+#[cfg(feature = "statement-audit")]
+pub use audit::{StatementAudit, audit_statement};
 pub use in_place::{DbReader, InPlaceOutcome, ReadStats, ReadTxn, open_in_place};
 
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
