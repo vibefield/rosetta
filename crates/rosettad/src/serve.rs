@@ -1767,6 +1767,12 @@ fn run_warm_live_serve(
             Err(PipelineError::Cancelled) if stop.load(Ordering::SeqCst) => return Ok((store, 0)),
             Err(error) => return Err(format!("{name} warm metadata catch-up: {error}")),
         };
+        // A stop that arrived while the batch applied is honoured here, its
+        // rows committed: nothing below is owed to a daemon on its way out,
+        // least of all the mirror's refresh of what it just applied.
+        if stop.load(Ordering::SeqCst) {
+            return Ok((store, 0));
+        }
         if meta.walk_truncated
             || meta.files_unidentified > 0
             || meta.files_unfinished > 0
@@ -1809,6 +1815,9 @@ fn run_warm_live_serve(
     // inventory pass has its own process-local boundary. Publish its metadata
     // before recording it. A start that owes no first reading reopens no cold
     // phase and no progress meter.
+    if stop.load(Ordering::SeqCst) {
+        return Ok((store, 0));
+    }
     let metadata_absorbed = absorb_effects(&mut store, hub)? as u64;
     if metadata_complete {
         health.ingest_metadata_ready(now_ms());
@@ -1949,6 +1958,11 @@ fn drive_live_runners(
     search: &Fts5SidecarSearch,
     stop: &AtomicBool,
 ) -> Result<u64, String> {
+    // A stop that arrived on the way here is honoured before the mirror
+    // absorbs whatever the caller last committed.
+    if stop.load(Ordering::SeqCst) {
+        return Ok(0);
+    }
     store.observe_meta_effects();
     store.observe_effects();
     health.ingest_live();
