@@ -501,44 +501,103 @@ fn snapshot_and_document_groups_lost_before_capture_close_skipped() {
 
 /// Stands in for a document every read of which is unstable: a FIFO at its
 /// path whose writer hands each reader one byte its stated length never
-/// shows, however many times the read is retried.
+/// shows, however many times the read is retried. One reader at a time.
+///
+/// Nothing here depends on which thread runs first. A reader asleep in
+/// `open()` for a writer can miss one that opens, writes and closes before
+/// the reader runs again, and then sleeps for ever on a FIFO nothing opens.
+/// So the path only ever names a FIFO already open for writing, with its
+/// byte in it, and a reader's `open()` returns at once. The writer never
+/// blocks: it holds that write end until it sees, in the pipe's own count,
+/// that a reader took the byte; only then does it put the next FIFO at the
+/// path and close the old one. A reader's end of file therefore always
+/// follows its `open()`, and its next read finds the new FIFO.
 struct UnstableDocument {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     writer: Option<std::thread::JoinHandle<()>>,
 }
 
+/// A FIFO with its byte in it: the write end that holds it open, and a read
+/// end that never reads, through which the writer sees the pipe's count.
+struct PrimedFifo {
+    _write: std::fs::File,
+    read: std::fs::File,
+}
+
+impl PrimedFifo {
+    /// Make a FIFO at `path`, open both its ends without waiting, and write
+    /// its byte.
+    fn at(path: &Path) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path that outlives the call.
+        let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(
+            made,
+            0,
+            "mkfifo {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        // A non-blocking read open returns at once; the write open then has
+        // a reader, so it returns at once too.
+        let read = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .unwrap();
+        let mut write = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut write, b"x").unwrap();
+        Self {
+            _write: write,
+            read,
+        }
+    }
+
+    /// Whether the byte is still in the pipe, for no reader has taken it.
+    fn unread(&self) -> bool {
+        use std::os::fd::AsRawFd;
+
+        let mut queued: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one `c_int` through a pointer that
+        // outlives the call, about a descriptor `self` keeps open. It is
+        // asked of the read end: a FIFO's write end answers 0.
+        let status = unsafe { libc::ioctl(self.read.as_raw_fd(), libc::FIONREAD, &raw mut queued) };
+        assert_eq!(status, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+        queued > 0
+    }
+}
+
 impl UnstableDocument {
     fn at(path: &Path) -> Self {
-        let made = std::process::Command::new("mkfifo")
-            .arg(path)
-            .status()
-            .unwrap();
-        assert!(made.success(), "mkfifo {}", path.display());
+        // Each FIFO is primed beside the path, then renamed over it.
+        let next = path.with_extension("next-fifo");
+        let mut current = PrimedFifo::at(&next);
+        std::fs::rename(&next, path).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let writer = {
             let (path, stop) = (path.to_path_buf(), stop.clone());
             std::thread::spawn(move || {
-                loop {
-                    // Opening blocks until a reader opens the other end.
-                    let mut fifo = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-                    if stop.load(Ordering::SeqCst) {
-                        break;
+                while !stop.load(Ordering::SeqCst) {
+                    if current.unread() {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        continue;
                     }
-                    // A fresh FIFO for the next read prevents it from
-                    // opening this pipe while the previous writer closes:
-                    // that race can deliver an empty, apparently stable file.
-                    // Install the replacement before allowing this read's EOF.
-                    let next = path.with_extension("next-fifo");
-                    assert!(
-                        std::process::Command::new("mkfifo")
-                            .arg(&next)
-                            .status()
-                            .unwrap()
-                            .success()
-                    );
+                    // A reader took the byte, so its open has returned. The
+                    // next FIFO goes to the path before this one closes, so
+                    // this read's end of file sends the next read there; a
+                    // read that opened this pipe as it closed could otherwise
+                    // find it empty, an apparently stable file.
+                    let primed = PrimedFifo::at(&next);
                     std::fs::rename(&next, &path).unwrap();
-                    let _ = std::io::Write::write_all(&mut fifo, b"x");
+                    drop(std::mem::replace(&mut current, primed));
                 }
             })
         };
@@ -552,36 +611,63 @@ impl UnstableDocument {
 
 impl Drop for UnstableDocument {
     fn drop(&mut self) {
-        // Wake whichever FIFO the writer is opening. It may replace the
-        // path after our first wake, so repeat until it sees the stop flag.
-        // Opening both ends never waits for an unrelated writer to close.
+        // The writer never blocks, so it sees the stop flag within one pause
+        // and closes its last FIFO as it ends: nothing here waits for any
+        // other reader or writer.
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(writer) = self.writer.take() {
-            while !writer.is_finished() {
-                let _wake = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&self.path)
-                    .unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            writer.join().unwrap();
+        if let Some(writer) = self.writer.take()
+            && let Err(panic) = writer.join()
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
         }
         std::fs::remove_file(&self.path).unwrap();
     }
 }
 
+/// How long one read may take before the test calls it blocked: far longer
+/// than any read here takes, however loaded the machine.
+const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[test]
 fn unstable_document_never_delivers_an_empty_stable_read() {
     let root = TempDir::new().unwrap();
     let path = root.path().join("document");
-    let _document = UnstableDocument::at(&path);
-    for _ in 0..128 {
-        assert!(matches!(
-            rosetta_capture::document::snapshot(&path, 1024).unwrap(),
-            rosetta_capture::document::DocumentOutcome::Unstable
-        ));
+    let document = UnstableDocument::at(&path);
+    // The reads run on a thread of their own, so a read that blocks fails
+    // this test after READ_LIMIT instead of hanging the run.
+    let (sender, outcomes) = std::sync::mpsc::channel();
+    let reader = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            for _ in 0..128 {
+                let outcome = rosetta_capture::document::snapshot(&path, 1024);
+                if sender.send(outcome).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    for read in 1..=128 {
+        let outcome = match outcomes.recv_timeout(READ_LIMIT) {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "read {read} of 128 is still blocked after {READ_LIMIT:?}: its FIFO never opened or never ended"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the reader stopped before read {read} of 128")
+            }
+        };
+        assert!(
+            matches!(
+                outcome,
+                Ok(rosetta_capture::document::DocumentOutcome::Unstable)
+            ),
+            "read {read} of 128: {outcome:?}"
+        );
     }
+    reader.join().unwrap();
+    drop(document);
 }
 
 #[test]
@@ -600,11 +686,12 @@ fn unstable_document_cleanup_does_not_wait_for_other_writers() {
         done.send(()).unwrap();
     });
     let result = completion.recv_timeout(std::time::Duration::from_secs(5));
-    // Release the extra writer even on failure so the old EOF wait can
-    // finish and the regression reports a failure instead of hanging.
+    // Release the extra writer whatever happened, and join the cleanup only
+    // once it is known to have ended, so a cleanup that blocks fails this
+    // test instead of hanging the run.
     drop(other_writer);
-    cleanup.join().unwrap();
     assert!(result.is_ok(), "cleanup waited for another writer to close");
+    cleanup.join().unwrap();
     assert!(!path.exists());
 }
 
