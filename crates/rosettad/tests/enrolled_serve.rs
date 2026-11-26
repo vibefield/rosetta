@@ -440,8 +440,17 @@ fn a_kind_the_file_stops_naming_is_revoked_and_reads_disabled_on_both_routes() {
     assert_eq!(row["enabled"], false, "{runtimes}");
 
     // Nothing is watched, and the standing projection is untouched and public.
-    let status = http_get(&origin, "/api/status");
-    assert_eq!(status["daemon"]["ingest"]["phase"], "live", "{status}");
+    // A warm start says live once its runners (none here) tail, which may be a
+    // moment after the roll call is published.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        let status = http_get(&origin, "/api/status");
+        if status["daemon"]["ingest"]["phase"] == "live" {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "never live: {status}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(
         status["daemon"]["runtimes"].as_array().map(Vec::len),
         Some(0),
