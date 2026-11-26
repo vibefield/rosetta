@@ -308,6 +308,49 @@ fn a_line_appended_while_down_is_read_by_the_first_tail_and_a_new_session_by_the
     assert!(exit.success(), "{exit}");
 }
 
+/// The first tail's work before any inventory does not grow with the history:
+/// it asks the store about the census's newest transcripts only, a bounded
+/// number of them, and stats those. On a history larger than that bound, the
+/// line appended while the daemon was down, its file the newest, is still read
+/// by the first tail; everything else waits for the inventory, as before.
+#[test]
+fn the_first_tail_reads_the_newest_sources_only() {
+    let bound = rosetta_pipeline::LiveRunner::FIRST_TAIL_SOURCES as u64;
+    let bench = Bench::imported(200);
+    assert!(bound < 201, "the history outgrows the bound");
+    bench.write_line(
+        KNOWN_SESSION,
+        "xochiquetzal appended while the daemon was down",
+    );
+
+    let mut daemon = Daemon::start(&bench, &["--profile"]);
+    let tail = daemon.until(|event| stage_of(event, "warm-tail").is_some());
+    let stated = counter(&tail, "live poll files");
+    assert!(
+        (1..=bound).contains(&stated),
+        "the first tail stat'ed {stated} of 201 known sources, bound {bound}: {tail}"
+    );
+    assert_eq!(
+        counter(&tail, "live poll cursor reads"),
+        0,
+        "the first tail reads no cursor row one at a time: {tail}"
+    );
+    assert!(
+        counter(&tail, "records framed") >= 1,
+        "the appended record was framed by the first tail: {tail}"
+    );
+    let runtime = ids::runtime_id("claude-code", "~/.claude");
+    let known = ids::session_id(&runtime, KNOWN_SESSION);
+    daemon.eventually("the appended line is readable", |daemon| {
+        daemon
+            .get(&format!("/api/sessions/{known}/timeline?limit=50"))
+            .to_string()
+            .contains("xochiquetzal")
+    });
+    let exit = daemon.interrupt();
+    assert!(exit.success(), "{exit}");
+}
+
 /// A stop at the ready line, while the first tail or the inventory runs,
 /// ends the process cleanly.
 #[cfg(unix)]

@@ -378,18 +378,20 @@ impl<'a> LiveRunner<'a> {
     /// holds, before any inventory is taken, so that a restart tails what it
     /// knows before it reads the head and tail of every file it has.
     ///
-    /// `known` is the store's [`rosetta_store::queries::known_sources`] and
-    /// `census` the file names and stats discovery already took. Nothing is
-    /// read to decide what to tail. A source is kept only when the census
-    /// names its file, its stream is a plain transcript read by lines, its
-    /// session is the source's alone and already read, its checkpoint was
-    /// written by this normalizer, and the folder policy keeps its session;
-    /// a kept source is streamed only when it projected a row, whose writer
-    /// version stands in for the one a skim reads from the file's head.
+    /// `known` is the store's [`rosetta_store::queries::known_sources`] of
+    /// the paths [`LiveRunner::first_tail_paths`] names, and `census` the
+    /// file names and stats discovery already took. Nothing is read to decide
+    /// what to tail. A source is kept only when the census names its file,
+    /// its stream is a plain transcript read by lines, its session is read
+    /// whole (indexed) and has no other source among `known`, its checkpoint
+    /// was written by this normalizer, and the folder policy keeps its
+    /// session; a kept source is streamed only when it projected a row, whose
+    /// writer version stands in for the one a skim reads from the file's head.
     /// Every other source waits for the inventory's roster, which
     /// [`LiveRunner::take_inventory`] hands over. Every checkpoint read is
     /// kept as poll evidence, so no catch-up of this runner reads a cursor
-    /// row the statement already returned.
+    /// row the statement already returned; the catch-up after the inventory
+    /// reads every other source's from its cursor row once, as before.
     ///
     /// Until that hand-over, [`LiveRunner::catch_up`] tails only this roster
     /// and admits nothing (see [`LiveRunner::catch_up`]).

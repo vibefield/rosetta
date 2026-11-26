@@ -1736,8 +1736,9 @@ fn run_warm_live_serve(
     // every file it has, which on a large history is most of a restart. A
     // line appended while the daemon was down to a session the projection
     // already holds needs none of that: each runtime's runner is built from
-    // its known sources and caught up on them first, and its rows are
-    // published, before any runtime's inventory starts.
+    // the known sources of its newest transcripts and caught up on them
+    // first, and its rows are published, before any runtime's inventory
+    // starts. That work is bounded, whatever the history's size.
     let mut early_published = 0;
     let mut tailing = Vec::new();
     for target in consented_targets(targets, consented) {
@@ -1950,9 +1951,10 @@ fn run_warm_live_serve(
 
 /// One runtime's first tail at a warm start, before any inventory: arm its
 /// watcher, open its ledger, build its runner from the sources the projection
-/// already holds (one store read, the census discovery took) and catch those
-/// up. The rows are committed; the caller publishes them. `None` when a stop
-/// arrived.
+/// already holds among the census's newest transcripts (one store read of a
+/// bounded number of paths, never every cursor of the runtime) and catch
+/// those up. The rows are committed; the caller publishes them. `None` when a
+/// stop arrived.
 #[allow(clippy::too_many_arguments)]
 fn warm_tail(
     target: &RuntimeTarget,
@@ -1974,9 +1976,14 @@ fn warm_tail(
         NotifyEvents::watch_with_wake(&target.root, wake).map_err(|error| error.to_string())?;
     let runtime = target.enabled_runtime();
     let ledger = open_runtime_ledger(public_ledgers, &runtime)?;
+    let newest = LiveRunner::first_tail_paths(
+        target.adapter,
+        &target.census.inventory,
+        LiveRunner::FIRST_TAIL_SOURCES,
+    );
     let known = instrument
         .time(Metric::LivePollCheckpointNanos, || {
-            queries::known_sources(store.conn(), &runtime.id, None)
+            queries::known_sources(store.conn(), &runtime.id, &newest, false)
         })
         .map_err(|error| format!("{name} known sources: {error:?}"))?;
     let mut runner = match LiveRunner::from_known_sources(

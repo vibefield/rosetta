@@ -6,7 +6,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rosetta_adapter_claude_code::ClaudeCodeAdapter;
 use rosetta_adapter_support::AgentAdapter;
@@ -79,18 +79,38 @@ fn quiet() -> LiveOptions {
     }
 }
 
+/// Every source the import read, by path.
+fn all_paths(h: &Harness) -> Vec<&str> {
+    h.files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect()
+}
+
+/// A runner over every source the projection holds.
 fn known_runner<'a>(
     h: &Harness,
     adapter: &'a ClaudeCodeAdapter,
     census: &[ScannedFile],
     opts: IngestOptions,
 ) -> LiveRunner<'a> {
-    let known = queries::known_sources(h.store.conn(), &h.runtime.id, None).unwrap();
+    let known =
+        queries::known_sources(h.store.conn(), &h.runtime.id, &all_paths(h), false).unwrap();
     assert_eq!(
         known.len(),
         h.files.len(),
         "every source is known: {known:?}"
     );
+    runner_over(h, adapter, census, opts, known)
+}
+
+fn runner_over<'a>(
+    h: &Harness,
+    adapter: &'a ClaudeCodeAdapter,
+    census: &[ScannedFile],
+    opts: IngestOptions,
+    known: Vec<queries::KnownSource>,
+) -> LiveRunner<'a> {
     LiveRunner::from_known_sources(
         adapter,
         h.runtime.clone(),
@@ -162,6 +182,35 @@ fn checkpoint_of(h: &Harness, path: &str) -> String {
         .checkpoint
 }
 
+/// Set a file's modification time and leave its bytes alone.
+fn set_modified(path: &Path, at: SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+/// Take the inventory as a warm start does after its first tail, hand it to
+/// the runner, and catch up.
+fn inventory_and_catch_up(h: &mut Harness, runner: &mut LiveRunner<'_>, census: &[ScannedFile]) {
+    let (meta, roster) = meta_ingest_inventory_into(
+        &ClaudeCodeAdapter,
+        &h.runtime,
+        &h.root,
+        &mut h.store,
+        census,
+        false,
+        &IngestOptions::default(),
+        &h.instrument,
+        runner.ledger_mut(),
+    )
+    .unwrap();
+    runner.take_inventory(roster, meta.admission_sources);
+    runner.catch_up(&mut h.store, &h.instrument).unwrap();
+}
+
 #[test]
 fn a_line_appended_to_a_known_session_is_read_by_one_catch_up_without_an_inventory() {
     let mut h = imported();
@@ -202,12 +251,12 @@ fn a_line_appended_to_a_known_session_is_read_by_one_catch_up_without_an_invento
     );
 }
 
-/// The one read in its two modes: every known source with no row read, or
-/// the named ones with the writer version of the first row each projected.
+/// The one read of the named sources, with no row read, or with the writer
+/// version of the first row each projected; an unknown path names nothing.
 #[test]
 fn the_known_sources_read_names_a_sources_first_row_only_when_asked() {
     let h = imported();
-    let all = queries::known_sources(h.store.conn(), &h.runtime.id, None).unwrap();
+    let all = queries::known_sources(h.store.conn(), &h.runtime.id, &all_paths(&h), false).unwrap();
     assert_eq!(all.len(), h.files.len());
     assert!(all.iter().all(|source| source.first_row.is_none()));
     let first = all
@@ -224,7 +273,8 @@ fn the_known_sources_read_names_a_sources_first_row_only_when_asked() {
     let named = queries::known_sources(
         h.store.conn(),
         &h.runtime.id,
-        Some(&[target, "no/such.jsonl"]),
+        &[target, "no/such.jsonl"],
+        true,
     )
     .unwrap();
     assert_eq!(named.len(), 1, "an unknown path names nothing: {named:?}");
@@ -498,4 +548,150 @@ fn a_stop_before_the_first_tail_reads_nothing() {
     assert_eq!(runner.report().stream.files, 0);
     assert_eq!(rows_holding(&h.store, &target.session_id, "tlazolteotl"), 0);
     assert_eq!(checkpoint_of(&h, &target.relative_path), untouched);
+}
+
+/// The paths the first tail asks the store about: the census's most recently
+/// modified plain transcripts, newest first, at most the limit. A newer file
+/// of a stream nothing reads by lines takes no place among them.
+#[test]
+fn the_first_tail_asks_for_the_newest_transcripts_only() {
+    let h = imported();
+    let now = SystemTime::now();
+    // Every transcript an hour old, then three of them newer, one by one.
+    for file in &h.files {
+        set_modified(
+            &h.root.join(&file.relative_path),
+            now - Duration::from_secs(3600),
+        );
+    }
+    let newer: Vec<&str> = [4, 7, 2]
+        .iter()
+        .map(|&index| h.files[index].relative_path.as_str())
+        .collect();
+    for (rank, path) in newer.iter().enumerate() {
+        set_modified(
+            &h.root.join(path),
+            now - Duration::from_secs(60 * (3 - rank as u64)),
+        );
+    }
+    // Newer still: a prompt history, lines appended to as a transcript is,
+    // and a to-do list, neither of them a session's transcript.
+    std::fs::write(h.root.join("history.jsonl"), "{}\n").unwrap();
+    std::fs::create_dir_all(h.root.join("todos")).unwrap();
+    std::fs::write(h.root.join("todos/newest.json"), "[]").unwrap();
+    let census = census(&h);
+    for other in ["history.jsonl", "todos/newest.json"] {
+        assert!(
+            census.iter().any(|file| file.relative_path == other),
+            "the census names {other}"
+        );
+    }
+
+    let adapter = &ClaudeCodeAdapter;
+    assert_eq!(
+        LiveRunner::first_tail_paths(adapter, &census, 2),
+        vec![newer[2], newer[1]]
+    );
+    assert_eq!(
+        LiveRunner::first_tail_paths(adapter, &census, 3),
+        vec![newer[2], newer[1], newer[0]]
+    );
+    assert_eq!(
+        LiveRunner::first_tail_paths(adapter, &census, 100).len(),
+        h.files.len(),
+        "every transcript, and nothing else"
+    );
+}
+
+/// A known source that grew while its file kept an older time than the
+/// newest transcripts is not among them: the first tail reads neither its
+/// cursor nor its file, and the catch-up after the inventory reads both, as
+/// before.
+#[test]
+fn a_source_outside_the_newest_is_read_after_the_inventory() {
+    let adapter = &ClaudeCodeAdapter;
+    let mut h = imported();
+    let old = h.files[0].clone();
+    let cwd = cwd_of(&h.store, &old.session_id);
+    append_user_line(
+        &h.root.join(&old.relative_path),
+        &old.native_session_id,
+        &cwd,
+        "tlaloc in an older file",
+    );
+    let now = SystemTime::now();
+    for file in &h.files {
+        let ago = if file.relative_path == old.relative_path {
+            3600
+        } else {
+            60
+        };
+        set_modified(
+            &h.root.join(&file.relative_path),
+            now - Duration::from_secs(ago),
+        );
+    }
+    let census = census(&h);
+    let limit = 3;
+    let newest = LiveRunner::first_tail_paths(adapter, &census, limit);
+    assert_eq!(newest.len(), limit);
+    assert!(!newest.contains(&old.relative_path.as_str()));
+    let known = queries::known_sources(h.store.conn(), &h.runtime.id, &newest, false).unwrap();
+    assert_eq!(known.len(), limit, "{known:?}");
+
+    let before = h.instrument.snapshot();
+    let mut runner = runner_over(&h, adapter, &census, IngestOptions::default(), known);
+    runner.catch_up(&mut h.store, &h.instrument).unwrap();
+    let moved = h.instrument.snapshot().delta_since(&before);
+    assert_eq!(
+        moved.get(Metric::LivePollFiles),
+        limit as u64,
+        "only the newest are stat'ed"
+    );
+    assert_eq!(runner.report().stream.files, 0);
+    assert_eq!(rows_holding(&h.store, &old.session_id, "tlaloc"), 0);
+
+    let before = h.instrument.snapshot();
+    inventory_and_catch_up(&mut h, &mut runner, &census);
+    assert_eq!(rows_holding(&h.store, &old.session_id, "tlaloc"), 1);
+    let moved = h.instrument.snapshot().delta_since(&before);
+    assert_eq!(
+        moved.get(Metric::LivePollCursorReads),
+        (h.files.len() - limit) as u64,
+        "every other source's evidence is read from its cursor row once"
+    );
+}
+
+/// A session still streaming settles its readiness across all its sources,
+/// and one of them may be unfinished outside the rows the first tail reads:
+/// the first tail leaves it to the inventory's runner.
+#[test]
+fn a_session_still_streaming_waits_for_the_inventory() {
+    let adapter = &ClaudeCodeAdapter;
+    let mut h = imported();
+    let streaming = h.files[0].clone();
+    h.store
+        .set_session_stream_state(&streaming.session_id, StreamState::Streaming)
+        .unwrap();
+    let cwd = cwd_of(&h.store, &streaming.session_id);
+    append_user_line(
+        &h.root.join(&streaming.relative_path),
+        &streaming.native_session_id,
+        &cwd,
+        "tepeyollotl in a session still streaming",
+    );
+    let census = census(&h);
+    let mut runner = known_runner(&h, adapter, &census, IngestOptions::default());
+    runner.catch_up(&mut h.store, &h.instrument).unwrap();
+    assert_eq!(runner.report().stream.files, 0, "it is not tailed early");
+    assert_eq!(
+        rows_holding(&h.store, &streaming.session_id, "tepeyollotl"),
+        0
+    );
+
+    inventory_and_catch_up(&mut h, &mut runner, &census);
+    assert_eq!(
+        rows_holding(&h.store, &streaming.session_id, "tepeyollotl"),
+        1
+    );
 }

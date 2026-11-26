@@ -982,8 +982,8 @@ pub struct KnownSource {
     pub stream_state: StreamState,
     /// The cursor's opaque checkpoint, exactly as committed.
     pub checkpoint: String,
-    /// The first message row this source projected, read only for the paths
-    /// a caller names (see [`known_sources`]); `None` otherwise, and when the
+    /// The first message row this source projected, read only when a caller
+    /// asks for it (see [`known_sources`]); `None` otherwise, and when the
     /// source projected no row.
     pub first_row: Option<FirstRow>,
 }
@@ -995,43 +995,44 @@ pub struct FirstRow {
     pub agent_version: Option<String>,
 }
 
-/// The statement [`known_sources`] runs, in one of two modes set by `?2`.
-/// NULL: every bound source of the runtime, scanned once, no row read. A JSON
-/// array of paths: only those, each found by the runtime's path index, with
-/// the first row it projected, by its offset in the source, a key no walk can
-/// reorder (its rows through `message_src`; '' marks a row that recorded no
-/// writer version, NULL a source that projected none). Each arm's guard is
-/// constant, so only one arm runs.
+/// The statement [`known_sources`] runs. `?2` is a JSON array of paths, each
+/// found by the runtime's path index. When `?3` is true each row also carries
+/// the first row its source projected, by its offset in the source, a key no
+/// walk can reorder (its rows through `message_src`; '' marks a row that
+/// recorded no writer version, NULL a source that projected none); when it is
+/// false that seek is never made.
 const KNOWN_SOURCES: &str = "SELECT c.path, c.stream, c.session_id, s.native_session_id,
-            s.cwd, s.parent_session_id, s.stream_state, c.checkpoint, NULL
-       FROM ingest_cursor c JOIN session s ON s.id = c.session_id
-      WHERE ?2 IS NULL AND c.runtime_id = ?1
-     UNION ALL
-     SELECT c.path, c.stream, c.session_id, s.native_session_id,
             s.cwd, s.parent_session_id, s.stream_state, c.checkpoint,
-            (SELECT ifnull(m.agent_version, '') FROM message m
-              WHERE m.src_cursor = c.id AND m.src_offset IS NOT NULL
-              ORDER BY m.src_offset LIMIT 1)
+            CASE WHEN ?3 THEN
+              (SELECT ifnull(m.agent_version, '') FROM message m
+                WHERE m.src_cursor = c.id AND m.src_offset IS NOT NULL
+                ORDER BY m.src_offset LIMIT 1)
+            END
        FROM json_each(?2) AS named
        JOIN ingest_cursor c ON c.runtime_id = ?1 AND c.path = named.value
-       JOIN session s ON s.id = c.session_id
-      WHERE ?2 IS NOT NULL";
+       JOIN session s ON s.id = c.session_id";
 
-/// The sources of one runtime that are bound to a projected session, with
-/// their committed checkpoints, in one statement: all of them (`first_rows_of`
-/// `None`), or the named paths with the first row each projected. A warm
-/// start tails the sources it knows before it takes the runtime's inventory;
-/// a cursor read per source would cost a round trip each on a history of
-/// tens of thousands, and a row read per source a seek into the message
-/// table each, which is why only the sources it streams ask for theirs.
+/// Those of `paths` that are sources of one runtime bound to a projected
+/// session, with their committed checkpoints, in one statement; a path the
+/// runtime does not hold, or holds unbound, names nothing. With `first_rows`,
+/// each with the first row it projected.
+///
+/// A caller names the paths it needs and never every source a runtime holds:
+/// a checkpoint carries its adapter's resumable state and can outgrow its
+/// page, so reading all of them reads most of the cursor table, seconds on a
+/// cold page cache at tens of thousands of sources. A cursor read per source
+/// would cost a round trip each, and a row read per source a seek into the
+/// message table each, which is why only the sources a caller streams ask for
+/// their first rows.
 pub fn known_sources(
     conn: &Connection,
     runtime_id: &str,
-    first_rows_of: Option<&[&str]>,
+    paths: &[&str],
+    first_rows: bool,
 ) -> Result<Vec<KnownSource>, StoreError> {
-    let named = first_rows_of.map(serde_json::to_string).transpose()?;
+    let named = serde_json::to_string(paths)?;
     let mut statement = conn.prepare_cached(KNOWN_SOURCES)?;
-    let rows = statement.query_map(params![runtime_id, named], |row| {
+    let rows = statement.query_map(params![runtime_id, named, first_rows], |row| {
         let state: String = row.get(6)?;
         let first_row: Option<String> = row.get(8)?;
         Ok(KnownSource {
