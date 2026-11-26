@@ -367,6 +367,7 @@ impl DaemonHealth {
                         sessions_total: entry.sessions_total,
                         records: entry.records,
                         admission_course: entry.admission_course,
+                        store: None,
                     };
                     if let Some(live) = live {
                         match entry.state {
@@ -430,12 +431,14 @@ impl DaemonHealth {
                     admissions: entry.latest.admissions,
                     live_rows: entry.latest.live_rows,
                     last_activity_ms: entry.last_activity_ms,
+                    store: None,
                 })
                 .collect(),
             hub: hub.status(),
             ingest: self.ingest_progress(),
             storage: footprint.storage,
             memory: footprint.memory,
+            stores: None,
         }
     }
 }

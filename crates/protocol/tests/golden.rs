@@ -13,8 +13,9 @@ use rosetta_core::timeline::{
     ArtifactKind, CanonicalText, CollaborationChannel, CollaborationEvent, CollaborationEventKind,
     CollaborationStatus, CorrelationDerivation, GroupDerivation, GroupKind, NativeToolRef, Notice,
     ParticipantColor, Provenance, ResponseGroup, ShellOutcome, StatusBasis, TaskOp, TaskSnapshot,
-    TaskSnapshotItem, TimelineBody, TimelineEntry, TimelineGroup, ToolAction, ToolCorrelation,
-    ToolInteraction, ToolStatus, ToolStatusFact, WorkflowRunStatus,
+    TaskSnapshotItem, TimelineBody, TimelineEntry, TimelineGroup, ToolAction, ToolActionKind,
+    ToolCorrelation, ToolInteraction, ToolStatus, ToolStatusFact, TurnEndOutcome,
+    WorkflowRunStatus,
 };
 use rosetta_protocol::{
     ActivityResponse, ActivitySession, DayUsageResponse, ModelHour, PricingResponse, PricingSource,
@@ -36,6 +37,13 @@ use rosetta_protocol::{
 use rosetta_protocol::{
     ArtifactEntry, ArtifactExportRequest, ArtifactExportResponse, ArtifactListRequest,
     ArtifactPage, ExportEnvironment, ExportMethod, ExportShell, ExportedObject, ExportedShell,
+};
+use rosetta_protocol::{
+    ConversationTurn, DeleteStoreResponse, KindCount, LegacyState, LegacyStore, McpCalls,
+    ReloadResponse, ReloadedStore, SelectedSession, SelectionState, SplitState, StoreChange,
+    StoreRow, StoreSession, StoreSessionsResponse, StoreSource, StoreSourceState, StoreSplit,
+    StoreState, StoreStatus, StoresResponse, TurnMark, TurnOutcome, TurnOutline, TurnPage,
+    TurnPart, TurnRun, TurnState,
 };
 
 const GOLDEN_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/wire.json");
@@ -465,6 +473,449 @@ fn timeline_meta() -> TimelineMeta {
     }
 }
 
+/// A turn's end, as an adapter projects it: a `system` row after the turn's
+/// last row.
+fn turn_ended_entry() -> TimelineEntry {
+    TimelineEntry {
+        timeline_id: "t-turn-end".into(),
+        session_id: "s1".into(),
+        ordinal: 10,
+        group: TimelineGroup {
+            id: "turn-end-1".into(),
+            kind: GroupKind::SystemCycle,
+            derivation: GroupDerivation::Native,
+        },
+        response: None,
+        block_index: None,
+        native_id: Some("api-error-1".into()),
+        parent_native_id: Some("u1".into()),
+        at: Some(3_900_000),
+        model: None,
+        effort: None,
+        body: TimelineBody::Notice {
+            notice: Notice::TurnEnded {
+                outcome: TurnEndOutcome::Failed,
+                reason: Some("API Error: 529 Overloaded".into()),
+            },
+        },
+        parent_tool_native_id: None,
+        usage: TokenSnapshot::default(),
+        cost: None,
+        provenance: Provenance {
+            agent_version: Some("2.1.240".into()),
+            src_cursor: Some(4),
+            src_offset: Some(4096),
+        },
+    }
+}
+
+/// One row of a turn: the prompt (a `user` row) or the reply (an `agent` row).
+fn turn_row(timeline_id: &str, ordinal: i64, at: i64, body: TimelineBody) -> TimelineEntry {
+    let prompt = matches!(body, TimelineBody::User { .. });
+    TimelineEntry {
+        timeline_id: timeline_id.into(),
+        session_id: "s1".into(),
+        ordinal,
+        group: TimelineGroup {
+            id: if prompt { "t-41" } else { "t-41-cycle" }.into(),
+            kind: if prompt {
+                GroupKind::HumanTurn
+            } else {
+                GroupKind::AgentCycle
+            },
+            derivation: GroupDerivation::Native,
+        },
+        response: (!prompt).then(|| ResponseGroup {
+            id: "response-46".into(),
+            derivation: GroupDerivation::Native,
+        }),
+        block_index: (!prompt).then_some(0),
+        native_id: Some(format!("native-{timeline_id}")),
+        parent_native_id: None,
+        at: Some(at),
+        model: (!prompt).then(|| "claude-opus-5".into()),
+        effort: None,
+        body,
+        parent_tool_native_id: None,
+        usage: TokenSnapshot::default(),
+        cost: None,
+        provenance: Provenance {
+            agent_version: Some("2.1.240".into()),
+            src_cursor: Some(7),
+            src_offset: Some(ordinal * 100),
+        },
+    }
+}
+
+/// Two calls on an MCP server, and the run's tool rows by canonical kind.
+fn notes_digest() -> (Vec<McpCalls>, Vec<KindCount>) {
+    (
+        vec![McpCalls {
+            server: "notes".into(),
+            calls: 2,
+        }],
+        vec![
+            KindCount {
+                kind: ToolActionKind::FileChange,
+                count: 2,
+            },
+            KindCount {
+                kind: ToolActionKind::Shell,
+                count: 5,
+            },
+        ],
+    )
+}
+
+/// A closed turn: its prompt, one run of nine tools (two of them on an MCP
+/// server) and its reply, finished.
+fn finished_turn() -> ConversationTurn {
+    let (mcp, kinds) = notes_digest();
+    ConversationTurn {
+        key: "t-41".into(),
+        session_id: "s1".into(),
+        first_ordinal: 812,
+        last_ordinal: 847,
+        prompt: Some(turn_row(
+            "t-41",
+            812,
+            1_764_099_950_000,
+            TimelineBody::User {
+                text: Some(CanonicalText::inline("Add a notes tool and wire it in").unwrap()),
+                attachments: vec![],
+            },
+        )),
+        parts: vec![
+            TurnPart::Run {
+                run: TurnRun {
+                    first_ordinal: 813,
+                    last_ordinal: 845,
+                    first_at: Some(1_764_099_960_000),
+                    last_at: Some(1_764_099_990_000),
+                    tools: 9,
+                    mcp: mcp.clone(),
+                    kinds: kinds.clone(),
+                    thoughts: 3,
+                    failed: 0,
+                    running: 0,
+                    media: vec![],
+                    media_omitted: 0,
+                },
+            },
+            TurnPart::Reply {
+                row: Box::new(turn_row(
+                    "t-46",
+                    846,
+                    1_764_100_000_000,
+                    TimelineBody::Agent {
+                        text: Some(CanonicalText::inline("The notes tool is in.").unwrap()),
+                        attachments: vec![],
+                        citations: vec![],
+                    },
+                )),
+            },
+        ],
+        parts_omitted: 0,
+        tools: 9,
+        mcp,
+        kinds,
+        thoughts: 3,
+        failed: 0,
+        running: 0,
+        first_at: Some(1_764_099_950_000),
+        last_at: Some(1_764_100_000_000),
+        outcome: TurnOutcome {
+            state: TurnState::Finished,
+            reason: None,
+            at: Some(1_764_100_000_000),
+        },
+    }
+}
+
+/// The session's newest turn while its agent works: one tool still running,
+/// no reply yet, no recorded end.
+fn open_turn() -> ConversationTurn {
+    ConversationTurn {
+        key: "t-48".into(),
+        session_id: "s1".into(),
+        first_ordinal: 848,
+        last_ordinal: 849,
+        prompt: Some(turn_row(
+            "t-48",
+            848,
+            1_764_100_100_000,
+            TimelineBody::User {
+                text: Some(CanonicalText::inline("Now run the tests").unwrap()),
+                attachments: vec![],
+            },
+        )),
+        parts: vec![TurnPart::Run {
+            run: TurnRun {
+                first_ordinal: 849,
+                last_ordinal: 849,
+                first_at: Some(1_764_100_101_000),
+                last_at: Some(1_764_100_101_000),
+                tools: 1,
+                mcp: vec![],
+                kinds: vec![KindCount {
+                    kind: ToolActionKind::Shell,
+                    count: 1,
+                }],
+                thoughts: 0,
+                failed: 0,
+                running: 1,
+                media: vec![],
+                media_omitted: 0,
+            },
+        }],
+        parts_omitted: 0,
+        tools: 1,
+        mcp: vec![],
+        kinds: vec![KindCount {
+            kind: ToolActionKind::Shell,
+            count: 1,
+        }],
+        thoughts: 0,
+        failed: 0,
+        running: 1,
+        first_at: Some(1_764_100_100_000),
+        last_at: Some(1_764_100_101_000),
+        outcome: TurnOutcome {
+            state: TurnState::Open,
+            reason: None,
+            at: None,
+        },
+    }
+}
+
+fn turn_outline() -> TurnOutline {
+    TurnOutline {
+        session_id: "s1".into(),
+        watermark: "3.9.120".into(),
+        turns: vec![
+            TurnMark {
+                key: "t-38".into(),
+                first_ordinal: 790,
+                last_ordinal: 811,
+                first_at: Some(1_764_099_000_000),
+                last_at: Some(1_764_099_900_000),
+                preview: Some("Read the failing test".into()),
+                state: TurnState::CutOff,
+                media: 1,
+            },
+            TurnMark {
+                key: "t-41".into(),
+                first_ordinal: 812,
+                last_ordinal: 847,
+                first_at: Some(1_764_099_950_000),
+                last_at: Some(1_764_100_000_000),
+                preview: Some("Add a notes tool and wire it in".into()),
+                state: TurnState::Finished,
+                media: 0,
+            },
+            TurnMark {
+                key: "t-48".into(),
+                first_ordinal: 848,
+                last_ordinal: 849,
+                first_at: Some(1_764_100_100_000),
+                last_at: Some(1_764_100_101_000),
+                preview: Some("Now run the tests".into()),
+                state: TurnState::Open,
+                media: 0,
+            },
+        ],
+        withheld: false,
+    }
+}
+
+/// `GET /api/stores`, value for value the example hosts mirror.
+fn stores_response() -> StoresResponse {
+    StoresResponse {
+        format: 2,
+        stores: vec![StoreRow {
+            name: "beta".into(),
+            state: StoreState::Live,
+            named: true,
+            sources: vec![StoreSource {
+                kind: "claude-code".into(),
+                root: Some("/srv/agents/p1/claude".into()),
+                runtime_id: "9a…".into(),
+                label: Some("One".into()),
+                state: StoreSourceState::Active,
+            }],
+            sessions: 412,
+            bytes: Some(52_428_800),
+            measured_at: Some(1_764_100_000_000),
+            canonical_ready: true,
+            search: SearchState {
+                readiness: SearchReadiness::Ready,
+                progress: None,
+                projection_epoch: Some("…".into()),
+                revision: Some(3),
+            },
+            error: None,
+        }],
+        legacy: Some(LegacyStore {
+            state: LegacyState::Serving,
+            bytes: Some(734_003_200),
+        }),
+        split: Some(StoreSplit {
+            state: SplitState::Running,
+            stores_done: 2,
+            stores_total: 7,
+            unassigned_sessions: 0,
+        }),
+    }
+}
+
+/// `GET /api/stores/{name}/sessions`, value for value the example hosts mirror.
+fn store_sessions() -> StoreSessionsResponse {
+    StoreSessionsResponse {
+        name: "beta".into(),
+        sessions: vec![StoreSession {
+            kind: "claude-code".into(),
+            root: Some("/srv/agents/p1/claude".into()),
+            runtime_id: "9a…".into(),
+            native_session_id: "5f0c2a9e-…".into(),
+            session_id: "c41e…".into(),
+            cwd: Some("/srv/work/app".into()),
+            first_at: Some(1_764_090_000_000),
+            last_at: Some(1_764_100_000_000),
+            bytes: None,
+        }],
+        next: None,
+    }
+}
+
+/// `POST /api/enrollment/reload`, value for value the example hosts mirror.
+fn reload_response() -> ReloadResponse {
+    ReloadResponse {
+        format: 2,
+        stores: vec![
+            ReloadedStore {
+                name: "gamma".into(),
+                change: StoreChange::Updated,
+                sessions: None,
+                bytes: None,
+                removed: None,
+            },
+            ReloadedStore {
+                name: "delta-g2".into(),
+                change: StoreChange::Added,
+                sessions: None,
+                bytes: None,
+                removed: None,
+            },
+            ReloadedStore {
+                name: "delta".into(),
+                change: StoreChange::Deleted,
+                sessions: Some(1_842),
+                bytes: Some(4_402_341_478),
+                removed: Some(true),
+            },
+        ],
+        selected: vec![SelectedSession {
+            store: "gamma".into(),
+            kind: "claude-code".into(),
+            root: None,
+            native_session_id: "5f0c2a9e-…".into(),
+            session_id: "c41e…".into(),
+            state: SelectionState::Listed,
+        }],
+        removed_sessions: 0,
+        split: None,
+    }
+}
+
+/// `POST /api/stores/{name}/delete`, value for value the example hosts mirror.
+fn delete_store_response() -> DeleteStoreResponse {
+    DeleteStoreResponse {
+        deleted: "beta".into(),
+        sessions: 412,
+        bytes: Some(52_428_800),
+        removed: true,
+    }
+}
+
+/// A daemon serving two stores. One runtime has a source in each, so both of
+/// its rows name their store; the top-level phase and readiness fold the
+/// stores' (the first store that is not live gives the phase).
+fn status_with_stores() -> StatusResponse {
+    let live = |store: &str, ticks: u64, live_rows: u64| RuntimeIngestStatus {
+        kind: "claude-code".into(),
+        runtime_id: "rt-kim".into(),
+        label: Some("Kim".into()),
+        ticks,
+        events: 0,
+        polls: ticks / 4,
+        rescans: 0,
+        admissions: 0,
+        live_rows,
+        last_activity_ms: None,
+        store: Some(store.into()),
+    };
+    let backfill = |store: &str, state: BackfillState, bytes_streamed: u64| RuntimeBackfill {
+        kind: "claude-code".into(),
+        runtime_id: "rt-kim".into(),
+        label: Some("Kim".into()),
+        state,
+        files_total: 4,
+        bytes_total: 65_536,
+        files_skimmed: 4,
+        bytes_streamed,
+        sessions_total: 3,
+        records: 120,
+        admission_course: None,
+        store: Some(store.into()),
+    };
+    StatusResponse {
+        protocol_version: PROTOCOL_VERSION,
+        schema_version: 16,
+        canonical_ready: false,
+        search: SearchState {
+            readiness: SearchReadiness::Building,
+            progress: None,
+            projection_epoch: None,
+            revision: None,
+        },
+        daemon: Some(DaemonStatus {
+            started_at: 1_000,
+            uptime_ms: 60_000,
+            runtimes: vec![live("alpha", 40, 9), live("beta", 8, 0)],
+            hub: HubStatus::default(),
+            ingest: IngestProgress {
+                phase: IngestPhase::Backfilling,
+                run: None,
+                metadata_ready_at: None,
+                runtimes: vec![
+                    backfill("alpha", BackfillState::Done, 65_536),
+                    backfill("beta", BackfillState::Streaming, 16_384),
+                ],
+                projects: vec![],
+            },
+            storage: None,
+            memory: None,
+            stores: Some(vec![
+                StoreStatus {
+                    name: "alpha".into(),
+                    state: StoreState::Live,
+                    phase: IngestPhase::Live,
+                    canonical_ready: true,
+                    metadata_ready_at: Some(30_000),
+                },
+                StoreStatus {
+                    name: "beta".into(),
+                    state: StoreState::Building,
+                    phase: IngestPhase::Backfilling,
+                    canonical_ready: false,
+                    metadata_ready_at: None,
+                },
+            ]),
+        }),
+        artifacts_revision: Some(7),
+    }
+}
+
 fn exemplars() -> serde_json::Value {
     let status = StatusResponse {
         protocol_version: PROTOCOL_VERSION,
@@ -486,6 +937,7 @@ fn exemplars() -> serde_json::Value {
                     admissions: 2,
                     live_rows: 12,
                     last_activity_ms: Some(50_000),
+                    store: None,
                 },
                 RuntimeIngestStatus {
                     kind: "claude-code".into(),
@@ -498,6 +950,7 @@ fn exemplars() -> serde_json::Value {
                     admissions: 0,
                     live_rows: 0,
                     last_activity_ms: None,
+                    store: None,
                 },
             ],
             hub: HubStatus {
@@ -538,6 +991,7 @@ fn exemplars() -> serde_json::Value {
                         sessions_total: 5_912,
                         records: 214_032,
                         admission_course: Some(rosetta_protocol::AdmissionCourse::PerTree),
+                        store: None,
                     },
                     RuntimeBackfill {
                         kind: "claude-code".into(),
@@ -551,6 +1005,7 @@ fn exemplars() -> serde_json::Value {
                         sessions_total: 0,
                         records: 0,
                         admission_course: None,
+                        store: None,
                     },
                 ],
                 projects: vec![
@@ -581,6 +1036,7 @@ fn exemplars() -> serde_json::Value {
                 footprint_bytes: 2_410_000_000,
                 archive_bytes: Some(2_090_000_000),
             }),
+            stores: None,
         }),
         artifacts_revision: Some(7),
     };
@@ -669,7 +1125,7 @@ fn exemplars() -> serde_json::Value {
             },
         },
     ];
-    serde_json::json!({
+    let mut wire = serde_json::json!({
         "protocol_version": PROTOCOL_VERSION,
         "status": status,
         "runtimes": RuntimesResponse { runtimes: vec![runtime_row(), enrolled_runtime_row()] },
@@ -931,7 +1387,50 @@ fn exemplars() -> serde_json::Value {
         },
         "mutations": mutations,
         "frames": frames,
-    })
+    });
+    // The turn read and the stores, outside the macro above (its expansion
+    // has a recursion limit). The rendered object is ordered by key either way.
+    let turn_frames = [
+        ServerFrame::TurnsSnapshot {
+            stamp: stamp(),
+            session_id: "s1".into(),
+            turns: vec![finished_turn()],
+            watermark: "3.9.120".into(),
+            more_before: true,
+            withheld: false,
+        },
+        ServerFrame::TurnChanged {
+            stamp: Some(stamp()),
+            turn: Box::new(open_turn()),
+        },
+    ];
+    let turn_page = TurnPage {
+        session_id: "s1".into(),
+        watermark: "3.9.120".into(),
+        turns: vec![finished_turn()],
+        more_before: true,
+        withheld: false,
+    };
+    let added = [
+        ("turn_ended_notice", to_value(turn_ended_entry())),
+        ("turn_page", to_value(turn_page)),
+        ("turn_outline", to_value(turn_outline())),
+        ("turn_frames", to_value(turn_frames)),
+        ("stores_response", to_value(stores_response())),
+        ("store_sessions", to_value(store_sessions())),
+        ("reload_response", to_value(reload_response())),
+        ("delete_store_response", to_value(delete_store_response())),
+        ("status_stores", to_value(status_with_stores())),
+    ];
+    let object = wire.as_object_mut().expect("the exemplars are an object");
+    for (key, value) in added {
+        assert!(object.insert(key.into(), value).is_none(), "{key} is new");
+    }
+    wire
+}
+
+fn to_value(value: impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(value).expect("wire types serialize")
 }
 
 #[test]
@@ -1146,4 +1645,208 @@ fn the_storage_and_memory_blocks_are_additive_and_unknown_from_an_older_daemon()
         serde_json::Value::Null,
         "an archive on disk holds no memory of its own"
     );
+}
+
+fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(
+    key: &str,
+    value: &serde_json::Value,
+) {
+    let parsed: T = serde_json::from_value(value.clone())
+        .unwrap_or_else(|error| panic!("{key} does not parse: {error}"));
+    assert_eq!(
+        &serde_json::to_value(&parsed).unwrap(),
+        value,
+        "{key} does not round trip to the same JSON"
+    );
+}
+
+/// Every key the turn read and the stores added parses back into its type
+/// and serializes to the same JSON. `ServerFrame` is written, never read, so
+/// each turn frame is held to its keys and its turns round trip.
+#[test]
+fn the_turn_and_store_keys_round_trip_to_the_same_json() {
+    let wire = exemplars();
+    round_trips::<TimelineEntry>("turn_ended_notice", &wire["turn_ended_notice"]);
+    round_trips::<TurnPage>("turn_page", &wire["turn_page"]);
+    round_trips::<TurnOutline>("turn_outline", &wire["turn_outline"]);
+    round_trips::<StoresResponse>("stores_response", &wire["stores_response"]);
+    round_trips::<StoreSessionsResponse>("store_sessions", &wire["store_sessions"]);
+    round_trips::<ReloadResponse>("reload_response", &wire["reload_response"]);
+    round_trips::<DeleteStoreResponse>("delete_store_response", &wire["delete_store_response"]);
+    round_trips::<StatusResponse>("status_stores", &wire["status_stores"]);
+
+    assert_eq!(
+        wire["turn_ended_notice"]["body"],
+        serde_json::json!({"type": "notice", "notice": {
+            "type": "turn_ended", "outcome": "failed", "reason": "API Error: 529 Overloaded",
+        }})
+    );
+    let frames = wire["turn_frames"].as_array().unwrap();
+    let keys = |frame: &serde_json::Value| -> Vec<String> {
+        let mut keys: Vec<String> = frame.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["frame"], "turns_snapshot");
+    assert_eq!(
+        keys(&frames[0]),
+        [
+            "frame",
+            "more_before",
+            "session_id",
+            "stamp",
+            "turns",
+            "watermark",
+            "withheld"
+        ]
+    );
+    round_trips::<Vec<ConversationTurn>>("turns_snapshot.turns", &frames[0]["turns"]);
+    assert_eq!(frames[1]["frame"], "turn_changed");
+    assert_eq!(keys(&frames[1]), ["frame", "stamp", "turn"]);
+    round_trips::<ConversationTurn>("turn_changed.turn", &frames[1]["turn"]);
+
+    let turn = &wire["turn_page"]["turns"][0];
+    assert_eq!(turn["parts"][0]["kind"], "run");
+    assert_eq!(turn["parts"][1]["kind"], "reply");
+    assert_eq!(turn["outcome"]["state"], "finished");
+    assert_eq!(frames[1]["turn"]["outcome"]["state"], "open");
+    assert_eq!(wire["turn_outline"]["turns"][0]["state"], "cut_off");
+}
+
+/// The four store answers are, value for value, the examples a host mirrors
+/// in its own contract fixtures; the two are compared as JSON.
+#[test]
+fn the_store_answers_are_their_documented_examples() {
+    let wire = exemplars();
+    for (key, example) in [
+        (
+            "stores_response",
+            r#"{ "format": 2,
+  "stores": [
+    { "name": "beta", "state": "live", "named": true,
+      "sources": [ { "kind": "claude-code", "root": "/srv/agents/p1/claude", "runtime_id": "9a…",
+                     "label": "One", "state": "active" } ],
+      "sessions": 412, "bytes": 52428800, "measured_at": 1764100000000, "canonical_ready": true,
+      "search": { "readiness": "ready", "progress": null, "projection_epoch": "…", "revision": 3 },
+      "error": null } ],
+  "legacy": { "state": "serving", "bytes": 734003200 },
+  "split": { "state": "running", "stores_done": 2, "stores_total": 7, "unassigned_sessions": 0 } }"#,
+        ),
+        (
+            "store_sessions",
+            r#"{ "name": "beta",
+  "sessions": [ { "kind": "claude-code", "root": "/srv/agents/p1/claude", "runtime_id": "9a…",
+                  "native_session_id": "5f0c2a9e-…", "session_id": "c41e…", "cwd": "/srv/work/app",
+                  "first_at": 1764090000000, "last_at": 1764100000000, "bytes": null } ],
+  "next": null }"#,
+        ),
+        (
+            "reload_response",
+            r#"{ "format": 2,
+  "stores": [ { "name": "gamma", "change": "updated" },
+              { "name": "delta-g2", "change": "added" },
+              { "name": "delta", "change": "deleted", "sessions": 1842, "bytes": 4402341478, "removed": true } ],
+  "selected": [ { "store": "gamma", "kind": "claude-code", "root": null,
+                  "native_session_id": "5f0c2a9e-…", "session_id": "c41e…", "state": "listed" } ],
+  "removed_sessions": 0,
+  "split": null }"#,
+        ),
+        (
+            "delete_store_response",
+            r#"{ "deleted": "beta", "sessions": 412, "bytes": 52428800, "removed": true }"#,
+        ),
+    ] {
+        let example: serde_json::Value = serde_json::from_str(example).unwrap();
+        assert_eq!(
+            wire[key], example,
+            "{key} differs from its documented example"
+        );
+    }
+}
+
+/// A daemon that serves one store answers today's status byte for byte: the
+/// store fields are absent, never null. An older daemon's status, backfill row
+/// and runtime row parse with no store.
+#[test]
+fn the_store_fields_of_status_are_additive_and_absent_for_one_store() {
+    let wire = exemplars();
+    let today = &wire["status"];
+    let status: StatusResponse = serde_json::from_value(today.clone()).unwrap();
+    let daemon = status.daemon.as_ref().unwrap();
+    assert_eq!(daemon.stores, None);
+    assert!(daemon.runtimes.iter().all(|row| row.store.is_none()));
+    assert!(daemon.ingest.runtimes.iter().all(|row| row.store.is_none()));
+    assert_eq!(&serde_json::to_value(&status).unwrap(), today);
+    let text = serde_json::to_string(&status).unwrap();
+    assert!(!text.contains("\"stores\"") && !text.contains("\"store\""));
+
+    let backfill = serde_json::json!({
+        "kind": "codex", "runtime_id": "rt1", "label": null, "state": "streaming",
+        "files_total": 3, "bytes_total": 30, "files_skimmed": 3, "bytes_streamed": 10,
+        "sessions_total": 2, "records": 7, "admission_course": null,
+    });
+    let mut row: RuntimeBackfill = serde_json::from_value(backfill.clone()).unwrap();
+    assert_eq!(row.store, None, "an older daemon names no store");
+    assert_eq!(serde_json::to_value(&row).unwrap(), backfill);
+    row.store = Some("alpha".into());
+    let mut expected = backfill.clone();
+    expected["store"] = "alpha".into();
+    assert_eq!(serde_json::to_value(&row).unwrap(), expected);
+    assert_eq!(
+        serde_json::from_value::<RuntimeBackfill>(expected).unwrap(),
+        row
+    );
+
+    let live = serde_json::json!({
+        "kind": "codex", "runtime_id": "rt1", "label": null, "ticks": 4, "events": 1,
+        "polls": 2, "rescans": 0, "admissions": 1, "live_rows": 3, "last_activity_ms": null,
+    });
+    let mut row: RuntimeIngestStatus = serde_json::from_value(live.clone()).unwrap();
+    assert_eq!(row.store, None, "an older daemon names no store");
+    assert_eq!(serde_json::to_value(&row).unwrap(), live);
+    row.store = Some("beta".into());
+    assert_eq!(serde_json::to_value(&row).unwrap()["store"], "beta");
+
+    let two = &wire["status_stores"]["daemon"];
+    assert_eq!(
+        two["stores"],
+        serde_json::json!([
+            {"name": "alpha", "state": "live", "phase": "live", "canonical_ready": true,
+             "metadata_ready_at": 30_000},
+            {"name": "beta", "state": "building", "phase": "backfilling", "canonical_ready": false,
+             "metadata_ready_at": null},
+        ])
+    );
+    let pairs = |rows: &serde_json::Value| -> Vec<(String, String)> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["store"].as_str().unwrap().to_owned(),
+                    row["runtime_id"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let expected = vec![
+        ("alpha".to_owned(), "rt-kim".to_owned()),
+        ("beta".to_owned(), "rt-kim".to_owned()),
+    ];
+    assert_eq!(
+        pairs(&two["runtimes"]),
+        expected,
+        "keyed by (store, runtime id)"
+    );
+    assert_eq!(pairs(&two["ingest"]["runtimes"]), expected);
+}
+
+/// New shapes take new keys: the frame and mutation lists other clients'
+/// goldens count are unchanged.
+#[test]
+fn the_frame_and_mutation_lists_keep_their_counts() {
+    let wire = exemplars();
+    assert_eq!(wire["frames"].as_array().unwrap().len(), 10);
+    assert_eq!(wire["mutations"].as_array().unwrap().len(), 11);
 }
