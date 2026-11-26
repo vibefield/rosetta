@@ -16,9 +16,11 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 pub use rosetta_store::queries::SearchHit;
+mod composite;
 mod sidecar;
 mod worker;
 
+pub use composite::{CompositeSearch, KeepHit};
 pub use sidecar::Fts5SidecarSearch;
 pub use worker::{FirstSync, FirstSyncWatch, Fts5SearchWorker, SearchAck, synchronize_fts5_once};
 mod progress;

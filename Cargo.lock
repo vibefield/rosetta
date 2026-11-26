@@ -1557,6 +1557,7 @@ dependencies = [
 name = "rosetta-search"
 version = "0.1.11"
 dependencies = [
+ "blake3",
  "rosetta-core",
  "rosetta-store",
  "rusqlite",
