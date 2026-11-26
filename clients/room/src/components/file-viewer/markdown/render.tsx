@@ -34,12 +34,19 @@ function safeHref(href: string): string | null {
 
 export type InlineTextRenderer = (value: string, source?: readonly number[]) => ReactNode;
 
+/** What a link draws. `"open"`: a link the shell can open, as above. `"inert"`:
+ * every link is its words alone, for a host that opens nothing from a message
+ * it shows. */
+export type MarkdownLinks = "open" | "inert";
+
 function InlineNodes({
   nodes,
   renderText,
+  links,
 }: {
   readonly nodes: readonly Inline[];
   readonly renderText?: InlineTextRenderer | undefined;
+  readonly links: MarkdownLinks;
 }) {
   return (
     <>
@@ -51,15 +58,15 @@ function InlineNodes({
             <code>{node.value}</code>
           ) : node.type === "strong" ? (
             <strong>
-              <InlineNodes nodes={node.children} renderText={renderText} />
+              <InlineNodes nodes={node.children} renderText={renderText} links={links} />
             </strong>
           ) : node.type === "emphasis" ? (
             <em>
-              <InlineNodes nodes={node.children} renderText={renderText} />
+              <InlineNodes nodes={node.children} renderText={renderText} links={links} />
             </em>
           ) : node.type === "strike" ? (
             <s>
-              <InlineNodes nodes={node.children} renderText={renderText} />
+              <InlineNodes nodes={node.children} renderText={renderText} links={links} />
             </s>
           ) : node.type === "break" ? (
             <br />
@@ -68,7 +75,7 @@ function InlineNodes({
               {node.alt === "" ? node.src : node.alt}
             </span>
           ) : (
-            <LinkOrText node={node} />
+            <LinkOrText node={node} links={links} />
           )}
         </Fragment>
       ))}
@@ -76,13 +83,21 @@ function InlineNodes({
   );
 }
 
-/** A link the shell can open, or the text it was going to be. */
-function LinkOrText({ node }: { readonly node: Extract<Inline, { type: "link" }> }) {
+/** A link the shell can open, or the text it was going to be. Inert, every
+ * link is its words: no address on hover, nothing to press. */
+function LinkOrText({ node, links }: { readonly node: Extract<Inline, { type: "link" }>; readonly links: MarkdownLinks }) {
+  if (links === "inert") {
+    return (
+      <span className="ah-md__deadlink">
+        <InlineNodes nodes={node.children} links={links} />
+      </span>
+    );
+  }
   const href = safeHref(node.href);
   if (href === null) {
     return (
       <span className="ah-md__deadlink" title={node.href}>
-        <InlineNodes nodes={node.children} />
+        <InlineNodes nodes={node.children} links={links} />
       </span>
     );
   }
@@ -90,7 +105,7 @@ function LinkOrText({ node }: { readonly node: Extract<Inline, { type: "link" }>
   // itself never navigates away.
   return (
     <a href={href} target="_blank" rel="noreferrer">
-      <InlineNodes nodes={node.children} />
+      <InlineNodes nodes={node.children} links={links} />
     </a>
   );
 }
@@ -126,11 +141,14 @@ function CodeFence({ language, text }: { readonly language: string | null; reado
 export function MarkdownBlocks({
   blocks,
   renderText,
+  links = "open",
 }: {
   readonly blocks: readonly Block[];
   /** Optional decoration for plain text nodes. Code and link targets remain
    * literal, so callers cannot accidentally nest an action inside a link. */
   readonly renderText?: InlineTextRenderer | undefined;
+  /** What a link draws. Default `"open"`. */
+  readonly links?: MarkdownLinks | undefined;
 }) {
   return (
     <>
@@ -140,14 +158,14 @@ export function MarkdownBlocks({
             const Tag = `h${Math.min(block.level, 6)}` as "h1";
             return (
               <Tag key={at}>
-                <InlineNodes nodes={block.children} renderText={renderText} />
+                <InlineNodes nodes={block.children} renderText={renderText} links={links} />
               </Tag>
             );
           }
           case "paragraph":
             return (
               <p key={at}>
-                <InlineNodes nodes={block.children} renderText={renderText} />
+                <InlineNodes nodes={block.children} renderText={renderText} links={links} />
               </p>
             );
           case "code":
@@ -155,7 +173,7 @@ export function MarkdownBlocks({
           case "quote":
             return (
               <blockquote key={at}>
-                <MarkdownBlocks blocks={block.children} renderText={renderText} />
+                <MarkdownBlocks blocks={block.children} renderText={renderText} links={links} />
               </blockquote>
             );
           case "rule":
@@ -163,7 +181,7 @@ export function MarkdownBlocks({
           case "list": {
             const items = block.items.map((item, index) => (
               <li key={index}>
-                <MarkdownBlocks blocks={item} renderText={renderText} />
+                <MarkdownBlocks blocks={item} renderText={renderText} links={links} />
               </li>
             ));
             return block.ordered ? (
@@ -186,7 +204,7 @@ export function MarkdownBlocks({
                     <tr>
                       {block.head.map((cell, column) => (
                         <th key={column} style={{ textAlign: block.align[column] ?? undefined }}>
-                          <InlineNodes nodes={cell} renderText={renderText} />
+                          <InlineNodes nodes={cell} renderText={renderText} links={links} />
                         </th>
                       ))}
                     </tr>
@@ -196,7 +214,7 @@ export function MarkdownBlocks({
                       <tr key={index}>
                         {row.map((cell, column) => (
                           <td key={column} style={{ textAlign: block.align[column] ?? undefined }}>
-                            <InlineNodes nodes={cell} renderText={renderText} />
+                            <InlineNodes nodes={cell} renderText={renderText} links={links} />
                           </td>
                         ))}
                       </tr>
