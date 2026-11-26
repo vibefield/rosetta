@@ -265,10 +265,12 @@ mod tests {
             columns([("msg", "id"), ("msg", "session")])
         );
 
+        // Aliased `t`, not `m`: rosettad's source scan (`streamed_walk`) reads
+        // `ORDER BY m.id` as an order over the store's message rowids.
         let bound = audit_statement(
             &db,
             "WITH picked(id) AS (SELECT DISTINCT value FROM json_each(?1))
-             SELECT m.id, m.body FROM msg AS m JOIN picked ON m.id = picked.id ORDER BY m.id",
+             SELECT t.id, t.body FROM msg AS t JOIN picked ON t.id = picked.id ORDER BY t.id",
         )
         .unwrap();
         assert_eq!(bound.scanned, BTreeSet::new(), "{bound:?}");
