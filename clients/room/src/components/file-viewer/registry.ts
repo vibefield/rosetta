@@ -1,11 +1,14 @@
 // Which view a file gets, and what the dialog is allowed to do with it.
 //
-// One table, read once per open. Adding a format is an entry here — never a
-// branch inside a view, and never a condition in the dialog, which is the
-// point of the whole arrangement: the dialog knows there are views, and it
-// does not know what any of them are.
+// Two tables, read once per open: what a name says a file is (`kinds.ts`,
+// which imports no view) and the view that draws each kind (here). Adding a
+// format is an entry in them — never a branch inside a view, and never a
+// condition in the dialog, which is the point of the whole arrangement: the
+// dialog knows there are views, and it does not know what any of them are.
 
-import { extensionOf, languageFor, PLAIN_TEXT } from "./syntax";
+import { languageFor } from "./syntax";
+import { kindOfName } from "./kinds";
+import type { NamedViewerId } from "./kinds";
 import type { FileKind, ViewerDefinition } from "./types";
 import { BinaryView } from "./views/BinaryView";
 import { CodeView } from "./views/CodeView";
@@ -93,44 +96,20 @@ const BINARY: ViewerDefinition = {
   Body: BinaryView,
 };
 
-const IMAGE_TYPES: ReadonlyMap<string, string> = new Map([
-  ["png", "image/png"],
-  ["jpg", "image/jpeg"],
-  ["jpeg", "image/jpeg"],
-  ["gif", "image/gif"],
-  ["webp", "image/webp"],
-  ["avif", "image/avif"],
-  ["bmp", "image/bmp"],
-  ["ico", "image/x-icon"],
-  ["apng", "image/apng"],
-]);
-
-/** Extensions worth refusing to decode as text before reading a byte. An
- * unknown extension is NOT on this list: it is read as text and downgraded if
- * the bytes disagree, because most unfamiliar extensions in a repository are
- * somebody's config file. */
-const BINARY_EXTENSIONS: ReadonlySet<string> = new Set([
-  "zip", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar", "tar", "jar", "war",
-  "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "key", "numbers", "pages",
-  "so", "dylib", "dll", "a", "o", "obj", "exe", "bin", "wasm", "node", "rlib", "pdb",
-  "woff", "woff2", "ttf", "otf", "eot",
-  "mp3", "mp4", "m4a", "wav", "aiff", "flac", "ogg", "webm", "mov", "avi", "mkv",
-  "db", "sqlite", "sqlite3", "rdb", "pack", "idx", "class", "pyc", "pyo",
-  "psd", "sketch", "fig", "ai", "heic", "tiff", "tif", "dmg", "iso", "img",
-]);
+/** The view that draws each kind a name can say. */
+const VIEWER_OF: Readonly<Record<NamedViewerId, ViewerDefinition>> = {
+  code: CODE,
+  html: HTML,
+  markdown: MARKDOWN,
+  image: IMAGE,
+  svg: SVG,
+  binary: BINARY,
+};
 
 export const BINARY_KIND: FileKind = {
   viewer: BINARY,
   label: "Binary",
   language: null,
-  mime: null,
-};
-
-/** Text with no language behind it: read, shown, nothing claimed about it. */
-const UNKNOWN_TEXT_KIND: FileKind = {
-  viewer: CODE,
-  label: "Text",
-  language: PLAIN_TEXT,
   mime: null,
 };
 
@@ -145,34 +124,11 @@ export function diffKind(name: string): FileKind {
   return { viewer: DIFF, label: "Diff", language: languageFor(name), mime: null };
 }
 
-/** What a file name says the file is. Extension only — see `syntax/languages`
- * for why the bytes get no vote here. */
+/** What a file name says the file is, and the view that draws it. Extension
+ * only — see `syntax/languages` for why the bytes get no vote here. */
 export function resolveKind(name: string): FileKind {
-  const extension = extensionOf(name);
-
-  if (extension === "svg") {
-    return { viewer: SVG, label: "SVG", language: languageFor(name), mime: "image/svg+xml" };
-  }
-
-  const mime = IMAGE_TYPES.get(extension);
-  if (mime !== undefined) {
-    return { viewer: IMAGE, label: extension.toUpperCase(), language: null, mime };
-  }
-
-  if (BINARY_EXTENSIONS.has(extension)) {
-    return { ...BINARY_KIND, label: extension === "" ? "Binary" : extension.toUpperCase() };
-  }
-
-  const language = languageFor(name);
-  if (language === null) return UNKNOWN_TEXT_KIND;
-
-  if (language.id === "markdown") {
-    return { viewer: MARKDOWN, label: language.label, language, mime: null };
-  }
-  if (language.id === "html") {
-    return { viewer: HTML, label: language.label, language, mime: "text/html" };
-  }
-  return { viewer: CODE, label: language.label, language, mime: null };
+  const kind = kindOfName(name);
+  return { viewer: VIEWER_OF[kind.viewer], label: kind.label, language: kind.language, mime: kind.mime };
 }
 
 /** Only for a source-proven image slot; extensionless tool captures need the

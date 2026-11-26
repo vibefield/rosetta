@@ -13,9 +13,9 @@ import type { AssetRef } from "@vibefield/rosetta-protocol";
 import type { AttachmentFact } from "../../lib/transcript";
 import type { AssetSource, AssetUrl } from "../../ports";
 import { useParts, useReadingSession } from "../../parts-context";
-import { resolveKind } from "../file-viewer";
-import type { FileHandle, FileSource } from "../file-viewer";
-import type { ImageResource } from "../file-viewer/types";
+// The kind table alone: the viewer's index would load every view with it.
+import { kindOfName } from "../file-viewer/kinds";
+import type { FileHandle, FileSource, ImageResource } from "../file-viewer/types";
 import { isRecordedImageAsset, isRecordedVideoAsset } from "../../lib/image-media";
 
 const EXTENSION_BY_MEDIA_TYPE: ReadonlyMap<string, string> = new Map([
@@ -60,7 +60,7 @@ export function attachmentViewerName(fact: AttachmentFact): string {
     fact.name?.trim() ||
     fact.ref?.label?.trim() ||
     "Image";
-  const kind = resolveKind(base).viewer.id;
+  const kind = kindOfName(base).viewer;
   if (kind === "image" || kind === "svg") return base;
   const mediaType = fact.mediaType ?? (source?.type === "asset" ? source.asset.media_type : null);
   const extension = mediaType === null ? undefined : EXTENSION_BY_MEDIA_TYPE.get(mediaType.toLowerCase());
