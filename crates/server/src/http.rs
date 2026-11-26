@@ -42,6 +42,7 @@ mod activity;
 mod artifacts;
 mod images;
 mod ingestions;
+pub mod members;
 mod shared_reads;
 
 pub use artifacts::ExportRoot;
@@ -60,6 +61,9 @@ pub struct AppState {
     /// detached search sidecar.
     pub db: Arc<PathBuf>,
     images: Arc<images::ImageCache>,
+    /// The media members whose content was checked against their names,
+    /// remembered by file stamp, so a ranged read hashes nothing again.
+    pub members: Arc<members::VerifiedMembers>,
     /// Canonical read target. A fresh daemon initially points this at its
     /// named in-memory cold projection, then atomically switches to `db`
     /// after the validated durable copy is installed.
@@ -102,6 +106,7 @@ impl AppState {
             hub,
             projection: Arc::new(ProjectionReader::file(db.clone())),
             images: Arc::new(images::ImageCache::new(&db)),
+            members: Arc::default(),
             db: Arc::new(db),
             search,
             health: None,
@@ -121,6 +126,7 @@ impl AppState {
             hub,
             projection: Arc::new(ProjectionReader::file(db.clone())),
             images: Arc::new(images::ImageCache::new(&db)),
+            members: Arc::default(),
             db: Arc::new(db),
             search,
             health: None,
@@ -426,6 +432,10 @@ fn cors_layer(auth: &Arc<crate::auth::AuthPolicy>) -> tower_http::cors::CorsLaye
                 HeaderName::from_static("x-rosetta-protocol-version"),
                 HeaderName::from_static(crate::auth::REASON_HEADER),
                 header::WWW_AUTHENTICATE,
+                // A member's ranged answer, readable by a page's fetch.
+                header::CONTENT_RANGE,
+                header::ACCEPT_RANGES,
+                header::ETAG,
             ])
     } else {
         layer
@@ -550,6 +560,7 @@ async fn asset(
     State(state): State<AppState>,
     UrlPath(name): UrlPath<String>,
     Query(query): Query<images::ImageQuery>,
+    method: axum::http::Method,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Failure> {
     let media_type =
@@ -563,46 +574,8 @@ async fn asset(
         let response = images::asset_rendition(state.images.clone(), name, variant, retry).await?;
         return Ok(images::conditional(response, &headers));
     }
-    let db = state.db.clone();
-    let expected_digest = name[..64].to_owned();
-    let path_name = name.clone();
-    let bytes = tokio::task::spawn_blocking(move || {
-        let path = assets::asset_root(&db).join(path_name);
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Failure::not_found("no such projection asset")
-            } else {
-                Failure::internal(format!("stating projection asset: {error}"))
-            }
-        })?;
-        if !metadata.file_type().is_file() {
-            return Err(Failure::not_found("no such projection asset"));
-        }
-        let bytes = std::fs::read(path)
-            .map_err(|error| Failure::internal(format!("reading projection asset: {error}")))?;
-        if blake3::hash(&bytes).to_hex().as_str() != expected_digest {
-            return Err(Failure::internal(
-                "projection asset failed its content hash",
-            ));
-        }
-        Ok(bytes)
-    })
-    .await
-    .map_err(|error| Failure::internal(format!("asset read task failed: {error}")))??;
-
-    let mut response = Response::new(Body::from(bytes));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(media_type));
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=31536000, immutable"),
-    );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    Ok(response)
+    // The member itself, whole or by one byte range (`http/members.rs`).
+    members::serve(&state, &name, media_type, &method, &headers).await
 }
 
 /// The file viewer's largest admitted payload. The UI performs its more
