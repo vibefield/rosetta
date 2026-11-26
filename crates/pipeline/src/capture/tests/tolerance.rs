@@ -613,10 +613,26 @@ impl Drop for UnstableDocument {
     fn drop(&mut self) {
         // The writer never blocks, so it sees the stop flag within one pause
         // and closes its last FIFO as it ends: nothing here waits for any
-        // other reader or writer.
+        // other reader or writer. Its end is awaited for READ_LIMIT at most.
+        // A writer that has not ended by then is left behind and never
+        // joined, so a broken helper fails the test instead of hanging the
+        // run, and a test that is already failing still ends.
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(writer) = self.writer.take()
-            && let Err(panic) = writer.join()
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + READ_LIMIT;
+        while !writer.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if !writer.is_finished() {
+            if std::thread::panicking() {
+                eprintln!("the writer did not stop within {READ_LIMIT:?}; it is left behind");
+                return;
+            }
+            panic!("the writer did not stop within {READ_LIMIT:?}");
+        }
+        if let Err(panic) = writer.join()
             && !std::thread::panicking()
         {
             std::panic::resume_unwind(panic);
@@ -625,8 +641,8 @@ impl Drop for UnstableDocument {
     }
 }
 
-/// How long one read may take before the test calls it blocked: far longer
-/// than any read here takes, however loaded the machine.
+/// How long one read, or the writer's stop, may take before the test calls
+/// it blocked: far longer than either takes here, however loaded the machine.
 const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[test]
