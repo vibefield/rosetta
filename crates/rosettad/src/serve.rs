@@ -31,7 +31,7 @@ use rosetta_capture::{NotifyEvents, SourceWake};
 
 #[cfg(test)]
 mod command_stage_tests;
-mod commands;
+pub(crate) mod commands;
 pub(crate) mod control;
 #[cfg(test)]
 mod inprocess;
@@ -64,14 +64,14 @@ use crate::{
 };
 
 const DEFAULT_ADDR: &str = "127.0.0.1:4640";
-const CONSENT_POLL: Duration = Duration::from_millis(200);
+pub(crate) const CONSENT_POLL: Duration = Duration::from_millis(200);
 
 #[cfg(test)]
 #[path = "serve_tests.rs"]
 mod tests;
 
 /// The consented targets a serve mode iterates, in target order.
-fn consented_targets<'a>(
+pub(crate) fn consented_targets<'a>(
     targets: &'a [RuntimeTarget],
     consented: &'a BTreeSet<String>,
 ) -> impl Iterator<Item = &'a RuntimeTarget> + 'a {
@@ -96,7 +96,7 @@ fn consented_targets<'a>(
 ///
 /// Returns the generation's ids that this start resumes, and one printable
 /// notice per dropped runtime.
-fn generation_consent(
+pub(crate) fn generation_consent(
     generation: &ColdGeneration,
     targets: &[RuntimeTarget],
     enrollment: Option<&Enrollment>,
@@ -154,7 +154,7 @@ fn generation_consent(
 /// row retired by an earlier start would otherwise read disabled forever while
 /// its runtime was being watched. Rows are retired, never purged: everything
 /// under them stays public.
-fn apply_file_consent(
+pub(crate) fn apply_file_consent(
     store: &mut Store,
     hub: &Hub,
     persisted_rows: &[rosetta_core::rows::RuntimeRow],
@@ -200,7 +200,7 @@ pub(crate) fn counter_source(
 /// publication. HTTP remains live and source watchers are already armed, so
 /// agent writes queue as hints while the disposable index builds. A failed
 /// search projection never blocks canonical live ingest.
-fn await_initial_search(
+pub(crate) fn await_initial_search(
     store: &mut Store,
     search: &Fts5SidecarSearch,
     worker: &Fts5SearchWorker,
@@ -1712,7 +1712,7 @@ fn run_fresh_fast_serve(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_warm_live_serve(
+pub(crate) fn run_warm_live_serve(
     flags: &Flags,
     targets: &[RuntimeTarget],
     consented: &BTreeSet<String>,
@@ -2184,7 +2184,7 @@ fn drive_live_runners(
 
 /// Live ingestion stops between durable batches. Its published database and
 /// ledger must take the normal orderly-close path when the host requests it.
-fn live_step<T: Default>(
+pub(crate) fn live_step<T: Default>(
     result: Result<T, PipelineError>,
     stop: &AtomicBool,
 ) -> Result<T, PipelineError> {
@@ -2194,7 +2194,11 @@ fn live_step<T: Default>(
     }
 }
 
-fn update_live_health(health: &DaemonHealth, identity: &RuntimeIdentity, runner: &LiveRunner<'_>) {
+pub(crate) fn update_live_health(
+    health: &DaemonHealth,
+    identity: &RuntimeIdentity,
+    runner: &LiveRunner<'_>,
+) {
     let report = runner.report();
     health.update(
         identity,

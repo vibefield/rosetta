@@ -7,7 +7,7 @@ use super::*;
 use rosetta_server::ingestion::{IngestionControl, IngestionPhase, IngestionState};
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_fresh(
+pub(crate) fn run_fresh(
     flags: &Flags,
     db: &Path,
     adapters: &[&'static dyn rosetta_adapter_support::AgentAdapter],
