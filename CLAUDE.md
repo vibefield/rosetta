@@ -175,8 +175,9 @@ before one bounded current-inventory skim (which reads every session's readiness
 stops between sources on a stop), then `LiveRunner::catch_up` drains queued hints and forces one
 cursor-relative stat poll before the ordinary cadence. Its phase stays `discovering` until the runners
 tail, then says `live`. It does not re-enter cold/backfill state. Every walk down a session family
-names `session_parent` (`INDEXED BY`), because statistics are gathered only at finalization and a
-projection imported with no child session would otherwise plan each walk as a scan.
+names `session_parent` (`INDEXED BY`) and the walk up reads each parent by its key, because
+statistics are gathered only at finalization and a projection imported with no child session would
+otherwise plan each walk as a scan.
 Polls compare files with each source's committed cursor evidence (normalizer, observed length) held
 in RAM: seeded from the cold writer's final checkpoints on a fresh start, otherwise read from a cursor
 row once, and forgotten whenever the runner streams that source.

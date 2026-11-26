@@ -123,10 +123,16 @@ fn statistic(conn: &Connection) -> String {
     .unwrap()
 }
 
+/// The sessions [`stale`] holds for `sessions` top-level ones.
+fn held(sessions: usize) -> usize {
+    sessions + 3 + sessions / 10
+}
+
 /// `sessions` top-level sessions, the first with three below it (two
-/// children and a grandchild), each with one message; and the statistics an
-/// import of the top-level sessions alone leaves: `session_parent` holds one
-/// key over `sessions` rows.
+/// children and a grandchild) and one in ten of the others with a child of
+/// its own, each with one message; and the statistics an import of the
+/// top-level sessions alone leaves: `session_parent` holds one key over
+/// `sessions` rows.
 fn stale(sessions: usize) -> Store {
     let mut store = Store::open_in_memory().unwrap();
     let mut ops = vec![runtime()];
@@ -139,6 +145,11 @@ fn stale(sessions: usize) -> Store {
     for (id, parent) in [("c1", "s00000"), ("c2", "s00000"), ("g1", "c1")] {
         ops.push(session_row(id, Some(parent), "s00000"));
         rows.push(message_row(id, 500));
+    }
+    for index in (5..sessions).step_by(10) {
+        let (id, parent) = (format!("k{index:05}"), format!("s{index:05}"));
+        ops.push(session_row(&id, Some(&parent), &parent));
+        rows.push(message_row(&id, 600));
     }
     ops.extend(rows.into_iter().flat_map(IngestOp::project_message));
     store
@@ -290,6 +301,38 @@ fn every_projection_open_holds_the_family_index() {
     assert!(held(Store::open_progressive(&path).unwrap().conn()));
 }
 
+/// The walk up a session's parents reads each parent by its key, so its
+/// cost does not grow with the number of sessions, or of children, the
+/// projection holds.
+#[test]
+fn the_walk_up_reads_each_parent_by_its_key_over_any_number_of_sessions() {
+    let plan = plan(stale(2_000).conn(), ANCESTORS);
+    assert!(
+        plan.iter()
+            .any(|step| step.starts_with("SEARCH s USING") && step.ends_with("(id=?)")),
+        "each parent is read by its key: {plan:#?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.contains("session_parent") || step.starts_with("SCAN s")),
+        "no step reads the children: {plan:#?}"
+    );
+    let cost = |sessions: usize| -> i64 {
+        let store = stale(sessions);
+        let conn = store.conn();
+        steps(conn, ANCESTORS);
+        assert_eq!(ancestors(conn, "g1").unwrap(), ["g1", "c1", "s00000"]);
+        assert_eq!(ancestors(conn, "k00015").unwrap(), ["k00015", "s00015"]);
+        steps(conn, ANCESTORS)
+    };
+    let (few, many) = (cost(100), cost(2_000));
+    assert!(
+        many < 2 * few,
+        "{few} steps over 100 sessions became {many} over 2,000"
+    );
+}
+
 /// What a warm start's skim reads of the projection: every session's
 /// readiness for the runtime, in one statement whose cost per session does
 /// not grow with the number of sessions.
@@ -311,7 +354,7 @@ fn a_runtime_reads_its_sessions_readiness_in_one_statement() {
         steps(conn, crate::queries::RUNTIME_STREAM_STATES);
         let states = crate::queries::session_stream_states(conn, RUNTIME).unwrap();
         let cost = steps(conn, crate::queries::RUNTIME_STREAM_STATES);
-        assert_eq!(states.len(), sessions + 3);
+        assert_eq!(states.len(), held(sessions));
         for (id, state) in &states {
             assert_eq!(
                 crate::queries::session_stream_state(conn, id).unwrap(),
@@ -330,10 +373,11 @@ fn a_runtime_reads_its_sessions_readiness_in_one_statement() {
     };
     let few = cost(100);
     let many = cost(2_000);
-    // Per session, 2,003 rows cost no more than 103 did.
+    // Per session, the larger projection costs no more than the smaller.
+    let (small, large) = (held(100) as i64, held(2_000) as i64);
     assert!(
-        many * 103 <= few * 2_003,
-        "{few} steps for 103 sessions, {many} for 2,003"
+        many * small <= few * large,
+        "{few} steps for {small} sessions, {many} for {large}"
     );
 }
 

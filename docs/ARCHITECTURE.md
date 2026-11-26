@@ -1208,9 +1208,11 @@ timing.
 > 2026-11-26): `ANALYZE` runs only at finalization, so a projection imported with no child
 > session keeps a statistic saying the index holds one key, and SQLite then planned each walk's
 > step as a scan of the session table (or an automatic index over all of it); the turn spans'
-> walk also scanned the whole message table, and now seeks each member's rows. A warm start's skim
-> read every session that way, one session at a time; it now reads the runtime's readiness in
-> one statement. The index is in the base DDL every open runs and no cold load drops it; a file
+> walk also scanned the whole message table, and now seeks each member's rows. The walk up
+> (`activity::ancestors`, which the mirror runs from every session a refresh touches) read every
+> child row at each step through that index, and now reads each parent by its key. A warm
+> start's skim read every session that way, one session at a time; it now reads the runtime's
+> readiness in one statement. The index is in the base DDL every open runs and no cold load drops it; a file
 > whose index was removed by hand still answers, each statement prepared without the hint.
 > Row effects run SCOPED during cold: each pass arms the store with `Hub::watched_sessions` (the
 > open `/ws/session` subscriptions), so an open transcript receives its prioritized cold rows — appends push precise rows; a cold seal, retry sweep,

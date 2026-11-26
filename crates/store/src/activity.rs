@@ -228,16 +228,24 @@ pub(crate) fn sessions_activity<'a>(
     Ok(result)
 }
 
-/// Current ancestors, including self. UNION also terminates malformed cycles.
-pub(crate) fn ancestors(conn: &Connection, session_id: &str) -> Result<Vec<String>, StoreError> {
-    let mut stmt = conn.prepare_cached(
-        "WITH RECURSIVE ancestors(id) AS (
+/// The walk up a session's parent links. Each step reads one row by its
+/// primary key, driven from the walk's queue. Left to a statistic that says
+/// `session_parent` holds one key (see [`FAMILY_INDEX`]), SQLite instead
+/// read every child row of the projection at each step, through that index
+/// (`SEARCH s USING INDEX session_parent (parent_session_id>?)`); the unary
+/// `+` keeps the index out of this step. The metadata mirror walks up from
+/// every session a refresh touches, which at a warm start is every session.
+const ANCESTORS: &str = "WITH RECURSIVE ancestors(id) AS (
              SELECT ?1
              UNION
-             SELECT s.parent_session_id FROM session s JOIN ancestors ON s.id = ancestors.id
-             WHERE s.parent_session_id IS NOT NULL
-         ) SELECT id FROM ancestors",
-    )?;
+             SELECT s.parent_session_id FROM ancestors
+             CROSS JOIN session s ON s.id = ancestors.id
+             WHERE +s.parent_session_id IS NOT NULL
+         ) SELECT id FROM ancestors";
+
+/// Current ancestors, including self. UNION also terminates malformed cycles.
+pub(crate) fn ancestors(conn: &Connection, session_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare_cached(ANCESTORS)?;
     Ok(stmt
         .query_map(params![session_id], |row| row.get(0))?
         .collect::<Result<_, _>>()?)
