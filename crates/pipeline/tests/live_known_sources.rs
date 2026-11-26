@@ -464,3 +464,38 @@ fn handing_over_an_inventory_roster_streams_nothing_again() {
     assert_eq!(rows_holding(&h.store, &fresh_id, "xolotl"), 1);
     assert_eq!(runner.report().admissions, 0);
 }
+
+/// A stop is honoured by the first tail: a runner whose stop is raised before
+/// its catch-up returns `Cancelled` and reads nothing, and the checkpoint
+/// stands for the next start.
+#[test]
+fn a_stop_before_the_first_tail_reads_nothing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut h = imported();
+    let target = h.files[0].clone();
+    let cwd = cwd_of(&h.store, &target.session_id);
+    append_user_line(
+        &h.root.join(&target.relative_path),
+        &target.native_session_id,
+        &cwd,
+        "tlazolteotl appended before a stop",
+    );
+    let untouched = checkpoint_of(&h, &target.relative_path);
+    let stop = Arc::new(AtomicBool::new(false));
+    let opts = IngestOptions {
+        cancel: Some(Arc::clone(&stop)),
+        ..IngestOptions::default()
+    };
+    let census = census(&h);
+    let mut runner = known_runner(&h, &ClaudeCodeAdapter, &census, opts);
+    stop.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        runner.catch_up(&mut h.store, &h.instrument),
+        Err(rosetta_pipeline::PipelineError::Cancelled)
+    ));
+    assert_eq!(runner.report().stream.files, 0);
+    assert_eq!(rows_holding(&h.store, &target.session_id, "tlazolteotl"), 0);
+    assert_eq!(checkpoint_of(&h, &target.relative_path), untouched);
+}
