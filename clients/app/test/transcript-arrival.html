@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8"><title>Rosetta · One arriving row</title>
+    <script>
+      // React's commit hook, installed before React loads: it counts the reading
+      // blocks each commit renders. A fiber that is the same object as at the last
+      // commit was not visited; one visited and flagged with performed work ran.
+      (() => {
+        const PERFORMED_WORK = 1;
+        const previousByRoot = new WeakMap();
+        const counts = { blocks: 0, commits: 0 };
+        window.readingRenders = {
+          reset() { counts.blocks = 0; counts.commits = 0; },
+          read() { return { ...counts }; },
+        };
+        window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+          supportsFiber: true,
+          isDisabled: false,
+          renderers: new Map(),
+          inject: () => 1,
+          checkDCE() {},
+          onCommitFiberUnmount() {},
+          onPostCommitFiberRoot() {},
+          onCommitFiberRoot(_renderer, root) {
+            const previous = previousByRoot.get(root) ?? new Set();
+            const current = new Set();
+            const stack = [root.current];
+            counts.commits += 1;
+            while (stack.length > 0) {
+              const fiber = stack.pop();
+              if (typeof fiber.type === "function" && fiber.type.name === "ReadingBlockView") {
+                current.add(fiber);
+                if (!previous.has(fiber) && (fiber.flags & PERFORMED_WORK) !== 0) counts.blocks += 1;
+              }
+              if (fiber.sibling !== null) stack.push(fiber.sibling);
+              if (fiber.child !== null) stack.push(fiber.child);
+            }
+            previousByRoot.set(root, current);
+          },
+        };
+      })();
+    </script>
+  </head>
+  <body><div id="root"></div><script type="module" src="./transcript-arrival.fixture.jsx"></script></body>
+</html>
