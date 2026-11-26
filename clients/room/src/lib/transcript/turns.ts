@@ -498,6 +498,7 @@ function markerSegment(row: TimelineEntry): Extract<Segment, { kind: "marker" }>
     text: noticeText(notice),
     tone:
       notice.type === "runtime_error" ||
+      (notice.type === "turn_ended" && notice.outcome === "failed") ||
       (notice.type === "async_task" && ["failed", "denied", "timed_out"].includes(notice.status))
         ? "failed"
         : "plain",

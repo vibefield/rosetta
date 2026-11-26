@@ -321,7 +321,8 @@ export function citationLabel(citation: CitationRef): string {
 
 /**
  * Every `Notice` is a hairline marker, never a filled alarm (§03 G). This is
- * its one line of text; a `runtime_error` earns red text and nothing more.
+ * its one line of text; a `runtime_error` or a failed turn's end earns red
+ * text and nothing more.
  */
 export function noticeText(notice: Notice): string {
   switch (notice.type) {
@@ -354,6 +355,11 @@ export function noticeText(notice: Notice): string {
     }
     case "runtime_error":
       return `runtime error · ${notice.kind.replaceAll("_", " ")} · ${notice.summary}`;
+    case "turn_ended":
+      if (notice.outcome === "failed") {
+        return notice.reason ? `turn failed · ${notice.reason}` : "turn failed";
+      }
+      return notice.outcome === "stopped" ? "stopped" : "turn finished";
   }
 }
 
