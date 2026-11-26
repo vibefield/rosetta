@@ -170,11 +170,11 @@ queued suffixes flow into the ordinary live runner after publication. Cross-sess
 protocol-v7 `not_ready` while the reader
 targets shared RAM; this prevents presentation scans from contending with the sole canonical
 writer. The renderer waits for `canonical_ready` and hydrates project aggregates with bounded
-concurrency after publication. An existing complete projection is readable immediately: watchers arm
-before one bounded current-inventory skim (which reads every session's readiness in one statement and
-stops between sources on a stop), then `LiveRunner::catch_up` drains queued hints and forces one
-cursor-relative stat poll before the ordinary cadence. Its phase stays `discovering` until the runners
-tail, then says `live`. It does not re-enter cold/backfill state. Every walk down a session family
+concurrency after publication. An existing complete projection is live immediately: watchers arm
+before one bounded current-inventory skim (which reads every session's readiness in one statement,
+stops between sources on a stop, and applies only the session and project rows it changes), then
+`LiveRunner::catch_up` drains queued hints and forces one cursor-relative stat poll before the
+ordinary cadence. It does not re-enter cold/backfill state. Every walk down a session family
 names `session_parent` (`INDEXED BY`) and the walk up reads each parent by its key, because
 statistics are gathered only at finalization and a projection imported with no child session would
 otherwise plan each walk as a scan.

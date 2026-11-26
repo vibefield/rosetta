@@ -960,18 +960,16 @@ timing.
 > streaming earlier runtimes when the last skim lands. The stamp stays fixed through later
 > stages and live work; file-meter equality is not a completion signal. Metadata-audit mode
 > still exposes `metadata_ready` as its phase. Fresh, resumed, and warm starts record their
-> own boundary after metadata publication. A warm start's phase stays `discovering` through its
-> inventory skim and says `live` only once its runners tail, after its stamp (2026-11-26; it
-> said `live` before binding its port, so a line appended in the skim waited for the whole skim
-> while the daemon said it was live).
+> own boundary after metadata publication; warm inventory catch-up keeps the `live` phase, which
+> a warm start says before it binds its port unless its enrollment names consent the projection
+> has never honoured. A host reads `discovering` with a null stamp as a first import and veils
+> its lists, which a returning reader must never see.
 > A failed or interrupted metadata pass leaves the stamp null. It is a process-local RAM
 > observation, reset on restart, not a durable readiness flag. Canonical publication and search
 > readiness remain separate. The additive protocol-27 field defaults to null when an older
 > response omits it; TypeScript makes absence explicit, and consumers fall back to the older
 > phase heuristic only when the field is absent. Rosetta's list veil uses the stamp while cold
-> work remains active. A warm catalog answers every read throughout its skim and catch-up; while
-> it skims, the list veil says discovery, which it is: the skim names the sessions that arrived
-> while the daemon was down.
+> work remains active; an already-live warm catalog remains usable throughout its catch-up.
 >
 > **Cold pause and resume (issue #25, 2026-10-29).** Auto-started cold work owns one
 > stable run. `daemon.ingest.run` adds its id, logical `index_id`, control revision,
@@ -1214,6 +1212,18 @@ timing.
 > start's skim read every session that way, one session at a time; it now reads the runtime's
 > readiness in one statement. The index is in the base DDL every open runs and no cold load drops it; a file
 > whose index was removed by hand still answers, each statement prepared without the hint.
+> A re-skim applies only the metadata rows it changes (2026-11-26). It journals its whole batch,
+> as the rebuild replays it onto nothing, but over a live projection that keeps no planned
+> batches it leaves out every session upsert whose columns all equal the standing row's and whose
+> title candidates would each lose to the standing title, and every project upsert whose merge
+> would give the standing row back (`Store::retain_changing_metadata`, written beside the
+> upserts' SQL in `apply/metadata.rs` and held to it by `tests/metadata_noops.rs`); a session
+> keeps all its ops once one is kept, and a project named twice keeps both. Before, a warm
+> start over an unchanged inventory rewrote every session row and its indexes in one
+> transaction and noted every session for this refresh: on a 30,000-session history that apply
+> alone was 2.3 s, and a stop that landed in it waited for it and for the refresh. A cold
+> store's batches are replayed into other stores and stay whole; `Store::apply` still reports
+> every id a batch names.
 > Row effects run SCOPED during cold: each pass arms the store with `Hub::watched_sessions` (the
 > open `/ws/session` subscriptions), so an open transcript receives its prioritized cold rows — appends push precise rows; a cold seal, retry sweep,
 > abandon, or append renumber pushes one `SessionSwept` marker and the subscriber re-snapshots —
