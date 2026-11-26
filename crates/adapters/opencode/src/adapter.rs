@@ -19,8 +19,9 @@ impl OpenCodeAdapter {
     /// writes `session_v2`/`session_message` into the same file the 1.x
     /// tables live in, and a plan must only name tables that exist
     /// (`plan::plan_for_tables`). The `AgentAdapter::snapshot_plan` contract
-    /// has no inventory and returns the 1.x plan; the pipeline selects the
-    /// 2.x plans through this method once it passes the snapshot's tables.
+    /// has no inventory and returns the 1.x plan. The pipeline asks
+    /// `AgentAdapter::snapshot_plan_for_tables` with the tables of the copy
+    /// it reads, which answers the same plan as this method.
     pub fn plan_for_tables(
         &self,
         stream_id: &str,
@@ -60,6 +61,17 @@ impl AgentAdapter for OpenCodeAdapter {
 
     fn snapshot_plan(&self, stream_id: &str) -> Option<SnapshotPlan> {
         (stream_id == spec::DATABASE).then(plan::v1_plan)
+    }
+
+    /// 1.x tables alone keep the 1.x plan, so a 1.x database reads exactly
+    /// as through `snapshot_plan`; a database that holds the 2.x tables gets
+    /// the 2.x plan, or the mixed one beside the 1.x tables.
+    fn snapshot_plan_for_tables(
+        &self,
+        stream_id: &str,
+        tables: &BTreeSet<String>,
+    ) -> Option<SnapshotPlan> {
+        plan::plan_for_tables(stream_id, tables)
     }
 
     fn init_state(&self) -> Option<Box<dyn Any + Send>> {
@@ -116,8 +128,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::OpenCodeAdapter;
-    use crate::spec;
-    use rosetta_adapter_support::{AgentAdapter, FileStat, StreamDriver};
+    use crate::{plan, spec};
+    use rosetta_adapter_support::{AgentAdapter, FileStat, SnapshotPlan, StreamDriver};
 
     #[test]
     fn only_the_database_stream_is_driven() {
@@ -158,6 +170,67 @@ mod tests {
             .expect("inventory plan");
         assert_eq!(inventory_plan.sessions_sql, plan.sessions_sql);
         assert_eq!(inventory_plan.record_queries.len(), 1);
+    }
+
+    #[test]
+    fn the_plan_for_tables_is_the_plan_the_tables_pick() {
+        fn shape(plan: &SnapshotPlan) -> (String, Vec<(String, String)>) {
+            (
+                plan.sessions_sql.clone(),
+                plan.record_queries
+                    .iter()
+                    .map(|query| (query.name.clone(), query.sql.clone()))
+                    .collect(),
+            )
+        }
+        let tables = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let v1 = tables(&["event", "message", "part", "session"]);
+        let mixed = tables(&[
+            "event",
+            "message",
+            "part",
+            "session",
+            "session_message",
+            "session_v2",
+        ]);
+        let v2 = tables(&["event", "session_message", "session_v2"]);
+        for (label, names) in [("1.x", &v1), ("mixed", &mixed), ("2.x", &v2)] {
+            let answered = OpenCodeAdapter
+                .snapshot_plan_for_tables(spec::DATABASE, names)
+                .expect(label);
+            let picked = plan::plan_for_tables(spec::DATABASE, names).expect(label);
+            assert_eq!(shape(&answered), shape(&picked), "{label}");
+        }
+        // The 1.x tables keep the contract plan, byte for byte.
+        let contract = OpenCodeAdapter
+            .snapshot_plan(spec::DATABASE)
+            .expect("snapshot plan");
+        let answered = OpenCodeAdapter
+            .snapshot_plan_for_tables(spec::DATABASE, &v1)
+            .expect("1.x");
+        assert_eq!(shape(&answered), shape(&contract));
+        // The 2.x shapes are not the contract plan.
+        for names in [&mixed, &v2] {
+            let answered = OpenCodeAdapter
+                .snapshot_plan_for_tables(spec::DATABASE, names)
+                .expect("2.x");
+            assert!(answered.sessions_sql.contains("session_v2"));
+            assert!(
+                answered
+                    .record_queries
+                    .iter()
+                    .any(|query| query.name == spec::TIMELINE_V2_QUERY)
+            );
+        }
+        for names in [&v1, &mixed, &v2] {
+            assert!(
+                OpenCodeAdapter
+                    .snapshot_plan_for_tables("log", names)
+                    .is_none()
+            );
+        }
     }
 
     #[test]
