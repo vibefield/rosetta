@@ -968,6 +968,90 @@ pub fn cursor_sources_with_prefix(
         .map_err(StoreError::from)
 }
 
+/// One source a runtime's projection already holds, bound to a session: what
+/// a live runner needs to tail it without reading the file to identify it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownSource {
+    pub path: String,
+    pub stream: String,
+    pub session_id: String,
+    pub native_session_id: String,
+    /// The session's recorded working folder, the one folder policy judges.
+    pub cwd: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub stream_state: StreamState,
+    /// The cursor's opaque checkpoint, exactly as committed.
+    pub checkpoint: String,
+    /// The first message row this source projected, read only for the paths
+    /// a caller names (see [`known_sources`]); `None` otherwise, and when the
+    /// source projected no row.
+    pub first_row: Option<FirstRow>,
+}
+
+/// What the first message row a source projected (the one at its lowest
+/// offset in the source) recorded of its writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstRow {
+    pub agent_version: Option<String>,
+}
+
+/// The statement [`known_sources`] runs, in one of two modes set by `?2`.
+/// NULL: every bound source of the runtime, scanned once, no row read. A JSON
+/// array of paths: only those, each found by the runtime's path index, with
+/// the first row it projected, by its offset in the source, a key no walk can
+/// reorder (its rows through `message_src`; '' marks a row that recorded no
+/// writer version, NULL a source that projected none). Each arm's guard is
+/// constant, so only one arm runs.
+const KNOWN_SOURCES: &str = "SELECT c.path, c.stream, c.session_id, s.native_session_id,
+            s.cwd, s.parent_session_id, s.stream_state, c.checkpoint, NULL
+       FROM ingest_cursor c JOIN session s ON s.id = c.session_id
+      WHERE ?2 IS NULL AND c.runtime_id = ?1
+     UNION ALL
+     SELECT c.path, c.stream, c.session_id, s.native_session_id,
+            s.cwd, s.parent_session_id, s.stream_state, c.checkpoint,
+            (SELECT ifnull(m.agent_version, '') FROM message m
+              WHERE m.src_cursor = c.id AND m.src_offset IS NOT NULL
+              ORDER BY m.src_offset LIMIT 1)
+       FROM json_each(?2) AS named
+       JOIN ingest_cursor c ON c.runtime_id = ?1 AND c.path = named.value
+       JOIN session s ON s.id = c.session_id
+      WHERE ?2 IS NOT NULL";
+
+/// The sources of one runtime that are bound to a projected session, with
+/// their committed checkpoints, in one statement: all of them (`first_rows_of`
+/// `None`), or the named paths with the first row each projected. A warm
+/// start tails the sources it knows before it takes the runtime's inventory;
+/// a cursor read per source would cost a round trip each on a history of
+/// tens of thousands, and a row read per source a seek into the message
+/// table each, which is why only the sources it streams ask for theirs.
+pub fn known_sources(
+    conn: &Connection,
+    runtime_id: &str,
+    first_rows_of: Option<&[&str]>,
+) -> Result<Vec<KnownSource>, StoreError> {
+    let named = first_rows_of.map(serde_json::to_string).transpose()?;
+    let mut statement = conn.prepare_cached(KNOWN_SOURCES)?;
+    let rows = statement.query_map(params![runtime_id, named], |row| {
+        let state: String = row.get(6)?;
+        let first_row: Option<String> = row.get(8)?;
+        Ok(KnownSource {
+            path: row.get(0)?,
+            stream: row.get(1)?,
+            session_id: row.get(2)?,
+            native_session_id: row.get(3)?,
+            cwd: row.get(4)?,
+            parent_session_id: row.get(5)?,
+            stream_state: parse_state(&state),
+            checkpoint: row.get(7)?,
+            first_row: first_row.map(|version| FirstRow {
+                agent_version: (!version.is_empty()).then_some(version),
+            }),
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from)
+}
+
 /// Interrupted sources only. The pipeline owns the opaque checkpoint and
 /// can recover an internal source's session identity when its public binding
 /// is absent. Used to retire cold work without altering its durable fence.
