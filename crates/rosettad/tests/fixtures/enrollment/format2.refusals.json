@@ -1,0 +1,420 @@
+[
+  {
+    "case": "format-unknown",
+    "reason": "unsupported enrollment format 3 (this daemon reads formats 1 and 2)",
+    "record": {
+      "format": 3,
+      "stores": []
+    }
+  },
+  {
+    "case": "store-name-grammar",
+    "reason": "a store name matches ^[a-z0-9][a-z0-9-]{0,62}$",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "Alpha",
+          "sources": []
+        }
+      ]
+    }
+  },
+  {
+    "case": "store-name-reserved",
+    "reason": "names beginning \"_\" are rosetta's own",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "_x",
+          "sources": []
+        }
+      ]
+    }
+  },
+  {
+    "case": "store-name-duplicate",
+    "reason": "duplicates store #1",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": []
+        },
+        {
+          "name": "alpha",
+          "sources": []
+        }
+      ]
+    }
+  },
+  {
+    "case": "store-in-delete",
+    "reason": "is also named in delete",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": []
+        }
+      ],
+      "delete": [
+        "alpha"
+      ]
+    }
+  },
+  {
+    "case": "delete-name-grammar",
+    "reason": "a store name matches ^[a-z0-9][a-z0-9-]{0,62}$",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": []
+        }
+      ],
+      "delete": [
+        "Delta"
+      ]
+    }
+  },
+  {
+    "case": "source-kind-unknown",
+    "reason": "unknown agent kind",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "beta",
+          "sources": [
+            {
+              "kind": "nope",
+              "root": "/srv/agents/p1/x"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "source-root-relative-1",
+    "reason": "root must be an absolute path (`~` forms are refused)",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "root": "~/x"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "source-root-relative-2",
+    "reason": "root must be an absolute path (`~` forms are refused)",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "root": "x/y"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "source-root-own",
+    "reason": "is the kind's own root or inside it; leave `root` out",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "root": "/home/u/.claude"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "source-root-shared",
+    "reason": "shares its kind and root with source #1",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "include": {
+                "sessions": [
+                  "11111111-1111-4111-8111-111111111111"
+                ]
+              }
+            },
+            {
+              "kind": "claude-code",
+              "include": {
+                "sessions": [
+                  "33333333-3333-4333-8333-333333333333"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "roots-nest",
+    "reason": "is nested with store \"alpha\" source #1; one root is walked by one source",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "root": "/srv/agents/p1"
+            }
+          ]
+        },
+        {
+          "name": "beta",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "root": "/srv/agents/p1/claude"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "filter-session-id-1",
+    "reason": "include.sessions[0]: a session id is 1 to 256 bytes with no \"/\" and no NUL",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "include": {
+                "sessions": [
+                  ""
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "filter-session-id-2",
+    "reason": "include.sessions[0]: a session id is 1 to 256 bytes with no \"/\" and no NUL",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "include": {
+                "sessions": [
+                  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "filter-session-id-3",
+    "reason": "include.sessions[0]: a session id is 1 to 256 bytes with no \"/\" and no NUL",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "include": {
+                "sessions": [
+                  "a/b"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "filter-project-relative",
+    "reason": "include.projects[0]: a project is an absolute path",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "include": {
+                "projects": [
+                  "work/homes"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "format1-keys",
+    "reason": "enabled_kinds, runtimes and exclude_cwds are format 1's",
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "include": {
+                "sessions": [
+                  "11111111-1111-4111-8111-111111111111"
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "enabled_kinds": [
+        "claude-code"
+      ]
+    }
+  },
+  {
+    "case": "accepted-missing-root",
+    "accepted": true,
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "root": "/srv/agents/missing/claude"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "accepted-unknown-fields",
+    "accepted": true,
+    "record": {
+      "format": 2,
+      "later": true,
+      "stores": [
+        {
+          "name": "alpha",
+          "later": true,
+          "sources": [
+            {
+              "kind": "claude-code",
+              "later": true,
+              "include": {
+                "sessions": [
+                  "11111111-1111-4111-8111-111111111111"
+                ],
+                "later": true
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "accepted-include-null",
+    "accepted": true,
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "include": null
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "accepted-include-empty",
+    "accepted": true,
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "alpha",
+          "sources": [
+            {
+              "kind": "claude-code",
+              "include": {}
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "case": "accepted-store-no-source",
+    "accepted": true,
+    "record": {
+      "format": 2,
+      "stores": [
+        {
+          "name": "empty",
+          "sources": []
+        }
+      ]
+    }
+  }
+]
