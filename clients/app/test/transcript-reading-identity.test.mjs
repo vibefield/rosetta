@@ -376,18 +376,19 @@ const blocksOf = (reading) => reading.flatMap((sitting) => sitting.blocks);
 
 /* ── a closed run ─────────────────────────────────────────────────────── */
 
+/** A recorded image, as a tool row carries it. */
+const optimized = (digit) => ({ url: `/api/assets/${digit.repeat(64)}.webp`, digest: digit.repeat(64),
+  media_type: "image/webp", byte_len: 42 });
+const PICTURE = { id: "1", kind: "image", label: "[Image #1]", name: "screen.png", media_type: "image/webp",
+  byte_len: 42, dimensions: null, message_ranges: [], source: { type: "asset", asset: { ...optimized("a"),
+    image_variants: { rail: optimized("b"), tile: optimized("c"), tile2x: optimized("d"), preview: optimized("e") } } } };
+
 describe("a closed run", () => {
   it("mounts none of its rows, and keeps its line and its rail", () => {
-    const optimized = (digit) => ({ url: `/api/assets/${digit.repeat(64)}.webp`, digest: digit.repeat(64),
-      media_type: "image/webp", byte_len: 42 });
-    const asset = { type: "asset", asset: { ...optimized("a"), image_variants: { rail: optimized("b"),
-      tile: optimized("c"), tile2x: optimized("d"), preview: optimized("e") } } };
-    const picture = { id: "1", kind: "image", label: "[Image #1]", name: "screen.png", media_type: "image/webp",
-      byte_len: 42, dimensions: null, message_ranges: [], source: asset };
     const rows = conversation(2);
     const group = rows[1].group;
     rows.push(read("/work/screen.png", { timeline_id: "r3", ordinal: 3, at: rows[1].at + 1000, group,
-      attachments: [picture] }));
+      attachments: [PICTURE] }));
     rows.push(command_(4, rows[2].at + 1000, group, "make check"), reply(5, rows[2].at + 2000, group, "Done."));
     const markup = renderToStaticMarkup(inRoom(createElement(Reader, { rows })));
     assert.equal((markup.match(/class="tr-line tr-fold tr-activity__head"/g) ?? []).length, 1, "the run's line is drawn");
@@ -422,6 +423,51 @@ describe("a closed run", () => {
       }
       assert.deepEqual(landing, { element: true, hidden: false },
         "the landing's first commit holds the row's element, in an open run");
+    } finally {
+      await reader.unmount();
+    }
+  });
+
+  // What a window test finds a closed run by, now that its rows are not there:
+  // its rail, whose figures name the rows they came from, and its line, which
+  // changes when a row joins the run.
+  it("is found by its rail and its line while closed, and a row that joins it mounts when it opens", async () => {
+    const rows = conversation(2);
+    const group = rows[1].group;
+    rows.push(read("/work/screen.png", { timeline_id: "r3", ordinal: 3, at: rows[1].at + 1000, group,
+      attachments: [PICTURE] }));
+    rows.push(command_(4, rows[1].at + 2000, group, "make check"));
+    // A peer's message keeps a row of its own in the run (a second command
+    // would join the first command's line).
+    const joined = [...rows, entry({ type: "collaboration", event: { kind: "message", channel: "peer",
+      sender: "reviewer", recipient: null, team: null, color: null, summary: null, body: inline("Also check the lint."),
+      attachments: [], task_id: null, delivery_id: null, status: null, authored_at: null, source_session_id: null,
+      source_response_id: null, work_start_timeline_id: null, work_end_timeline_id: null } },
+    { timeline_id: "r5", ordinal: 5, at: rows[1].at + 3000, group })];
+    const marked = (element) => elementsUnder(element).filter((node) => node.hasAttribute("data-timeline-id"));
+    const reader = await mount({ rows });
+    try {
+      const runs = elementsUnder(reader.container).filter((element) => hasClass(element, "tr-activity"));
+      assert.equal(runs.length, 1, "one run");
+      const [run] = runs;
+      const [head] = heads(reader.container);
+      assert.equal(head.getAttribute("aria-expanded"), "false", "the run is closed");
+      const rail = run.children.find((element) => hasClass(element, "tr-attachments"));
+      assert.ok(rail, "the rail is the run's own child");
+      const figures = elementsUnder(rail).filter((element) => element.localName === "figure");
+      assert.deepEqual(figures.map((figure) => figure.getAttribute("data-attachment-id").startsWith("s1:r3:")), [true],
+        "the rail's figure names the row it came from");
+      assert.equal(marked(run).length, 0, "no row of the closed run is there");
+      const line = head.getAttribute("aria-label");
+      await reader.render({ rows: joined });
+      assert.equal(head.getAttribute("aria-expanded"), "false", "a row joining the run leaves it closed");
+      assert.notEqual(head.getAttribute("aria-label"), line, "the run's line changes when a row joins it");
+      assert.match(head.getAttribute("aria-label"), /\b1 peer message\b/, "and names what joined");
+      assert.equal(marked(run).length, 0, "and the row that joined is not there");
+      await press(head);
+      assert.equal(head.getAttribute("aria-expanded"), "true");
+      assert.ok(marked(run).some((node) => node.getAttribute("data-timeline-id") === "r5"),
+        "the row that joined is there once the run opens");
     } finally {
       await reader.unmount();
     }
