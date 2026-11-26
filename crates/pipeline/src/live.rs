@@ -680,6 +680,20 @@ impl<'a> LiveRunner<'a> {
             }
         }
 
+        if poll_due && !force_poll && (!changed.is_empty() || needs_admission) {
+            // The stat poll walks and stats every source of the root. What
+            // the watcher nominated commits first, so a hinted line never
+            // waits for that walk; the poll then judges those sources
+            // against the cursors this pass committed, as a later tick's
+            // poll would. Catch-up keeps one pass: it is not a hinted write.
+            self.settle(
+                store,
+                std::mem::take(&mut changed),
+                std::mem::take(&mut needs_admission),
+                false,
+                instrument,
+            )?;
+        }
         if poll_due {
             instrument.time(Metric::LivePollNanos, || {
                 self.poll(store, &mut changed, &mut needs_admission, instrument)

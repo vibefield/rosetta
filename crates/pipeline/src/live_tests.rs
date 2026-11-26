@@ -412,3 +412,37 @@ fn a_source_the_runner_just_streamed_is_read_back_from_its_new_cursor() {
     );
     assert!(poll_step(&mut live, &mut h, false).is_empty());
 }
+
+#[test]
+fn a_tick_that_owes_the_stat_poll_commits_the_hinted_source_before_it_walks() {
+    let mut h = backfilled();
+    // No audit rides this poll, so the evidence the tick leaves is what the
+    // poll read.
+    h.opts.audit_files_per_run = 0;
+    let target = h.files[0].clone();
+    let path = h.root.join(&target.relative_path);
+    append_user_line(
+        &path,
+        &target.native_session_id,
+        "hinted as the poll falls due",
+    );
+    let mut events = ScriptedEvents::default();
+    events.push_changed(&target.relative_path);
+    let mut live = runner(&h, events).with_poll_evidence(committed(&h));
+    live.live.poll_interval = Duration::ZERO;
+
+    let reads = cursor_reads(&h);
+    live.tick_ready(&mut h.store, &h.instrument).unwrap();
+    assert_eq!(live.report().polls, 1);
+    assert_eq!(live.report().stream.stats.messages_inserted, 1);
+    // The walk came after the hinted line committed: the poll read that
+    // source's new cursor, the one entry the stream had made it forget, and
+    // held every other source in RAM. A poll that walked first would have
+    // read none, and the stream would then have dropped the entry it held.
+    assert_eq!(cursor_reads(&h), reads + 1);
+    assert_eq!(
+        live.evidence.get(&target.relative_path).copied(),
+        Some(PollEvidence::read(&h.store, &h.runtime.id, &target.relative_path).unwrap()),
+        "the poll judged the hinted source against the cursor its own tick committed"
+    );
+}
