@@ -486,3 +486,30 @@ describe("one arriving row", () => {
     }
   });
 });
+
+/* ── one run's disclosure ─────────────────────────────────────────────── */
+
+describe("one run's disclosure", () => {
+  it("re-renders that run's group alone, at 16, 200 and 5,188 rows", async () => {
+    const measured = [];
+    for (const count of [16, 200, 5188]) {
+      const rows = conversation(count);
+      const reader = await mount({ rows });
+      try {
+        const drawn = heads(reader.container);
+        const [first, second] = drawn;
+        assert.ok(first && second, "two runs are drawn");
+        const renders = await counted(() => press(first));
+        assert.equal(first.getAttribute("aria-expanded"), "true");
+        assert.equal(second.getAttribute("aria-expanded"), "false");
+        console.log(`press: rows=${count} runs=${drawn.length} · run groups rendered for one press=${renders.ActivityGroup}`);
+        measured.push({ count, groups: renders.ActivityGroup });
+      } finally {
+        await reader.unmount();
+      }
+    }
+    for (const { count, groups } of measured) {
+      assert.equal(groups, 1, `${count} rows: one press rendered ${groups} run groups`);
+    }
+  });
+});
