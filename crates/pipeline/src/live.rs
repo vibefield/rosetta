@@ -283,7 +283,12 @@ pub struct LiveRunner<'a> {
     unfinished_sources: BTreeMap<String, BTreeSet<String>>,
     /// Tree roots [`LiveRunner::first_reading_step`] has offered once.
     first_reading_offered: BTreeSet<String>,
+    /// The roster is only the sources the projection already held
+    /// ([`LiveRunner::from_known_sources`]); no inventory has been taken yet.
+    known_only: bool,
 }
+
+mod known;
 
 impl<'a> LiveRunner<'a> {
     /// Index the root and become tickable. Watch-before-scan: construct the
@@ -365,7 +370,70 @@ impl<'a> LiveRunner<'a> {
             evidence: HashMap::new(),
             unfinished_sources: BTreeMap::new(),
             first_reading_offered: BTreeSet::new(),
+            known_only: false,
         }
+    }
+
+    /// Enter the live lane from the sources this runtime's projection already
+    /// holds, before any inventory is taken, so that a restart tails what it
+    /// knows before it reads the head and tail of every file it has.
+    ///
+    /// `known` is the store's [`rosetta_store::queries::known_sources`] and
+    /// `census` the file names and stats discovery already took. Nothing is
+    /// read to decide what to tail. A source is kept only when the census
+    /// names its file, its stream is a plain transcript read by lines, its
+    /// session is the source's alone and already read, its checkpoint was
+    /// written by this normalizer, and the folder policy keeps its session;
+    /// a kept source is streamed only when it projected a row, whose writer
+    /// version stands in for the one a skim reads from the file's head.
+    /// Every other source waits for the inventory's roster, which
+    /// [`LiveRunner::take_inventory`] hands over. Every checkpoint read is
+    /// kept as poll evidence, so no catch-up of this runner reads a cursor
+    /// row the statement already returned.
+    ///
+    /// Until that hand-over, [`LiveRunner::catch_up`] tails only this roster
+    /// and admits nothing (see [`LiveRunner::catch_up`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_known_sources(
+        adapter: &'a dyn AgentAdapter,
+        runtime: RuntimeRow,
+        root: PathBuf,
+        events: Box<dyn SourceEvents>,
+        known: Vec<rosetta_store::queries::KnownSource>,
+        census: &[rosetta_capture::ScannedFile],
+        opts: IngestOptions,
+        live: LiveOptions,
+        ledger: Option<Ledger>,
+        instrument: &Instrument,
+    ) -> Result<Self, PipelineError> {
+        let (files, evidence) = instrument.time(Metric::LivePollCheckpointNanos, || {
+            known::roster(adapter, &known, census, &opts)
+        })?;
+        let mut runner =
+            Self::resume_from_roster(adapter, runtime, root, events, files, opts, live, ledger)
+                .with_poll_evidence(evidence);
+        runner.known_only = true;
+        Ok(runner)
+    }
+
+    /// Hand a runner built by [`LiveRunner::from_known_sources`] the roster
+    /// and dependency index of the inventory taken after its first tail, in
+    /// place of its own. Its watcher, ledger, poll evidence and readiness
+    /// bookkeeping carry over: the cursors decide what is new, so nothing
+    /// the first tail read is streamed again. The first poll that follows
+    /// sees every path outside the roster afresh, as it does after
+    /// [`LiveRunner::resume_from_roster`].
+    pub fn take_inventory(&mut self, files: Vec<SessionFile>, admission_sources: AdmissionSources) {
+        self.files = files;
+        self.admission_sources = admission_sources;
+        self.physical_seen.clear();
+        self.known_only = false;
+    }
+
+    /// The runner's raw ledger, lent to an inventory taken while the runner
+    /// waits for its roster: the ledger keeps one owner.
+    pub fn ledger_mut(&mut self) -> Option<&mut Ledger> {
+        self.ledger.as_mut()
     }
 
     /// Hand the stat poll the evidence of checkpoints a cold writer has just
@@ -433,11 +501,20 @@ impl<'a> LiveRunner<'a> {
     /// while a private cold projection was being published. Rotating audits
     /// remain on normal poll ticks; startup catch-up considers changed evidence
     /// and sessions whose readiness still needs settling.
+    ///
+    /// A runner that holds only its projection's known sources
+    /// ([`LiveRunner::from_known_sources`]) catches up those alone: it stats
+    /// each one, streams the ones behind their committed evidence, and leaves
+    /// its watcher's hints queued, every path outside its roster unvisited
+    /// and every admission to the catch-up that follows the inventory.
     pub fn catch_up(
         &mut self,
         store: &mut Store,
         instrument: &Instrument,
     ) -> Result<(), PipelineError> {
+        if self.known_only {
+            return self.tail_known(store, instrument);
+        }
         self.tick_inner(store, instrument, Duration::ZERO, true, false)
             .map(|_| ())
     }
@@ -960,6 +1037,9 @@ impl<'a> LiveRunner<'a> {
             self.ledger.as_mut(),
         )?;
         self.admission_sources = meta.admission_sources;
+        // An admission is a whole inventory: the roster is no longer only
+        // what the projection held.
+        self.known_only = false;
         for file in &fresh {
             self.opts.check_cancelled()?;
             let known = self
