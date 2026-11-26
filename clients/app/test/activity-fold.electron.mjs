@@ -87,6 +87,7 @@ async function run() {
     // Global activity toggle only changes outer groups, never inner state.
     await check(() => document.querySelector('[title^="Activity:"]').click());
     await until(() => [...document.querySelectorAll('.tr-activity__head')].every(head => head.getAttribute('aria-expanded') === 'true'), 'show activity should reveal all lists');
+    assert.equal(await check(() => document.querySelectorAll('.tr-activity__list .tr-fold').length), 0, 'no redundant tool-run fold in an open list');
     assert.equal(await check(() => document.querySelector('[data-timeline-id="short-peer"]').open), false);
     await check(() => document.querySelector('[title^="Activity:"]').click());
     await until(() => [...document.querySelectorAll('.tr-activity__head')].every(head => head.getAttribute('aria-expanded') === 'false'), 'conversation should close all lists');
@@ -108,11 +109,16 @@ async function run() {
       await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
       return document.querySelector('.tr-activity').getBoundingClientRect().top;
     });
+    // A closed group mounts none of its rows: the page is seen joining it by its line.
+    const lineBefore = await check(() => document.querySelector('.tr-activity__head').getAttribute('aria-label'));
     await check(() => window.activityFixture.prepend());
-    await until(() => Boolean(document.querySelector('[data-timeline-id="older-peer"]')), 'second page should join the closed group');
+    await until(() => document.querySelector('.tr-activity__head').getAttribute('aria-label') !== lineBefore, 'second page should join the closed group');
+    assert.match(await check(() => document.querySelector('.tr-activity__head').getAttribute('aria-label')), /\b4 peer messages\b/);
     assert.equal(await check(() => document.querySelector('.tr-activity__head').getAttribute('aria-expanded')), 'false');
+    assert.equal(await check(() => Boolean(document.querySelector('[data-timeline-id="older-peer"]'))), false, 'a closed group mounts none of its rows');
     assert.ok(Math.abs(await check(() => document.querySelector('.tr-activity').getBoundingClientRect().top) - groupTop) < 1, 'paging should preserve the visible group anchor');
     await check(() => document.querySelector('.tr-activity__head').click());
+    await until(() => Boolean(document.querySelector('[data-timeline-id="older-peer"]')), 'the second page is in the group once it opens');
 
     // Incoming traffic updates a closed group in place, with no scroll jump.
     const tailBefore = await check(() => {

@@ -19,7 +19,9 @@ async function until(fn, message) {
   for (let i = 0; i < 160; i++) { if (await check(fn)) return; await pause(25); }
   throw new Error(message);
 }
-const activity = '.tr-activity:has([data-timeline-id="image-read"])';
+// A closed run mounts none of its rows: it is found by its rail, whose figures
+// name the row each came from (`<session>:<timeline>:attachment:<n>`).
+const activity = '.tr-activity:has(> .tr-attachments figure[data-attachment-id^="s1:image-read:"])';
 async function show(selector) {
   await check(selector => {
     const scroller = document.querySelector('.tr-scroll');
@@ -119,6 +121,7 @@ async function run() {
     assert.equal(await check(() => document.querySelector('[data-timeline-id="image-read"]').getAttribute('aria-expanded')), 'false');
     await check(() => document.querySelector('[data-timeline-id="image-read"]').click());
     assert.equal(await check(selector => document.querySelector(selector + ' .tr-att') === window.stripBefore, activity), true);
+    assert.equal(await check(selector => document.querySelectorAll(selector + ' .tr-detail .tr-att').length, activity), 0, 'the open run draws no second thumbnail in a line');
     await check(selector => document.querySelector(selector + ' .tr-fold').click(), activity);
     await capture('folded');
     assert.equal(await check(selector => document.querySelector(selector + ' .tr-att').getClientRects().length > 0, activity), true, 'all gathered images stay visible while activity is closed');
