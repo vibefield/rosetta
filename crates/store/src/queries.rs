@@ -16,6 +16,9 @@ use crate::{StoreError, message_codec};
 pub(crate) mod workflows;
 use workflows::hydrate_workflows;
 
+#[cfg(test)]
+mod watermark_tests;
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct HeatmapDay {
@@ -1799,17 +1802,23 @@ fn search_canonical_compat(
     Ok(hits)
 }
 
+/// The statement [`session_watermark`] runs.
+pub(crate) const SESSION_WATERMARK: &str =
+    "SELECT COUNT(*), COALESCE(SUM(active_generation), 0), COALESCE(MAX(id), 0)
+     FROM ingest_cursor WHERE session_id = ?1";
+
 /// Exact commit watermark for one session's presentation order, per the L3
 /// pagination rule: cursors bind this value and EXPIRE on mismatch — never a
 /// silent rebase. It moves when any of the session's sources activates a
 /// generation (sweep + renumber) or the cursor set itself changes; plain
 /// appends leave it stable, so backward paging survives live appends.
+///
+/// Every timeline read asks it, so it seeks the session's cursors by their
+/// session (`ingest_cursor_session`) and its cost does not grow with the
+/// number of sources the projection holds.
 pub fn session_watermark(conn: &Connection, session_id: &str) -> Result<String, StoreError> {
     Ok(conn
-        .prepare_cached(
-            "SELECT COUNT(*), COALESCE(SUM(active_generation), 0), COALESCE(MAX(id), 0)
-             FROM ingest_cursor WHERE session_id = ?1",
-        )?
+        .prepare_cached(SESSION_WATERMARK)?
         .query_row(params![session_id], |row| {
             Ok(format!(
                 "{}.{}.{}",
