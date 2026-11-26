@@ -886,12 +886,12 @@ export function TranscriptDocument({
         const forceOpen = block.items.some(item => childIsFocused(item) ||
           activityRows(item).some(row => row.timeline_id === focusTimelineId));
         return <ActivityGroup items={block.items} rows={block.rows} partial={block.partial} forceOpen={forceOpen}
-          earlier={feed.earlier} onLoadEarlier={feed.loadEarlier}
+          earlier={feed.earlier.kind} onLoadEarlier={feed.loadEarlier}
           teamLoading={!teamFeed.historyReady} teamError={teamFeed.historyError} onRetryTeam={teamFeed.retry}
           onOpenAttachment={onOpenAttachment} onReceipt={onReceipt}
           highlightedId={hit} alive={row => recentActivity && row.session_id === session.id &&
             feed.watermark !== null && row.ordinal > feed.watermark}>
-          {renderItems(block.items)}
+          {() => renderItems(block.items)}
         </ActivityGroup>;
       }
     }

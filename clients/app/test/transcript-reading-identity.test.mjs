@@ -1,0 +1,429 @@
+// What one arriving row costs History's reader, counted rather than felt.
+//
+// The reader is rendered two ways here. To markup by `react-dom/server`, as
+// the other transcript tests do. And into a small in-memory document by
+// `react-dom/client`, so that a second render (an arriving row, a press on a
+// run's head) can be counted: the in-memory document holds only what React's
+// client writes to it, with no layout, and React's commit hook says which
+// components rendered in each commit. No window opens and nothing is pressed
+// but a run's own handler, called as React calls it.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+/* ── an in-memory document, for React's client ────────────────────────── */
+
+const XHTML = "http://www.w3.org/1999/xhtml";
+
+class FakeNode {
+  constructor(ownerDocument, nodeType, nodeName) {
+    this.ownerDocument = ownerDocument;
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.parentNode = null;
+    this.childNodes = [];
+  }
+  get firstChild() { return this.childNodes[0] ?? null; }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
+  get nextSibling() {
+    const siblings = this.parentNode?.childNodes;
+    return siblings === undefined ? null : siblings[siblings.indexOf(this) + 1] ?? null;
+  }
+  get previousSibling() {
+    const siblings = this.parentNode?.childNodes;
+    return siblings === undefined ? null : siblings[siblings.indexOf(this) - 1] ?? null;
+  }
+  get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; }
+  appendChild(child) { return this.insertBefore(child, null); }
+  insertBefore(child, before) {
+    if (child.nodeType === 11) {
+      for (const node of [...child.childNodes]) this.insertBefore(node, before);
+      return child;
+    }
+    child.parentNode?.removeChild(child);
+    const at = before == null ? -1 : this.childNodes.indexOf(before);
+    if (at < 0) this.childNodes.push(child);
+    else this.childNodes.splice(at, 0, child);
+    child.parentNode = this;
+    return child;
+  }
+  removeChild(child) {
+    const at = this.childNodes.indexOf(child);
+    if (at >= 0) this.childNodes.splice(at, 1);
+    child.parentNode = null;
+    return child;
+  }
+  contains(node) {
+    for (let at = node; at !== null && at !== undefined; at = at.parentNode) if (at === this) return true;
+    return false;
+  }
+  getRootNode() {
+    let at = this;
+    while (at.parentNode !== null) at = at.parentNode;
+    return at;
+  }
+  addEventListener() {}
+  removeEventListener() {}
+  dispatchEvent() { return true; }
+  get textContent() { return this.childNodes.map((node) => node.textContent).join(""); }
+  set textContent(value) {
+    for (const node of this.childNodes) node.parentNode = null;
+    this.childNodes = [];
+    const text = value === null || value === undefined ? "" : String(value);
+    if (text !== "") this.appendChild(this.ownerDocument.createTextNode(text));
+  }
+}
+
+class FakeText extends FakeNode {
+  constructor(ownerDocument, data, nodeType = 3, nodeName = "#text") {
+    super(ownerDocument, nodeType, nodeName);
+    this.data = data;
+  }
+  get nodeValue() { return this.data; }
+  set nodeValue(value) { this.data = String(value); }
+  get textContent() { return this.data; }
+  set textContent(value) { this.data = String(value); }
+}
+
+class FakeStyle {
+  setProperty(name, value) { this[name] = value; }
+  removeProperty(name) { delete this[name]; }
+  getPropertyValue(name) { return this[name] ?? ""; }
+}
+
+const NO_RECT = Object.freeze({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 });
+
+class FakeElement extends FakeNode {
+  constructor(ownerDocument, namespaceURI, localName) {
+    super(ownerDocument, 1, namespaceURI === XHTML ? localName.toUpperCase() : localName);
+    this.namespaceURI = namespaceURI;
+    this.localName = localName;
+    this.tagName = this.nodeName;
+    this.attributes = new Map();
+    this.style = new FakeStyle();
+    this.onclick = null;
+    this.scrollTop = 0;
+    this.scrollLeft = 0;
+    this.clientWidth = 0;
+    this.clientHeight = 0;
+    this.scrollWidth = 0;
+    this.scrollHeight = 0;
+    this.offsetHeight = 0;
+  }
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  setAttributeNS(_namespace, name, value) { this.setAttribute(name, value); }
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
+  hasAttribute(name) { return this.attributes.has(name); }
+  removeAttribute(name) { this.attributes.delete(name); }
+  removeAttributeNS(_namespace, name) { this.removeAttribute(name); }
+  get id() { return this.getAttribute("id") ?? ""; }
+  get className() { return this.getAttribute("class") ?? ""; }
+  get classList() {
+    const names = () => this.className.split(" ").filter(Boolean);
+    return { contains: (name) => names().includes(name) };
+  }
+  get children() { return this.childNodes.filter((node) => node.nodeType === 1); }
+  getClientRects() { return []; }
+  getBoundingClientRect() { return NO_RECT; }
+  focus() {}
+  blur() {}
+  scrollIntoView() {}
+  scrollBy() {}
+  scrollTo() {}
+  animate() { return { cancel() {}, onfinish: null, finished: Promise.resolve() }; }
+  closest() { return null; }
+  matches() { return false; }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+}
+
+class FakeDocument extends FakeNode {
+  constructor() {
+    super(null, 9, "#document");
+    this.documentElement = this.createElement("html");
+    this.head = this.createElement("head");
+    this.body = this.createElement("body");
+    this.documentElement.appendChild(this.head);
+    this.documentElement.appendChild(this.body);
+    this.appendChild(this.documentElement);
+    this.activeElement = this.body;
+    this.visibilityState = "visible";
+    this.defaultView = globalThis;
+  }
+  createElement(name) { return new FakeElement(this, XHTML, String(name).toLowerCase()); }
+  createElementNS(namespace, name) { return new FakeElement(this, namespace, name); }
+  createTextNode(text) { return new FakeText(this, String(text)); }
+  createComment(text) { return new FakeText(this, String(text), 8, "#comment"); }
+  getElementById(id) { return elementsUnder(this).find((element) => element.id === id) ?? null; }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+}
+
+/** Every element under a node, in document order. */
+function elementsUnder(node) {
+  const out = [];
+  const stack = [...node.childNodes].reverse();
+  while (stack.length > 0) {
+    const at = stack.pop();
+    if (at.nodeType !== 1) continue;
+    out.push(at);
+    for (let index = at.childNodes.length - 1; index >= 0; index -= 1) stack.push(at.childNodes[index]);
+  }
+  return out;
+}
+const hasClass = (element, name) => element.className.split(" ").includes(name);
+
+const document = new FakeDocument();
+const inert = () => {};
+Object.assign(globalThis, {
+  window: globalThis,
+  document,
+  Node: FakeNode,
+  Element: FakeElement,
+  HTMLElement: FakeElement,
+  HTMLIFrameElement: class HTMLIFrameElement {},
+  addEventListener: inert,
+  removeEventListener: inert,
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: inert,
+  matchMedia: () => ({ matches: false, media: "", addEventListener: inert, removeEventListener: inert,
+    addListener: inert, removeListener: inert }),
+  getComputedStyle: () => new FakeStyle(),
+  getSelection: () => null,
+  ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
+  IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } },
+  devicePixelRatio: 1,
+  CSS: { escape: (value) => String(value), supports: () => false },
+  IS_REACT_ACT_ENVIRONMENT: true,
+});
+
+/* ── React's commit hook: which components rendered in each commit ────── */
+
+// The flag React sets on a fiber whose component ran in this render. A fiber
+// that is the same object as at the last commit was not visited at all.
+const PERFORMED_WORK = 1;
+const WATCHED = new Set(["ReadingBlockView", "ReadingSittingView", "ActivityGroup", "Prompt", "AuthoredMessage"]);
+const previousByRoot = new WeakMap();
+let tally = null;
+let onCommit = null;
+globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+  supportsFiber: true,
+  isDisabled: false,
+  renderers: new Map(),
+  inject: () => 1,
+  checkDCE() {},
+  onCommitFiberUnmount() {},
+  onPostCommitFiberRoot() {},
+  onCommitFiberRoot(_renderer, root) {
+    const previous = previousByRoot.get(root) ?? new Set();
+    const current = new Set();
+    const stack = [root.current];
+    while (stack.length > 0) {
+      const fiber = stack.pop();
+      const name = typeof fiber.type === "function" ? fiber.type.name : null;
+      if (name !== null && WATCHED.has(name)) {
+        current.add(fiber);
+        if (tally !== null && !previous.has(fiber) && (fiber.flags & PERFORMED_WORK) !== 0) {
+          tally.set(name, (tally.get(name) ?? 0) + 1);
+        }
+      }
+      if (fiber.sibling !== null) stack.push(fiber.sibling);
+      if (fiber.child !== null) stack.push(fiber.child);
+    }
+    previousByRoot.set(root, current);
+    onCommit?.();
+  },
+};
+
+/* ── the room, loaded after the document exists ───────────────────────── */
+
+const ROOM = fileURLToPath(new URL("../../room/", import.meta.url));
+const fromRoom = createRequire(path.join(ROOM, "package.json"));
+const React = fromRoom("react");
+const { createElement, useMemo, act } = React;
+const { createRoot } = fromRoom("react-dom/client");
+const { renderToStaticMarkup } = fromRoom("react-dom/server");
+const { TranscriptDocument } = await import("../../room/src/components/transcript/Document.tsx");
+const { transcriptModel } = await import("../../room/src/components/transcript/document-model.ts");
+const { activityCuts, activityPlan } = await import("../../room/src/components/transcript/activity-plan.ts");
+const { retainReadingIdentity } = await import("../../room/src/components/transcript/reading-identity.ts");
+const { buildThreadIndex, messageDomId } = await import("../../room/src/components/transcript/thread-index.ts");
+const { RoomProvider } = await import("../../room/src/room-context.tsx");
+const { ports } = await import("./support/room-ports.mjs");
+const { entry, inline, read, shell } = await import("./support/ledger-fixtures.mjs");
+
+/* ── a synthetic conversation ─────────────────────────────────────────── */
+
+const NOW = Date.UTC(2026, 9, 2, 12);
+const MINUTE = 60_000;
+const START = NOW - 3 * 24 * 60 * MINUTE;
+const nothing = () => undefined;
+const SESSION = {
+  id: "s1", native_session_id: "s1-native", runtime_id: "rt", project_id: "p", cwd: "/work",
+  parent_session_id: null, delegation: null, root_session_id: "s1", role: "main", title: "Reading",
+  summary: null, started_at: START, updated_at: START, activity: { first_at: START, last_at: START },
+  stream_state: "indexed",
+};
+const INDEX = buildThreadIndex([SESSION]);
+const runtimeKind = () => "claude-code";
+
+/** A turn is a prompt, a reply, a run of five commands and a closing reply;
+ * one second apart, and a twenty-minute pause before every fiftieth turn, so
+ * the document has sittings as a working day does. The count cuts the last
+ * turn where it falls. */
+function conversation(count) {
+  const rows = [];
+  let at = START;
+  for (let turn = 0; rows.length < count; turn += 1) {
+    if (turn > 0 && turn % 50 === 0) at += 20 * MINUTE;
+    const group = { id: `g${turn}`, kind: "agent_cycle", derivation: "native" };
+    const parts = [
+      (ordinal) => entry({ type: "user", text: inline(`Step ${turn}: carry on.`), attachments: [] },
+        { timeline_id: `r${ordinal}`, ordinal, at, group: { id: `u${turn}`, kind: "user_turn", derivation: "native" } }),
+      (ordinal) => reply(ordinal, at, group, `Looking at step ${turn}.`),
+      ...Array.from({ length: 5 }, (_, command) => (ordinal) => command_(ordinal, at, group, `make step-${turn}-${command}`)),
+      (ordinal) => reply(ordinal, at, group, `Step ${turn} is done.`),
+    ];
+    for (const part of parts) {
+      if (rows.length === count) break;
+      const ordinal = rows.length + 1;
+      rows.push(part(ordinal));
+      at += 1000;
+    }
+  }
+  return rows;
+}
+function reply(ordinal, at, group, text) {
+  return entry({ type: "agent", text: inline(text), attachments: [], citations: [] },
+    { timeline_id: `r${ordinal}`, ordinal, at, group, model: "model-a" });
+}
+function command_(ordinal, at, group, text) {
+  return shell(text, { timeline_id: `r${ordinal}`, ordinal, at, group });
+}
+/** One more row after the last: a command in the last turn, as a live agent sends. */
+function arriving(rows) {
+  const last = rows.at(-1);
+  return [...rows, command_(last.ordinal + 1, last.at + 1000, last.group, "make arrival")];
+}
+
+function feedOf(rows) {
+  return {
+    rows, snapshotReady: true, error: null, retry: nothing, timelineMeta: null, status: "live",
+    watermark: null, earlier: { kind: "none" }, earlierNotice: null, earlierAbove: null,
+    landed: null, holdEarlier: nothing, revealEarlier: nothing, retryEarlier: nothing,
+    dismissEarlierNotice: nothing, canLoadEarlier: false, loadEarlier: nothing,
+    loadAnchor: async () => false,
+  };
+}
+
+/** The document as History's column draws it: the model derived from the
+ * loaded rows, the document over it. */
+function Reader({ rows, focus = null }) {
+  const model = useMemo(() => transcriptModel(rows, SESSION, null, NOW), [rows]);
+  const feed = useMemo(() => feedOf(rows), [rows]);
+  return createElement(TranscriptDocument, {
+    session: SESSION, model, feed, duringBackfill: false, index: INDEX, focus, highlightedTimelineId: null,
+    onFocusConsumed: nothing, onReceipt: nothing, onOpenAttachment: nothing, onOpenPath: nothing,
+    getRuntimeKind: runtimeKind, homeDirectory: null, onPillPress: null,
+  });
+}
+const inRoom = (element) => createElement(RoomProvider, { ports, options: { storage: null } }, element);
+
+async function mount(props) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  await act(async () => root.render(inRoom(createElement(Reader, props))));
+  return {
+    container,
+    async render(next) { await act(async () => root.render(inRoom(createElement(Reader, next)))); },
+    async unmount() {
+      await act(async () => root.unmount());
+      document.body.removeChild(container);
+    },
+  };
+}
+/** The renders of the watched components while `step` runs, all its commits. */
+async function counted(step) {
+  tally = new Map();
+  try {
+    await step();
+    return Object.fromEntries(WATCHED.values().map((name) => [name, tally.get(name) ?? 0]));
+  } finally {
+    tally = null;
+  }
+}
+/** Call a run head's own press handler, as React calls it on a click. */
+async function press(button) {
+  const key = Object.keys(button).find((name) => name.startsWith("__reactProps$"));
+  assert.ok(key, "the run's head carries its handlers");
+  await act(async () => button[key].onClick({ currentTarget: button, target: button }));
+}
+const lists = (container) => elementsUnder(container).filter((element) => hasClass(element, "tr-activity__list"));
+const heads = (container) => elementsUnder(container).filter((element) => hasClass(element, "tr-activity__head"));
+
+/** The reading blocks the document derives, retained across `previous`. */
+function readingOf(rows, previous = []) {
+  const model = transcriptModel(rows, SESSION, null, NOW);
+  const cuts = activityCuts(rows, null, rows);
+  return retainReadingIdentity(previous, activityPlan(model.plan, {
+    gaps: cuts.gaps, watermarkId: cuts.watermarkId, partial: false,
+  }));
+}
+const blocksOf = (reading) => reading.flatMap((sitting) => sitting.blocks);
+
+/* ── a closed run ─────────────────────────────────────────────────────── */
+
+describe("a closed run", () => {
+  it("mounts none of its rows, and keeps its line and its rail", () => {
+    const optimized = (digit) => ({ url: `/api/assets/${digit.repeat(64)}.webp`, digest: digit.repeat(64),
+      media_type: "image/webp", byte_len: 42 });
+    const asset = { type: "asset", asset: { ...optimized("a"), image_variants: { rail: optimized("b"),
+      tile: optimized("c"), tile2x: optimized("d"), preview: optimized("e") } } };
+    const picture = { id: "1", kind: "image", label: "[Image #1]", name: "screen.png", media_type: "image/webp",
+      byte_len: 42, dimensions: null, message_ranges: [], source: asset };
+    const rows = conversation(2);
+    const group = rows[1].group;
+    rows.push(read("/work/screen.png", { timeline_id: "r3", ordinal: 3, at: rows[1].at + 1000, group,
+      attachments: [picture] }));
+    rows.push(command_(4, rows[2].at + 1000, group, "make check"), reply(5, rows[2].at + 2000, group, "Done."));
+    const markup = renderToStaticMarkup(inRoom(createElement(Reader, { rows })));
+    assert.equal((markup.match(/class="tr-line tr-fold tr-activity__head"/g) ?? []).length, 1, "the run's line is drawn");
+    assert.match(markup, /class="tr-attachments"/, "the run's rail is drawn while it is closed");
+    const list = markup.match(/<div id="[^"]*" class="tr-activity__list" hidden="">(.*?)<\/div>/);
+    assert.ok(list, "the run's list is there, closed");
+    assert.equal(list[1], "", "a closed run's list holds no element");
+    assert.equal(markup.includes(`id="${messageDomId("s1", "r4")}"`), false, "no row of the run is mounted");
+  });
+
+  it("opens in the landing's own commit when a search lands inside it after the reader closed it", async () => {
+    const rows = conversation(8);
+    const target = rows[2].timeline_id;
+    const reader = await mount({ rows });
+    try {
+      const [head] = heads(reader.container);
+      await press(head);
+      assert.equal(head.getAttribute("aria-expanded"), "true", "the first press opens the run");
+      await press(head);
+      assert.equal(head.getAttribute("aria-expanded"), "false", "the second press closes it");
+      let landing = null;
+      onCommit = () => {
+        if (landing !== null) return;
+        const element = document.getElementById(messageDomId("s1", target));
+        const [list] = lists(reader.container);
+        landing = { element: element !== null, hidden: list.hasAttribute("hidden") };
+      };
+      try {
+        await reader.render({ rows, focus: { sessionId: "s1", timelineId: target } });
+      } finally {
+        onCommit = null;
+      }
+      assert.deepEqual(landing, { element: true, hidden: false },
+        "the landing's first commit holds the row's element, in an open run");
+    } finally {
+      await reader.unmount();
+    }
+  });
+});

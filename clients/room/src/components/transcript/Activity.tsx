@@ -24,12 +24,15 @@ export function revealActivityTarget(element: HTMLElement): void {
   target?.focus({ preventScroll: true });
 }
 
+/** A run's head, its rail and its list. The list draws its children only while
+ * the run is open: a closed run mounts none of its rows, so `children` is a
+ * function the group calls when it opens. */
 export function ActivityGroup({ items, rows, partial, forceOpen, highlightedId, alive, onOpenAttachment, onReceipt,
   earlier, onLoadEarlier, teamLoading, teamError, onRetryTeam, children }: {
   readonly items: readonly ActivityItem[];
   readonly rows: readonly TimelineEntry[];
   readonly partial: boolean;
-  readonly earlier: EarlierState;
+  readonly earlier: EarlierState["kind"];
   readonly onLoadEarlier: () => void;
   readonly teamLoading: boolean;
   readonly teamError: string | null;
@@ -39,12 +42,15 @@ export function ActivityGroup({ items, rows, partial, forceOpen, highlightedId, 
   readonly alive: (row: TimelineEntry) => boolean;
   readonly onOpenAttachment: (fact: AttachmentFact, row?: readonly AttachmentFact[]) => void;
   readonly onReceipt: (text: string) => void;
-  readonly children: ReactNode;
+  readonly children: () => ReactNode;
 }) {
   const preference = useFoldPreference();
-  const keys = rows.map(activityRowKey);
+  const keys = useMemo(() => rows.map(activityRowKey), [rows]);
   const [override, setOverride] = useGroupDisclosure(keys, preference.revision);
-  const expanded = override ?? (!preference.folded || forceOpen || highlightedId !== null);
+  // A focus or a highlight wins over a run the reader closed, in the same
+  // render: a search landing inside it finds its row's element in the commit
+  // that lands, since a closed run has none.
+  const expanded = forceOpen || highlightedId !== null || (override ?? !preference.folded);
   const listId = useId();
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -95,17 +101,19 @@ export function ActivityGroup({ items, rows, partial, forceOpen, highlightedId, 
     <Attachments facts={images} onOpenAttachment={openImage} reveal={reveal} />
     <ActivityImagesContext.Provider value={openImage}>
       <div id={listId} className="tr-activity__list" hidden={!expanded}>
-        {partial && <div className="tr-activity__loading" role="status">
-          {earlier.kind === "fetching" || earlier.kind === "revealing" ? "Loading earlier activity…" : <>
-            <span>{earlier.kind === "failed" ? "Could not load earlier activity." : "This activity continues in earlier history."}</span>
-            <button type="button" onClick={onLoadEarlier}>{earlier.kind === "failed" ? "Retry" : "Load more activity"}</button>
-          </>}
-        </div>}
-        {(teamLoading || teamError !== null) && <div className="tr-activity__loading" role="status">
-          <span>{teamError !== null ? "Could not load team messages." : "Loading team messages…"}</span>
-          {teamError !== null && <button type="button" onClick={onRetryTeam}>Retry</button>}
-        </div>}
-        {children}
+        {expanded && <>
+          {partial && <div className="tr-activity__loading" role="status">
+            {earlier === "fetching" || earlier === "revealing" ? "Loading earlier activity…" : <>
+              <span>{earlier === "failed" ? "Could not load earlier activity." : "This activity continues in earlier history."}</span>
+              <button type="button" onClick={onLoadEarlier}>{earlier === "failed" ? "Retry" : "Load more activity"}</button>
+            </>}
+          </div>}
+          {(teamLoading || teamError !== null) && <div className="tr-activity__loading" role="status">
+            <span>{teamError !== null ? "Could not load team messages." : "Loading team messages…"}</span>
+            {teamError !== null && <button type="button" onClick={onRetryTeam}>Retry</button>}
+          </div>}
+          {children()}
+        </>}
       </div>
     </ActivityImagesContext.Provider>
   </div>;
