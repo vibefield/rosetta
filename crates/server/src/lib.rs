@@ -28,6 +28,7 @@ pub mod hub;
 pub mod ingestion;
 pub mod stores;
 pub mod ws;
+pub mod ws_turns;
 
 pub use auth::{AuthPolicy, GrantEvent, GrantObserver, Refusal};
 pub use board::ProgressBoard;
