@@ -390,10 +390,11 @@ impl Parse<'_> {
                 earlier + 1
             )));
         }
-        // Compared as spelled, on component boundaries. One (kind, root)
-        // spelled the same in two stores is one runtime, and allowed; any
-        // other two roots that are one path or nest (two spellings of one
-        // path, two kinds over one root) would be walked by two runtimes.
+        // Compared lexically, on component boundaries (`nests`). One
+        // (kind, root) spelled the same in two stores is one runtime, and
+        // allowed; any other two roots that are one path or nest (two
+        // spellings of one path, two kinds over one root) would be walked by
+        // two runtimes.
         let walk_root = file.root.as_deref().map_or(own, PathBuf::from);
         let nested = |name: &str, index: usize, earlier: &SourceSpec| {
             (!same(earlier) && nests(&walk_root, &earlier.walk_root)).then(|| {
@@ -459,10 +460,17 @@ fn store_place(name: &str) -> String {
     format!("store {name:?}")
 }
 
-/// One path is the other, or lies inside it, on component boundaries and
-/// as spelled (no symbolic link is resolved).
+/// One path is the other, or lies inside it, on component boundaries,
+/// compared in [`ids::normalize_root`]'s form: `.` and repeated separators
+/// dropped, and `..` resolved against the component before it, lexically (no
+/// symbolic link is resolved and nothing is read from the disk). So
+/// `/a/x/../r` is `/a/r` spelled again, and `/a/r/../s` is its sibling. Only
+/// the comparison is normalised: a root keeps its spelling for its runtime id
+/// and for what is walked.
 fn nests(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    let a = PathBuf::from(ids::normalize_root(&a.to_string_lossy()));
+    let b = PathBuf::from(ids::normalize_root(&b.to_string_lossy()));
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 /// One filter, checked against the record's bounds: `clause` is `include` or

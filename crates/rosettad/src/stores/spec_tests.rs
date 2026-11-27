@@ -494,6 +494,29 @@ fn roots_are_compared_as_spelled_and_one_root_is_walked_by_one_source() {
         nested(claude_place("alpha", 2, "/a/./r"), "alpha", 1)
     );
 
+    // A `..` is resolved against the component before it, as every root is
+    // compared in its normal form: `/a/x/../r` is `/a/r` spelled again, and
+    // `/a/r/../s` is a sibling of `/a/r`, kept and walked as spelled.
+    assert_eq!(
+        refusal(&record_of(json!([
+            store("one", json!([at("claude-code", "/a/r")])),
+            store("two", json!([at("claude-code", "/a/x/../r")])),
+        ]))),
+        nested(claude_place("two", 1, "/a/x/../r"), "one", 1)
+    );
+    let record = parse(&one_store(json!([
+        at("claude-code", "/a/r"),
+        at("claude-code", "/a/r/../s")
+    ])))
+    .unwrap();
+    let sibling = &record.stores[0].sources[1];
+    assert_eq!(sibling.root.as_deref(), Some("/a/r/../s"));
+    assert_eq!(sibling.walk_root, Path::new("/a/r/../s"));
+    assert_eq!(
+        sibling.runtime_id,
+        ids::runtime_id("claude-code", "/a/r/../s")
+    );
+
     // Two kinds over one root, in one store and in two; and one inside the
     // other's.
     assert_eq!(
@@ -563,22 +586,46 @@ fn roots_are_compared_as_spelled_and_one_root_is_walked_by_one_source() {
     ])))
     .unwrap();
 
-    // The kind's own root, a root inside it and a root holding it.
+    // The kind's own root, a root inside it and a root holding it, the
+    // first spelled once more through a `..`; beside a source with no root
+    // too, where both would walk it.
     for root in [
         "/home/u/.claude",
         "/home/u/.claude/",
+        "/home/u/work/../.claude",
         "/home/u/.claude/projects",
         "/home/u",
         "/",
     ] {
-        assert_eq!(
-            refusal(&one_store(json!([at("claude-code", root)]))),
+        let own = |number: usize| {
             format!(
                 "--enroll {P}: {}: is the kind's own root or inside it; leave `root` out",
-                claude_place("alpha", 1, root)
+                claude_place("alpha", number, root)
             )
+        };
+        assert_eq!(
+            refusal(&one_store(json!([at("claude-code", root)]))),
+            own(1)
+        );
+        assert_eq!(
+            refusal(&one_store(json!([
+                { "kind": "claude-code" },
+                at("claude-code", root)
+            ]))),
+            own(2)
         );
     }
+
+    // A `..` out of the kind's own root names another folder: kept, beside
+    // a source with no root, and walked as spelled.
+    let record = parse(&one_store(json!([
+        { "kind": "claude-code" },
+        at("claude-code", "/home/u/.claude/../work")
+    ])))
+    .unwrap();
+    let work = &record.stores[0].sources[1];
+    assert_eq!(work.walk_root, Path::new("/home/u/.claude/../work"));
+    assert_ne!(work.runtime_id, record.stores[0].sources[0].runtime_id);
 
     // An unknown kind with no root has no `~` form to print.
     assert_eq!(
