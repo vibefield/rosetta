@@ -695,3 +695,75 @@ fn a_session_still_streaming_waits_for_the_inventory() {
         1
     );
 }
+
+/// A reader may hold a session open while a warm start runs. The row effects
+/// are armed for the sessions readers watch before the first tail, as a
+/// daemon arms them, and stay armed through the inventory: a line appended
+/// to the watched session before the inventory reaches the effects with the
+/// catch-up that follows the hand-over. A session nobody watches is read all
+/// the same and collects no effect.
+#[test]
+fn a_session_a_reader_holds_open_receives_its_rows_through_a_warm_start_inventory() {
+    use std::collections::BTreeSet;
+
+    use rosetta_store::Mutation;
+
+    let mut h = imported();
+    let watched = h.files[0].clone();
+    let unwatched = h
+        .files
+        .iter()
+        .find(|file| file.session_id != watched.session_id)
+        .unwrap()
+        .clone();
+    let census = census(&h);
+    let mut runner = known_runner(&h, &ClaudeCodeAdapter, &census, IngestOptions::default());
+    h.store
+        .observe_effects_watched(BTreeSet::from([watched.session_id.clone()]));
+    runner.catch_up(&mut h.store, &h.instrument).unwrap();
+    h.store.drain_effects();
+
+    for (file, word) in [
+        (&watched, "chalchiuhtlicue"),
+        (&unwatched, "mictlantecuhtli"),
+    ] {
+        let cwd = cwd_of(&h.store, &file.session_id);
+        append_user_line(
+            &h.root.join(&file.relative_path),
+            &file.native_session_id,
+            &cwd,
+            &format!("{word} appended before the inventory"),
+        );
+    }
+    inventory_and_catch_up(&mut h, &mut runner, &census);
+
+    let effects = h.store.drain_effects();
+    let appended: String = h
+        .store
+        .conn()
+        .query_row(
+            "SELECT timeline_id FROM message WHERE session_id = ?1 AND content LIKE ?2",
+            rusqlite::params![watched.session_id, "%chalchiuhtlicue%"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        effects.mutations.iter().any(|mutation| matches!(
+            mutation,
+            Mutation::Message(entry) if entry.timeline_id == appended
+        )),
+        "the watched session's new row reaches the effects"
+    );
+    assert_eq!(
+        rows_holding(&h.store, &unwatched.session_id, "mictlantecuhtli"),
+        1,
+        "the unwatched session is read"
+    );
+    assert!(
+        effects
+            .mutations
+            .iter()
+            .all(|mutation| mutation.session_scope() != Some(unwatched.session_id.as_str())),
+        "and collects nothing for nobody"
+    );
+}
