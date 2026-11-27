@@ -100,6 +100,28 @@ export type ConversationUnavailable = { kind: "unsupported" } | { kind: "refused
 /** A picture or a video the reader pressed. */
 export interface ConversationMedia { sessionId: string; timelineId: string; attachment: AttachmentRef }
 
+/**
+ * The lines the view draws inside a turn that a host may say in its own words.
+ * Each is the WHOLE line: the view adds nothing to it. A host passes any of
+ * them as `words`; the rest are rosetta's own.
+ */
+export interface ConversationViewWords {
+  /** A run's rows while they are read. */
+  runReading: string;
+  /** A run's rows could not be read. Handed the read's own reason, which the
+   * line may leave out; rosetta's says it after its own words. */
+  runFailed(reason: string): string;
+  /** The press that reads a run's earlier rows. */
+  runEarlier: string;
+  /** A turn's oldest parts, `count` of them, that its read left out. */
+  omittedParts(count: number): string;
+  /** A picture that could not be loaded, and the press that tries again. */
+  mediaFailed: string;
+  mediaRetry: string;
+  /** A video's play, spoken before its facts: "‹play›, ‹name› · ‹length› · ‹size›". */
+  mediaPlay: string;
+}
+
 export interface ConversationViewProps<I extends ConversationHostItem = ConversationHostItem> {
   sessionPort: ConversationSessionPort;
   assets: AssetSource;
@@ -120,6 +142,8 @@ export interface ConversationViewProps<I extends ConversationHostItem = Conversa
   outcomeWords?(outcome: TurnOutcome): string | null;
   compactionWords?: string;
   dayWords?(at: number): string;
+  /** The lines of a turn's runs, parts and media in the host's words, each whole. */
+  words?: Partial<ConversationViewWords>;
   links?: "open" | "inert";                          // default "open"
   onOpenMedia?(media: ConversationMedia): void;
   head?: ReactNode; foot?: ReactNode;

@@ -27,7 +27,7 @@ import type { AttachmentReader } from "../components/transcript/attachment-file-
 import { VideoFace, videoAspect } from "../components/transcript/VideoTile";
 import { IDLE_VIDEO, createVideoSource } from "../components/transcript/video-source";
 import type { VideoSource, VideoState } from "../components/transcript/video-source";
-import type { ConversationMedia } from "./ports";
+import type { ConversationMedia, ConversationViewWords } from "./ports";
 
 /** One medium of a reply or a run, by the row that holds it. */
 export interface ConversationMediaItem { readonly timelineId: string; readonly attachment: AttachmentRef }
@@ -37,6 +37,15 @@ export const CONVERSATION_MEDIA_WORDS = Object.freeze({
   failed: "Could not load image",
   retry: "Retry",
   play: "Play video",
+});
+
+/** The media's lines, each whole, as the view's `words` name them. */
+export type MediaLines = Pick<ConversationViewWords, "mediaFailed" | "mediaRetry" | "mediaPlay">;
+
+export const MEDIA_LINES: MediaLines = Object.freeze({
+  mediaFailed: CONVERSATION_MEDIA_WORDS.failed,
+  mediaRetry: CONVERSATION_MEDIA_WORDS.retry,
+  mediaPlay: CONVERSATION_MEDIA_WORDS.play,
 });
 
 /** The room's fact for one medium, keyed as the room keys a message's own. */
@@ -77,7 +86,9 @@ export function ConversationGalleryHost({ children, homeDir, onReceipt }: {
 
 /* ── one picture ─────────────────────────────────────────────────────────── */
 
-function OnePicture({ fact, onOpen }: { readonly fact: AttachmentFact; readonly onOpen: (fact: AttachmentFact) => void }) {
+function OnePicture({ fact, onOpen, words }: {
+  readonly fact: AttachmentFact; readonly onOpen: (fact: AttachmentFact) => void; readonly words: MediaLines;
+}) {
   const reader = useAttachmentReader();
   const resource = reader.imageResource(fact);
   const [attempt, setAttempt] = useState(0);
@@ -92,12 +103,12 @@ function OnePicture({ fact, onOpen }: { readonly fact: AttachmentFact; readonly 
     <figure className="tr-conv-media" data-count="1" data-attachment-id={fact.key} style={style}>
       {failed ? (
         <div className="tr-conv-media__missing" role="status">
-          <span>{CONVERSATION_MEDIA_WORDS.failed}</span>
-          <button type="button" onClick={() => { setFailedUrl(null); setAttempt((value) => value + 1); }}>{CONVERSATION_MEDIA_WORDS.retry}</button>
+          <span>{words.mediaFailed}</span>
+          <button type="button" onClick={() => { setFailedUrl(null); setAttempt((value) => value + 1); }}>{words.mediaRetry}</button>
         </div>
       ) : (
         <button type="button" className="tr-conv-media__open" aria-haspopup="dialog" aria-busy={pending}
-          aria-label={`Open ${label}${fact.name ? ` — ${fact.name}` : ""}`} onClick={() => onOpen(fact)}>
+          aria-label={`Open ${label}${fact.name ? `, ${fact.name}` : ""}`} onClick={() => onOpen(fact)}>
           {url !== null && <img key={url} src={url} alt={fact.name ?? label} decoding="async" onError={() => setFailedUrl(url)} />}
         </button>
       )}
@@ -129,11 +140,12 @@ function PlayGlyph() {
 
 /** The host's address, asked at mount: a first frame, a length and a size
  * before play, and the same element plays in place. */
-function FirstFrame({ fact, asset, reader, onFallback }: {
+function FirstFrame({ fact, asset, reader, onFallback, words }: {
   readonly fact: AttachmentFact;
   readonly asset: AssetRef;
   readonly reader: AttachmentReader;
   readonly onFallback: () => void;
+  readonly words: MediaLines;
 }) {
   const [url, setUrl] = useState<string | null>(null);
   const [phase, setPhase] = useState<"idle" | "frame" | "ready">("idle");
@@ -183,7 +195,7 @@ function FirstFrame({ fact, asset, reader, onFallback }: {
             onError={() => fallback.current()} />
         )}
         {phase !== "ready" && (
-          <button type="button" className="tr-conv-video__play" aria-label={`${CONVERSATION_MEDIA_WORDS.play} — ${facts}`}
+          <button type="button" className="tr-conv-video__play" aria-label={`${words.mediaPlay}, ${facts}`}
             aria-busy={phase === "idle"} onClick={play}>
             <PlayGlyph />
           </button>
@@ -233,7 +245,7 @@ function Tile({ fact, asset, reader }: { readonly fact: AttachmentFact; readonly
   );
 }
 
-function OneVideo({ fact }: { readonly fact: AttachmentFact }) {
+function OneVideo({ fact, words }: { readonly fact: AttachmentFact; readonly words: MediaLines }) {
   const reader = useAttachmentReader();
   const { assets } = useParts();
   const asset = reader.videoAsset(fact);
@@ -242,7 +254,7 @@ function OneVideo({ fact }: { readonly fact: AttachmentFact }) {
   // answers none, is the tile from then on.
   const [tile, setTile] = useState(false);
   if (!early || tile || asset === null) return <Tile fact={fact} asset={asset} reader={reader} />;
-  return <FirstFrame fact={fact} asset={asset} reader={reader} onFallback={() => setTile(true)} />;
+  return <FirstFrame fact={fact} asset={asset} reader={reader} onFallback={() => setTile(true)} words={words} />;
 }
 
 /* ── the media of one reply or run ───────────────────────────────────────── */
@@ -251,6 +263,8 @@ export interface ConversationMediaListProps {
   readonly sessionId: string;
   readonly items: readonly ConversationMediaItem[];
   readonly onOpenMedia?: ((media: ConversationMedia) => void) | undefined;
+  /** The lines a picture or a video draws itself; rosetta's own when absent. */
+  readonly words?: MediaLines;
 }
 
 /** A press on one of `items`' pictures: the host's, else the room's gallery. */
@@ -279,14 +293,16 @@ export function ConversationMediaRail({ sessionId, items, onOpenMedia }: Convers
 }
 
 /** Draws nothing for no media. */
-export function ConversationMediaList({ sessionId, items, onOpenMedia }: ConversationMediaListProps) {
+export function ConversationMediaList({ sessionId, items, onOpenMedia, words = MEDIA_LINES }: ConversationMediaListProps) {
   const facts = items.map((item) => mediaFactOf(sessionId, item));
   const { reader, open } = useMediaOpener(sessionId, items, facts, onOpenMedia);
   if (items.length === 0) return null;
   const [only] = facts;
   if (facts.length === 1 && only !== undefined) {
-    if (only.kind === "image" && reader.imageResource(only) !== null) return <OnePicture fact={only} onOpen={(fact) => open(fact)} />;
-    if (only.kind === "video") return <OneVideo fact={only} />;
+    if (only.kind === "image" && reader.imageResource(only) !== null) {
+      return <OnePicture fact={only} onOpen={(fact) => open(fact)} words={words} />;
+    }
+    if (only.kind === "video") return <OneVideo fact={only} words={words} />;
   }
   return (
     <figure className="tr-conv-media" data-count={facts.length}>

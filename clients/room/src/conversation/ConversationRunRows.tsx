@@ -6,6 +6,7 @@ import { useEffect } from "react";
 import type { TimelineEntry, TimelinePage, TurnRun } from "@vibefield/rosetta-protocol";
 import { ledgerLine } from "../lib/transcript/ledger";
 import { canonicalText, firstLine, noticeText, objectText } from "../lib/transcript/vocabulary";
+import type { ConversationViewWords } from "./ports";
 
 /** A row's line: its words, and a detail drawn quieter beside them. */
 export interface RunRowWords { readonly words: string; readonly detail?: string }
@@ -16,6 +17,16 @@ export const RUN_ROWS_WORDS = Object.freeze({
   reading: "Loading…",
   failed: "Could not read this run",
   earlier: "Earlier steps",
+});
+
+/** The lines a run's rows draw, each whole, as the view's `words` name them. */
+export type RunRowsLines = Pick<ConversationViewWords, "runReading" | "runFailed" | "runEarlier">;
+
+/** Rosetta's own lines: the failed one says the read's reason after its words. */
+export const RUN_ROWS_LINES: RunRowsLines = Object.freeze({
+  runReading: RUN_ROWS_WORDS.reading,
+  runFailed: (reason: string) => `${RUN_ROWS_WORDS.failed}. ${reason}`,
+  runEarlier: RUN_ROWS_WORDS.earlier,
 });
 
 /** Rows per read: the newest first, then the earlier ones on asking. */
@@ -64,10 +75,12 @@ export interface ConversationRunRowsProps {
   /** Held by the run, so a run opened again draws what it read. */
   readonly state: RunRowsRead | null;
   readonly onState: (next: RunRowsRead) => void;
+  /** Its lines, each drawn whole; rosetta's own when absent. */
+  readonly words?: RunRowsLines;
 }
 
 /** The run's rows; reads the newest page when nothing is held yet. */
-export function ConversationRunRows({ run, read, rowWords, state, onState }: ConversationRunRowsProps) {
+export function ConversationRunRows({ run, read, rowWords, state, onState, words = RUN_ROWS_LINES }: ConversationRunRowsProps) {
   const unread = state === null;
   useEffect(() => {
     if (!unread) return;
@@ -98,7 +111,7 @@ export function ConversationRunRows({ run, read, rowWords, state, onState }: Con
     <div className="tr-conv__rows" aria-busy={held.reading}>
       {held.cursor !== null && (
         <button type="button" className="tr-conv__rows-earlier" onClick={earlier} disabled={held.reading}>
-          {RUN_ROWS_WORDS.earlier}
+          {words.runEarlier}
         </button>
       )}
       {held.rows.length > 0 && (
@@ -114,10 +127,8 @@ export function ConversationRunRows({ run, read, rowWords, state, onState }: Con
           })}
         </ul>
       )}
-      {held.reading && held.rows.length === 0 && <p className="tr-conv__rows-status" role="status">{RUN_ROWS_WORDS.reading}</p>}
-      {held.failed !== null && (
-        <p className="tr-conv__rows-status" role="status">{RUN_ROWS_WORDS.failed}. {held.failed}</p>
-      )}
+      {held.reading && held.rows.length === 0 && <p className="tr-conv__rows-status" role="status">{words.runReading}</p>}
+      {held.failed !== null && <p className="tr-conv__rows-status" role="status">{words.runFailed(held.failed)}</p>}
     </div>
   );
 }

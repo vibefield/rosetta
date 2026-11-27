@@ -13,6 +13,10 @@
 // component the view draws every reply's words with: a host draws a reply still
 // being written with it in the `tail`, passing the view's `links`, so nothing
 // changes look when the reply lands.
+//
+// The lines a turn draws of its runs, of the parts its read left out and of
+// its media are a host's to say through `words` (`ConversationViewWords`).
+// Each is the whole line: the view adds nothing to it.
 export { ConversationView } from "./ConversationView";
 export { conversationLeads, conversationRowsOf, estimateRowHeight, knownParts, turnStateOf } from "./model";
 export type { ConversationRowRef, ConversationRowSides, ConversationRowsInput, ConversationSide } from "./model";
@@ -28,6 +32,7 @@ export type {
   ConversationUnavailable,
   ConversationViewHandle,
   ConversationViewProps,
+  ConversationViewWords,
   TurnsSubscriptionHandlers,
 } from "./ports";
 export { CONVERSATION_WORDS, defaultOutcomeWords, defaultRequestWords, defaultRunWords } from "./words";

@@ -22,18 +22,37 @@ import type {
 import { ReadingSessionProvider, useParts, useReadingSession } from "../parts-context";
 import { SummaryBody } from "../components/transcript/Compaction";
 import { LineChevron } from "../components/transcript/glyphs";
-import { ConversationMediaList, ConversationMediaRail } from "./ConversationMedia";
+import { ConversationMediaList, ConversationMediaRail, MEDIA_LINES } from "./ConversationMedia";
 import { ConversationProse } from "./ConversationProse";
 import type { ConversationMediaItem } from "./ConversationMedia";
-import { ConversationRunRows, defaultRunRowWords } from "./ConversationRunRows";
+import { ConversationRunRows, defaultRunRowWords, RUN_ROWS_LINES } from "./ConversationRunRows";
 import type { RunRowsRead, RunRowWords } from "./ConversationRunRows";
 import { knownParts } from "./model";
-import type { ConversationMedia, ConversationPrompt, ConversationTurnFacts, ConversationViewProps } from "./ports";
+import type {
+  ConversationMedia,
+  ConversationPrompt,
+  ConversationTurnFacts,
+  ConversationViewProps,
+  ConversationViewWords,
+} from "./ports";
 import { CONVERSATION_WORDS, defaultOutcomeWords, defaultRequestWords, defaultRunWords } from "./words";
 
 /** A turn's oldest parts that its read left out, said above the rest. */
 export function omittedPartsWords(count: number): string {
   return `${count} earlier ${count === 1 ? "step" : "steps"} not shown`;
+}
+
+/** The view's lines: each the host's where it gave one, else rosetta's own. */
+export function viewWordsOf(words: Partial<ConversationViewWords> | undefined): ConversationViewWords {
+  return {
+    runReading: words?.runReading ?? RUN_ROWS_LINES.runReading,
+    runFailed: words?.runFailed ?? RUN_ROWS_LINES.runFailed,
+    runEarlier: words?.runEarlier ?? RUN_ROWS_LINES.runEarlier,
+    omittedParts: words?.omittedParts ?? omittedPartsWords,
+    mediaFailed: words?.mediaFailed ?? MEDIA_LINES.mediaFailed,
+    mediaRetry: words?.mediaRetry ?? MEDIA_LINES.mediaRetry,
+    mediaPlay: words?.mediaPlay ?? MEDIA_LINES.mediaPlay,
+  };
 }
 
 /** Every slot a turn reads, with rosetta's own defaults in place. */
@@ -47,6 +66,8 @@ export interface ConversationTurnSlots {
   readonly requestWords: (row: TimelineEntry) => string | null;
   readonly outcomeWords: (outcome: TurnOutcome) => string | null;
   readonly compactionWords: string;
+  /** The lines of runs, parts left out and media, each whole. */
+  readonly words: ConversationViewWords;
   readonly links: "open" | "inert";
   readonly onOpenMedia: ((media: ConversationMedia) => void) | undefined;
   /** One read of a run's rows, through the session the turn belongs to. */
@@ -58,7 +79,7 @@ export interface ConversationTurnSlots {
 }
 
 type SlotProps = Pick<ConversationViewProps, "renderPrompt" | "renderAfterTurn" | "agentLead" | "runWords" | "runLead" |
-  "runRowWords" | "requestWords" | "outcomeWords" | "compactionWords" | "links" | "onOpenMedia">;
+  "runRowWords" | "requestWords" | "outcomeWords" | "compactionWords" | "words" | "links" | "onOpenMedia">;
 
 /** The slots a turn reads, from the view's props and its own doors. */
 export function turnSlotsOf(props: SlotProps, doors: {
@@ -78,6 +99,7 @@ export function turnSlotsOf(props: SlotProps, doors: {
     requestWords: props.requestWords ?? defaultRequestWords,
     outcomeWords: props.outcomeWords ?? defaultOutcomeWords,
     compactionWords: props.compactionWords ?? CONVERSATION_WORDS.compaction,
+    words: viewWordsOf(props.words),
     links: props.links ?? "open",
     onOpenMedia: props.onOpenMedia,
     readRows: doors.readRows,
@@ -154,7 +176,7 @@ function Reply({ sessionId, row, slots }: { readonly sessionId: string; readonly
   return (
     <div className="tr-conv__reply" data-timeline-id={row.timeline_id}>
       {text !== "" && <ConversationProse text={text} links={slots.links} onReceipt={slots.onReceipt} />}
-      <ConversationMediaList sessionId={sessionId} items={mediaOfRow(row)} onOpenMedia={slots.onOpenMedia} />
+      <ConversationMediaList sessionId={sessionId} items={mediaOfRow(row)} onOpenMedia={slots.onOpenMedia} words={slots.words} />
     </div>
   );
 }
@@ -185,10 +207,10 @@ function Run({ sessionId, turnKey, run, slots }: {
         </button>
       )}
       {open && words !== null && (
-        <ConversationRunRows run={run} rowWords={slots.runRowWords} state={rows} onState={setRows}
+        <ConversationRunRows run={run} rowWords={slots.runRowWords} state={rows} onState={setRows} words={slots.words}
           read={(o, signal) => slots.readRows(sessionId, turnKey, o, signal)} />
       )}
-      <ConversationMediaList sessionId={sessionId} items={media} onOpenMedia={slots.onOpenMedia} />
+      <ConversationMediaList sessionId={sessionId} items={media} onOpenMedia={slots.onOpenMedia} words={slots.words} />
     </div>
   );
 }
@@ -267,7 +289,7 @@ export const ConversationTurnView = memo(function ConversationTurnView({ session
           <div className="tr-conv__agent" data-gutter={guttered || undefined}>
             {guttered && <div className="tr-conv__lead" aria-hidden="true">{lead ? slots.agentLead : null}</div>}
             <div className="tr-conv__parts">
-              {turn.parts_omitted > 0 && <p className="tr-conv__quiet tr-conv__omitted">{omittedPartsWords(turn.parts_omitted)}</p>}
+              {turn.parts_omitted > 0 && <p className="tr-conv__quiet tr-conv__omitted">{slots.words.omittedParts(turn.parts_omitted)}</p>}
               {parts.map((part, at) => (
                 <Part key={partKey(part, at)} sessionId={sessionId} turnKey={turn.key} part={part} slots={slots} />
               ))}

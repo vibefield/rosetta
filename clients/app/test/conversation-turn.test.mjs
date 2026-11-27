@@ -259,6 +259,68 @@ test("a medium is keyed as the room keys a message's own, and a length reads as 
   for (const unknown of [null, 0, Number.POSITIVE_INFINITY, Number.NaN]) assert.equal(lengthText(unknown), null);
 });
 
+/* ── the lines a host may say in its own words ───────────────────────── */
+
+const HOST_WORDS = Object.freeze({
+  runReading: "Reading the steps",
+  runFailed: () => "These steps could not be read.",
+  runEarlier: "Older steps",
+  omittedParts: (count) => `${count} older steps left out`,
+  mediaFailed: "This picture could not be loaded.",
+  mediaRetry: "Again",
+  mediaPlay: "Play it",
+});
+
+test("a turn's parts left out are said in the host's words when it gives them, else in rosetta's", () => {
+  const turn = turnOf([{ kind: "reply", row: reply(3, "Here it is.") }], { parts_omitted: 3 });
+  assert.ok(drawWith({ turn, props: { words: HOST_WORDS } }).includes('<p class="tr-conv__quiet tr-conv__omitted">3 older steps left out</p>'));
+  assert.ok(drawWith({ turn }).includes(`<p class="tr-conv__quiet tr-conv__omitted">${omittedPartsWords(3)}</p>`));
+  const some = drawWith({ turn, props: { words: { mediaPlay: "Play it" } } });
+  assert.ok(some.includes(omittedPartsWords(3)), "a slot the host leaves out is rosetta's");
+});
+
+test("a run's rows say the host's lines whole: the view adds nothing, and the failed line is handed the read's reason", () => {
+  const run = { first_ordinal: 2, last_ordinal: 3, first_at: null, last_at: null, tools: 2, mcp: [], kinds: [], thoughts: 0,
+    failed: 0, running: 0, media: [], media_omitted: 0 };
+  const reasons = [];
+  const { words } = turnSlotsOf({ words: { ...HOST_WORDS, runFailed: (reason) => {
+    reasons.push(reason);
+    return HOST_WORDS.runFailed();
+  } } }, { readRows: () => Promise.reject(new Error("no read in a server render")) });
+  const rows = (state, given) => inside("", createElement(ConversationRunRows, { run, read: () => new Promise(() => {}),
+    rowWords: () => null, state, onState() {}, ...(given === undefined ? {} : { words: given }) }));
+  const failedState = { rows: [], cursor: null, reading: false, failed: "The daemon is gone" };
+  assert.ok(rows(failedState, words).includes('<p class="tr-conv__rows-status" role="status">These steps could not be read.</p>'));
+  assert.deepEqual(reasons, ["The daemon is gone"]);
+  assert.ok(rows(null, words).includes('<p class="tr-conv__rows-status" role="status">Reading the steps</p>'));
+  assert.ok(rows({ rows: [], cursor: "w|9", reading: false, failed: null }, words)
+    .includes('<button type="button" class="tr-conv__rows-earlier">Older steps</button>'));
+  // Rosetta's own, unchanged: the failed line with the reason after it.
+  assert.ok(rows(failedState).includes(`<p class="tr-conv__rows-status" role="status">${RUN_ROWS_WORDS.failed}. The daemon is gone</p>`));
+  assert.ok(rows(null).includes(RUN_ROWS_WORDS.reading));
+});
+
+test("a picture that could not load and a video's play say the host's words, and the spoken labels join by a comma", () => {
+  const one = find((each) => each.parts.some((part) => part.kind === "run" && part.run.media.length === 1), "a run with one picture");
+  const missing = { ...demo.assets, imageAssetUrl: () => null };
+  const failed = drawWith({ turn: one, assets: missing, props: { words: HOST_WORDS } });
+  order(failed, '<div class="tr-conv-media__missing" role="status"><span>This picture could not be loaded.</span>',
+    '<button type="button">Again</button>');
+  order(drawWith({ turn: one, assets: missing }), "<span>Could not load image</span>", '<button type="button">Retry</button>');
+  const opener = drawWith({ turn: one }).match(/class="tr-conv-media__open"[^>]*aria-label="([^"]*)"/)?.[1];
+  assert.ok(opener !== undefined && /^Open Image, picture-\d+\.png$/.test(opener), `the open label: ${opener}`);
+
+  const items = [{ timelineId: "x-r2", attachment: video(recorded) }];
+  const assets = { ...demo.assets, mediaAssetUrl: () => "https://media.example/clip.mp4", mediaFirstFrame: true };
+  const play = (words) => renderToStaticMarkup(createElement(PartsContext.Provider, {
+    value: { assets, sessions: createSessionLeases(demo.sessionPort), host: null, storage: createRoomStorage("t.", null) },
+  }, createElement(ConversationMediaList, { sessionId: "x", items, ...(words === undefined ? {} : { words }) })))
+    .match(/class="tr-conv-video__play" aria-label="([^"]*)"/)?.[1];
+  const { words } = turnSlotsOf({ words: HOST_WORDS }, { readRows: () => Promise.reject(new Error("unread")) });
+  assert.match(play(words), /^Play it, clip\.mp4 · \S/);
+  assert.match(play(), /^Play video, clip\.mp4 · \S/);
+});
+
 /* ── the host's lead and node, and what a turn holds that it cannot draw ─ */
 
 test("the host's lead draws on the turn's first part only when the turn leads", () => {
