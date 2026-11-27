@@ -44,6 +44,8 @@ export abstract class BaseSubscription {
     this.reconnectTimer = null;
     const resume = this.stamp === null ? "" : `epoch=${this.stamp.epoch}&seq=${this.stamp.seq}`;
     this.setStatus("connecting");
+    // A reader that closed it on `connecting` (a restart's) is dialled no socket.
+    if (this.closed) return;
     let socket: WebSocket;
     try {
       // The resume pair joins a URL that already asks something with `&`.

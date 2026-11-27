@@ -184,6 +184,9 @@ function withAuthorization(init: RequestInit["headers"], credential: RosettaCred
 
 export type SubscriptionStatus = "connecting" | "syncing" | "live" | "resyncing" | "closed";
 
+/** Any handler may call `close()`: from then on `closed` is the last status
+ * said, no further snapshot, change, reset or error is handed over, and no
+ * socket is dialled. */
 export interface SessionSubscriptionHandlers {
   /** Every replacement invalidates all loaded history, anchors, and in-flight reads. */
   onReset?: () => void;
@@ -1087,6 +1090,8 @@ export class SessionSubscription extends BaseSubscription {
     switch (frame.frame) {
       case "timeline_snapshot":
         this.invalidate();
+        // A reader that closed in its onReset is handed nothing more.
+        if (this.closed) break;
         this.watermark = frame.watermark;
         for (const row of frame.entries) this.rows.set(row.timeline_id, row);
         this.visible.replace(frame.entries);
@@ -1097,6 +1102,8 @@ export class SessionSubscription extends BaseSubscription {
           cursor: frame.cursor,
           watermark: frame.watermark,
         });
+        // Nor after its onSnapshot: no `live` after `closed`.
+        if (this.closed) break;
         this.rowsDirty = this.metaDirty = true;
         this.live();
         this.changed(true);
@@ -1131,7 +1138,7 @@ export class SessionSubscription extends BaseSubscription {
       case "resync":
         this.stamp = null;
         this.invalidate();
-        this.setStatus("resyncing");
+        if (!this.closed) this.setStatus("resyncing");
         break;
       default:
         break;
@@ -1235,7 +1242,10 @@ export class SessionSubscription extends BaseSubscription {
     } catch (error) {
       if (error instanceof CursorExpiredError && generation === this.generation) {
         this.restart();
-        this.handlers.onError?.({ code: "cursor_expired", message: error.message });
+        // The restart says onReset and connecting; a reader that closed there
+        // hears no error after `closed`. The read still throws it.
+        if (!this.closed)
+          this.handlers.onError?.({ code: "cursor_expired", message: error.message });
       }
       throw error;
     } finally {
@@ -1248,7 +1258,8 @@ export class SessionSubscription extends BaseSubscription {
       this.rowsDirty = false;
       this.handlers.onChange?.(this.entries());
     }
-    if (this.metaDirty) {
+    // A reader that closed in its onChange is handed no work index.
+    if (this.metaDirty && !this.closed) {
       this.metaDirty = false;
       this.handlers.onTimelineMetaChange?.(this.timelineMeta);
     }
