@@ -299,7 +299,11 @@ impl StoreControl for Stores {
             .sessions()
             .into_iter()
             .filter(|session| session.id == session.root_session_id)
-            .filter(|session| after.as_deref().is_none_or(|after| session.id.as_str() > after))
+            .filter(|session| {
+                after
+                    .as_deref()
+                    .is_none_or(|after| session.id.as_str() > after)
+            })
             .filter(|session| self.hub.owner(&session.id).as_deref() == Some(name))
             .collect();
         owned.sort_by(|left, right| left.id.cmp(&right.id));

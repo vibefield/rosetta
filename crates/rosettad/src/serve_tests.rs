@@ -430,13 +430,23 @@ fn a_second_store_live_row_reaches_its_reader_and_the_library_counts_each_store_
     };
     let (fanned, seen) = delivered;
     assert!(fanned > 0, "the live row fans out");
-    assert_eq!(seen.first(), Some(&true), "the reader is delivered its row: {seen:?}");
-    assert!(seen.contains(&false), "the barrier reaches the reader: {seen:?}");
+    assert_eq!(
+        seen.first(),
+        Some(&true),
+        "the reader is delivered its row: {seen:?}"
+    );
+    assert!(
+        seen.contains(&false),
+        "the barrier reaches the reader: {seen:?}"
+    );
     assert_eq!(hub.owner("a1").as_deref(), Some("alpha"));
     assert_eq!(hub.owner("b1").as_deref(), Some("beta"));
     assert_eq!(hub.owned_count(rosetta_server::HOME_STORE), 0);
     let listed = hub.sessions();
-    assert_eq!(listed.iter().filter(|session| session.id == "b1").count(), 1);
+    assert_eq!(
+        listed.iter().filter(|session| session.id == "b1").count(),
+        1
+    );
     assert_eq!(listed.len(), 2);
     assert_eq!(
         hub.library_revision(),

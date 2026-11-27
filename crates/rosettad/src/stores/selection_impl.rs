@@ -65,7 +65,10 @@ mod tests {
         let (alpha, beta) = (&all["alpha"], &all["beta"]);
         assert!(alpha.selects(&runtime, "one", Some("/w/app")));
         assert!(!alpha.selects(&runtime, "two", Some("/w/app")));
-        assert!(!beta.selects(&runtime, "one", Some("/w/app")), "alpha takes it first");
+        assert!(
+            !beta.selects(&runtime, "one", Some("/w/app")),
+            "alpha takes it first"
+        );
         assert!(beta.selects(&runtime, "two", Some("/w/app")));
         assert!(!beta.selects(&runtime, "three", Some("/w/secret/x")));
         assert!(!alpha.selects("another-runtime", "one", None));

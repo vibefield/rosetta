@@ -331,8 +331,9 @@ pub fn request(
 
 /// The session ids a projection holds, sorted.
 pub fn projection_sessions(db: &Path) -> Vec<String> {
-    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
     let mut statement = conn.prepare("SELECT id FROM session ORDER BY id").unwrap();
     statement
         .query_map([], |row| row.get(0))
@@ -343,8 +344,9 @@ pub fn projection_sessions(db: &Path) -> Vec<String> {
 
 /// The native session ids a projection holds, sorted.
 pub fn projection_native_sessions(db: &Path) -> Vec<String> {
-    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
     let mut statement = conn
         .prepare("SELECT native_session_id FROM session ORDER BY native_session_id")
         .unwrap();
@@ -357,8 +359,9 @@ pub fn projection_native_sessions(db: &Path) -> Vec<String> {
 
 /// `(id, enabled)` of every runtime a projection holds, by id.
 pub fn projection_runtimes(db: &Path) -> Vec<(String, bool)> {
-    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
     let mut statement = conn
         .prepare("SELECT id, enabled FROM agent_runtime ORDER BY id")
         .unwrap();

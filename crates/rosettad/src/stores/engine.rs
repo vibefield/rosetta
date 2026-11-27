@@ -50,12 +50,12 @@ use crate::serve::commands::LedgerCommandReader;
 use crate::serve::control;
 use crate::serve::named;
 use crate::serve::turn::{Turn, Turns};
-use crate::stores::sources::Census;
-use crate::stores::spec::SourceSpec;
 use crate::serve::{
     CONSENT_POLL, apply_file_consent, await_initial_search, consented_targets, counter_source,
     generation_consent, live_step, run_warm_live_serve, update_live_health,
 };
+use crate::stores::sources::Census;
+use crate::stores::spec::SourceSpec;
 use crate::{identity_name, ledger_root, open_progressive_backfill, projection_lock};
 
 /// The home store: a daemon of one store serves it at the `--db` paths. It
@@ -535,8 +535,7 @@ pub(crate) fn run(
         // branch below diagnoses an unavailable root instead of silently
         // dropping a still-consented runtime from the generation.
         Some(generation) => {
-            let (ids, dropped) =
-                generation_consent(generation, &targets, file, &consented)?;
+            let (ids, dropped) = generation_consent(generation, &targets, file, &consented)?;
             for notice in dropped {
                 println!("{notice}");
             }
@@ -552,11 +551,11 @@ pub(crate) fn run(
     // stores keeps one roll call of its own (`serve::stores`).
     if sources.is_none() {
         consent.publish(
-        targets
-            .iter()
-            .filter(|target| !target.is_enrolled())
-            .map(|target| target.discovery_row(consented.contains(target.id())))
-            .collect(),
+            targets
+                .iter()
+                .filter(|target| !target.is_enrolled())
+                .map(|target| target.discovery_row(consented.contains(target.id())))
+                .collect(),
         );
     }
     if consented.is_empty() && !warm_live && sources.is_none() {

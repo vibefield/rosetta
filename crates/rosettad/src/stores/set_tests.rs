@@ -109,7 +109,14 @@ fn the_list_is_of_folders_named_stores_first_then_the_rest_by_name() {
     let home = tempfile::TempDir::new().unwrap();
     let db = home.path().join("index.db");
     let root = stores_root(&db);
-    for folder in ["alpha", "zeta", "delta", "gamma", ".deleting-old-1", ".legacy"] {
+    for folder in [
+        "alpha",
+        "zeta",
+        "delta",
+        "gamma",
+        ".deleting-old-1",
+        ".legacy",
+    ] {
         std::fs::create_dir_all(root.join(folder)).unwrap();
     }
     std::fs::write(root.join("a-file"), b"").unwrap();
@@ -136,7 +143,11 @@ fn the_list_is_of_folders_named_stores_first_then_the_rest_by_name() {
     assert_eq!(list.stores[0].sources[0].root, None);
     assert_eq!(list.stores[0].sources[0].state, StoreSourceState::Active);
     assert!(list.stores[3].sources.is_empty());
-    assert!(list.stores.iter().all(|row| row.bytes.is_none() && !row.canonical_ready));
+    assert!(
+        list.stores
+            .iter()
+            .all(|row| row.bytes.is_none() && !row.canonical_ready)
+    );
     assert_eq!(list.legacy, None);
     assert_eq!(list.split, None);
     assert_eq!(Stores::retired(&root, &two_stores()), vec!["gamma", "zeta"]);
@@ -202,8 +213,16 @@ fn a_store_answers_the_top_level_sessions_it_owns_by_session_id_in_pages() {
 
     let first = stores.sessions("alpha", None, 1).unwrap();
     assert_eq!(first.name, "alpha");
-    let ids: Vec<&str> = first.sessions.iter().map(|s| s.session_id.as_str()).collect();
-    assert_eq!(ids, ["s1"], "ordered by session id; s1c is a child, s2 is beta's");
+    let ids: Vec<&str> = first
+        .sessions
+        .iter()
+        .map(|s| s.session_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["s1"],
+        "ordered by session id; s1c is a child, s2 is beta's"
+    );
     let row = &first.sessions[0];
     assert_eq!(row.kind, "claude-code");
     assert_eq!(row.root.as_deref(), Some("/srv/agents/claude"));
@@ -214,7 +233,11 @@ fn a_store_answers_the_top_level_sessions_it_owns_by_session_id_in_pages() {
     assert_eq!(row.bytes, None);
     let next = first.next.expect("one more page");
     let second = stores.sessions("alpha", Some(&next), 5_000).unwrap();
-    let ids: Vec<&str> = second.sessions.iter().map(|s| s.session_id.as_str()).collect();
+    let ids: Vec<&str> = second
+        .sessions
+        .iter()
+        .map(|s| s.session_id.as_str())
+        .collect();
     assert_eq!(ids, ["s3"]);
     assert_eq!(second.next, None);
 
@@ -249,5 +272,8 @@ fn reload_and_delete_answer_unavailable_until_they_are_built() {
         stores.reload(Duration::from_secs(2)),
         Err(ControlError::ShuttingDown)
     ));
-    assert!(matches!(stores.delete("alpha"), Err(ControlError::ShuttingDown)));
+    assert!(matches!(
+        stores.delete("alpha"),
+        Err(ControlError::ShuttingDown)
+    ));
 }

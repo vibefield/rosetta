@@ -57,7 +57,10 @@ fn two_stores_over_two_roots_each_keep_a_folder_and_one_transport_lists_both() {
         assert!(folder.join("store.db").is_file(), "{}", folder.display());
         assert!(folder.join("store.ledger").is_dir(), "{}", folder.display());
     }
-    assert!(!home.db.exists(), "a record of stores writes nothing at --db");
+    assert!(
+        !home.db.exists(),
+        "a record of stores writes nothing at --db"
+    );
     let listed = daemon.session_ids();
     assert_eq!(listed.len(), 2, "{listed:?}");
     drop(daemon);
@@ -266,7 +269,10 @@ fn two_fresh_builds_never_overlap() {
                 return None;
             };
             let store = line.rsplit_once(" store=").map(|(_, store)| store);
-            Some((event, store.unwrap_or_else(|| panic!("no store in {line:?}"))))
+            Some((
+                event,
+                store.unwrap_or_else(|| panic!("no store in {line:?}")),
+            ))
         })
         .collect();
     assert_eq!(builds.len(), 4, "{stdout}");
@@ -362,7 +368,11 @@ fn a_store_that_selects_one_session_of_two_reads_only_that_one() {
         .count();
     assert_eq!(mismatched, 1, "{stderr}");
     let store = home.store("alpha").join("store.db");
-    assert_eq!(projection_native_sessions(&store), [BASIC_SESSION], "{stderr}");
+    assert_eq!(
+        projection_native_sessions(&store),
+        [BASIC_SESSION],
+        "{stderr}"
+    );
 }
 
 /// A store says once for a runtime it holds that no source names any more,

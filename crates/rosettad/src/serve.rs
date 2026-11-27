@@ -44,9 +44,9 @@ mod daemon;
 mod inprocess;
 pub(crate) mod named;
 mod resume;
-pub(crate) mod turn;
 #[cfg(test)]
 mod resume_kill_tests;
+pub(crate) mod turn;
 use rosetta_pipeline::{
     IngestOptions, Instrument, InstrumentSnapshot, LiveOptions, LiveRunner, Metric, PipelineError,
     RebuildOptions, SessionFile, SliceBudget, meta_ingest_inventory_into,
@@ -173,8 +173,7 @@ pub(crate) fn apply_file_consent(
     for runtime in persisted_rows {
         // A runtime whose source takes in only chosen sessions is read, but
         // its flag never says the whole root was consented (`named`).
-        let enabled =
-            consented.contains(&runtime.id) && named::persists_enabled(opts, &runtime.id);
+        let enabled = consented.contains(&runtime.id) && named::persists_enabled(opts, &runtime.id);
         if store
             .set_runtime_enabled(&runtime.id, enabled)
             .map_err(|error| format!("re-deriving consent for {}: {error:?}", runtime.id))?
@@ -487,8 +486,7 @@ fn announce_ready(
             .clone()
             .or_else(crate::announce::default_dir)
             .ok_or("--announce needs --announce-dir DIR: no home directory to derive one")?;
-        let db =
-            std::path::absolute(db).map_err(|error| format!("resolving --db: {error}"))?;
+        let db = std::path::absolute(db).map_err(|error| format!("resolving --db: {error}"))?;
         Some(crate::announce::announce(
             &dir,
             &crate::announce::Announcement {
@@ -524,9 +522,7 @@ fn announce_ready(
             (true, false) => "bearer required",
             (true, true) => "bearer required, grants accepted",
         };
-        println!(
-            "serving http://{local} — {warmed} mirror rows warm, {access} (ctrl-c to stop)"
-        );
+        println!("serving http://{local} — {warmed} mirror rows warm, {access} (ctrl-c to stop)");
     }
     Ok(announcement)
 }
@@ -995,19 +991,19 @@ fn run_fresh_fast_serve(
         Vec::new()
     } else {
         crate::cold_stream::build_streamed(
-        requests,
-        crate::cold_stream::StreamedCold {
-            flags,
-            store: &mut store,
-            instrument,
-            hub,
-            health,
-            board: &board,
-            stop: &cold_cancel,
-            started,
-        },
-        &mut failures,
-    )?
+            requests,
+            crate::cold_stream::StreamedCold {
+                flags,
+                store: &mut store,
+                instrument,
+                hub,
+                health,
+                board: &board,
+                stop: &cold_cancel,
+                started,
+            },
+            &mut failures,
+        )?
     };
     if !failures.is_empty() {
         return Err(failures.join("; "));

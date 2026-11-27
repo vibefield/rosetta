@@ -374,10 +374,14 @@ fn run_transport(
                 footprint: Some(parts.footprint.clone()),
             },
         );
-        let mut handle =
-            StoreHandle::new(name.clone(), parts.db.clone(), parts.projection.clone(), search)
-                .with_raw_commands(parts.commands.clone())
-                .with_health(parts.health.clone());
+        let mut handle = StoreHandle::new(
+            name.clone(),
+            parts.db.clone(),
+            parts.projection.clone(),
+            search,
+        )
+        .with_raw_commands(parts.commands.clone())
+        .with_health(parts.health.clone());
         if let Some(boost) = &parts.boost {
             handle = handle.with_boost(boost.clone());
         }
@@ -386,7 +390,10 @@ fn run_transport(
     handles.extend(retired);
     let (first_db, first_search): (PathBuf, Arc<dyn SearchBackend>) = match handles.first() {
         Some(first) => ((*first.db).clone(), first.search.clone()),
-        None => (db.to_path_buf(), Arc::new(Fts5SidecarSearch::new(db.to_path_buf()))),
+        None => (
+            db.to_path_buf(),
+            Arc::new(Fts5SidecarSearch::new(db.to_path_buf())),
+        ),
     };
     let warmed: usize = handed.iter().map(|store| store.parts.warmed).sum();
     let roll_call = Arc::new(ConsentGate::new());
@@ -470,15 +477,19 @@ fn run_transport(
 fn publish_roll_call(flags: &Flags, record: &Record, gate: &ConsentGate) {
     let registry = crate::registry();
     let opts = Enrollment::ingest_options(None);
-    let targets =
-        match crate::enroll::resolve_targets(&registry, &flags.home, None, &opts, &Instrument::new())
-        {
-            Ok(targets) => targets,
-            Err(error) => {
-                eprintln!("roll call: the agents' own roots could not be counted ({error})");
-                return;
-            }
-        };
+    let targets = match crate::enroll::resolve_targets(
+        &registry,
+        &flags.home,
+        None,
+        &opts,
+        &Instrument::new(),
+    ) {
+        Ok(targets) => targets,
+        Err(error) => {
+            eprintln!("roll call: the agents' own roots could not be counted ({error})");
+            return;
+        }
+    };
     gate.publish(
         targets
             .iter()
