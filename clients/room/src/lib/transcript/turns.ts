@@ -486,9 +486,14 @@ function thinkingSegment(
   };
 }
 
+/** A notice row's hairline marker. A turn that finished draws none: its reply is
+ * there, so the end says nothing more (the fold skips a null segment before it
+ * cuts a run, so such a row splits and counts nothing). A failed end, a stopped
+ * end and an outcome this reader does not know are drawn as ever. */
 function markerSegment(row: TimelineEntry): Extract<Segment, { kind: "marker" }> | null {
   if (row.body.type !== "notice") return null;
   const notice = row.body.notice;
+  if (notice.type === "turn_ended" && notice.outcome === "finished") return null;
   return {
     kind: "marker",
     key: row.timeline_id,
