@@ -359,7 +359,10 @@ export function noticeText(notice: Notice): string {
       if (notice.outcome === "failed") {
         return notice.reason ? `turn failed · ${notice.reason}` : "turn failed";
       }
-      return notice.outcome === "stopped" ? "stopped" : "turn finished";
+      if (notice.outcome === "stopped") return "stopped";
+      // An outcome a newer writer names and this reader does not know: say only
+      // that the turn ended, never that it finished.
+      return notice.outcome === "finished" ? "turn finished" : "turn ended";
   }
 }
 

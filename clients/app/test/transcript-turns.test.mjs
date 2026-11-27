@@ -516,6 +516,9 @@ describe("documentTurns — the run", () => {
       notice({ type: "turn_ended", outcome: "paused", reason: null }),
     ]);
     assert.deepEqual(turn.segments.map((segment) => segment.kind), ["prose", "marker"]);
+    // It says no more than the reader knows: the turn ended, not that it finished.
+    assert.equal(turn.segments[1].text, "turn ended");
+    assert.equal(turn.segments[1].tone, "plain");
   });
 
   it("a finished end between two commands neither splits their run nor counts", () => {
