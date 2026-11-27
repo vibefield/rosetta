@@ -9,6 +9,7 @@ import { OrderedCache } from "./ordered-cache.js";
 import { PROTOCOL_VERSION } from "./protocol-version.mjs";
 import { BaseSubscription, type SubscriptionTransport } from "./subscription.js";
 import { TurnsSubscription, TurnsUnsupportedError, type TurnsSubscriptionHandlers } from "./turns.js";
+import { MAX_RANGE_BYTES, parseContentRange, type AssetRange } from "./ranges.js";
 export { PROTOCOL_VERSION } from "./protocol-version.mjs";
 import type { TimelineEntryResponse } from "./generated/TimelineEntryResponse";
 import type { ResponseRuntime } from "./generated/ResponseRuntime";
@@ -228,6 +229,9 @@ function queryString(params: QueryParams): string {
 function withSignal(signal: AbortSignal | undefined): { signal?: AbortSignal } {
   return signal === undefined ? {} : { signal };
 }
+
+/** The members a player streams by address (`mediaAssetUrl`). */
+const PLAYABLE_MEDIA_TYPES: ReadonlySet<string> = new Set(["video/mp4", "video/quicktime"]);
 
 /** Keep additive timeline-meta fields safe across a daemon/client rolling
  * restart. The protocol handshake still owns incompatible changes; a missing
@@ -625,6 +629,77 @@ export class RosettaClient {
     return new Uint8Array(
       await (await this.response(`${url.pathname}${url.search}`, withSignal(signal))).arrayBuffer(),
     );
+  }
+
+  /** The address a player streams a stored video from: absolute, on this
+   * daemon's origin, for a `video/mp4` or `video/quicktime` member alone, else
+   * null. It never carries a credential: a host whose daemon needs one adds
+   * the `Authorization` header to the player's requests. */
+  mediaAssetUrl(asset: AssetRef): string | null {
+    if (!PLAYABLE_MEDIA_TYPES.has(asset.media_type)) return null;
+    const base = new URL(`${this.baseUrl}/`);
+    let url: URL;
+    try {
+      url = new URL(asset.url, base);
+    } catch {
+      return null;
+    }
+    return url.origin === base.origin && ["http:", "https:"].includes(url.protocol) ? url.toString() : null;
+  }
+
+  /**
+   * One byte range of a stored member, `end` inclusive, at most
+   * {@link MAX_RANGE_BYTES}. It requires a 206 whose `Content-Range` covers
+   * the ask (an ask past the end is covered by the bytes up to the end). A
+   * daemon that answers the whole member does not serve byte ranges: the
+   * body is cancelled unread and the read throws, as it does for any answer
+   * that does not cover the ask. A range that holds no byte is the daemon's
+   * 416.
+   */
+  async readAssetRange(
+    asset: AssetRef,
+    range: { start: number; end: number },
+    signal?: AbortSignal,
+  ): Promise<AssetRange> {
+    const { start, end } = range;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+      throw new RangeError(`bytes=${start}-${end} is not a byte range`);
+    }
+    if (end - start + 1 > MAX_RANGE_BYTES) {
+      throw new RangeError(`a ranged read asks at most ${MAX_RANGE_BYTES} bytes, not ${end - start + 1}`);
+    }
+    const base = new URL(`${this.baseUrl}/`);
+    const url = new URL(asset.url, base);
+    if (url.origin !== base.origin || !["http:", "https:"].includes(url.protocol)) {
+      throw new Error("the stored asset has an unsupported address");
+    }
+    const path = `${url.pathname}${url.search}`;
+    const response = await this.response(path, {
+      headers: { range: `bytes=${start}-${end}` },
+      ...withSignal(signal),
+    });
+    if (response.status !== 206) {
+      await response.body?.cancel();
+      throw new ApiRequestError(response.status, null, `${path} answered the whole member: the daemon does not serve byte ranges`);
+    }
+    const header = response.headers.get("content-range");
+    const sent = header === null ? null : parseContentRange(header);
+    if (sent === null || "unsatisfied" in sent || sent.start !== start || sent.end !== Math.min(end, sent.total - 1)) {
+      await response.body?.cancel();
+      throw new ApiRequestError(206, null, `${path} answered bytes=${start}-${end} with ${header ?? "no Content-Range"}`);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length !== sent.end - sent.start + 1) {
+      throw new ApiRequestError(206, null, `${path} sent ${bytes.length} bytes for ${header}`);
+    }
+    return {
+      bytes,
+      start: sent.start,
+      end: sent.end,
+      total: sent.total,
+      mediaType: response.headers.get("content-type") ?? asset.media_type,
+      etag: response.headers.get("etag"),
+    };
   }
 
   /** Read one exact plan document selected from timeline_meta. */

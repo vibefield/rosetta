@@ -88,6 +88,22 @@ socket with a timeline snapshot. The reads then throw a
 to `onError` and closes for good. A 404 `not_found` is a session or turn the
 daemon does not hold.
 
+## Stored members
+
+`readAssetRange(asset, { start, end })` reads one byte range of a stored
+member, `end` inclusive and at most `MAX_RANGE_BYTES` (16 MiB), sent as one
+`Range: bytes=start-end` with the client's credential. It requires a 206
+whose `Content-Range` covers the ask; an ask past the end is covered by the
+bytes up to it. A daemon that answers the whole member (200) does not serve
+byte ranges: the read cancels that body unread and throws, as it does for an
+answer that does not cover the ask, and a range that holds no byte is the
+daemon's 416. `parseContentRange` reads the header, held to the cases every
+client shares in `crates/server/tests/fixtures/ranges.json`.
+`mediaAssetUrl(asset)` is the address a player streams a stored video
+(`video/mp4`, `video/quicktime`) from, on the daemon's own origin, or null.
+Neither puts a credential in an address: a host whose daemon needs one adds
+the `Authorization` header to the player's requests.
+
 `npm ci` at the repository root installs the workspaces. `npm test` in this
 directory builds the SDK and runs `test/*.test.mjs` against its emitted JavaScript;
 the grant tests read the shared vectors in

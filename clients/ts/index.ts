@@ -161,5 +161,7 @@ export type * from "./generated/serde_json/JsonValue";
 export * from "./client";
 export { TurnsSubscription, TurnsUnsupportedError } from "./turns";
 export type { TurnsSubscriptionHandlers } from "./turns";
+export { MAX_RANGE_BYTES, parseContentRange } from "./ranges";
+export type { AssetRange } from "./ranges";
 
 export type { ImageVariant } from "./generated/ImageVariant";
