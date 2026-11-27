@@ -14,7 +14,12 @@
       "types": "./dist/fixtures/index.d.ts",
       "import": "./dist/fixtures/index.js"
     },
-    "./styles/room.css": "./dist/styles/history-room.css"
+    "./conversation": {
+      "types": "./dist/conversation/index.d.ts",
+      "import": "./dist/conversation/index.js"
+    },
+    "./styles/room.css": "./dist/styles/history-room.css",
+    "./styles/conversation.css": "./dist/styles/conversation.css"
   },
   "sideEffects": [
     "*.css"

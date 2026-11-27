@@ -19,7 +19,9 @@ const sources = (function walk(dir) {
 const DEPENDENCIES = new Set([...Object.keys(manifest.dependencies), ...Object.keys(manifest.peerDependencies)]);
 
 test("every export the manifest names is there, and the css is a side effect", () => {
-  assert.deepEqual(Object.keys(manifest.exports), [".", "./fixtures", "./styles/room.css"]);
+  assert.deepEqual(Object.keys(manifest.exports), [".", "./fixtures", "./conversation", "./styles/room.css", "./styles/conversation.css"]);
+  assert.deepEqual(manifest.exports["./conversation"], { types: "./dist/conversation/index.d.ts", import: "./dist/conversation/index.js" });
+  assert.equal(manifest.exports["./styles/conversation.css"], "./dist/styles/conversation.css");
   for (const entry of Object.values(manifest.exports)) {
     for (const target of typeof entry === "string" ? [entry] : Object.values(entry)) {
       assert.equal(existsSync(path.join(ROOM, target)), true, target);
@@ -37,6 +39,22 @@ test("the entry loads and names the room, its helper and the parts a shell reuse
   assert.equal(room.DEFAULT_STORAGE_PREFIX, "ah.");
   const fixtures = await import("@vibefield/rosetta-room/fixtures");
   assert.equal(typeof fixtures.createDemoPorts, "function");
+  assert.equal(typeof fixtures.createConversationDemo, "function");
+});
+
+test("the conversation entry loads and names the view, its placement and its words", async () => {
+  // The entry's source, as a host's bundler reads the built one: the test
+  // loader resolves the package's names to its sources, and this entry by path.
+  const conversation = await import(new URL("../../room/src/conversation/index.ts", import.meta.url).href);
+  for (const name of ["ConversationView", "conversationRowsOf", "conversationLeads", "defaultRunWords", "defaultOutcomeWords",
+    "defaultRequestWords", "defaultRunRowWords", "isTurnsUnsupported", "estimateRowHeight", "knownParts", "turnStateOf"]) {
+    assert.ok(conversation[name], name);
+  }
+  assert.equal(conversation.CONVERSATION_WORDS.label, "Conversation");
+  assert.equal(conversation.TURNS_UNSUPPORTED_ERROR, "TurnsUnsupportedError");
+  const sheet = readFileSync(path.join(SRC, "styles", "conversation.css"), "utf8");
+  assert.deepEqual([...sheet.matchAll(/@import\s+"([^"]+)"/g)].map((match) => match[1]), ["./conversation-turn.css"],
+    "the view's sheet imports its turn's sheet and no other");
 });
 
 test("its imports stay inside it, but for what it declares", () => {
