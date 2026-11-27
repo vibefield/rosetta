@@ -1124,9 +1124,22 @@ async fn electron_origin_receives_the_version_header_but_null_and_foreign_origin
             origin == "rosetta://app"
         );
         if origin == "rosetta://app" {
+            // The protocol header and a member's ranged answer, nothing else.
+            let exposed = result.headers()["access-control-expose-headers"]
+                .to_str()
+                .unwrap()
+                .to_ascii_lowercase();
+            let mut names: Vec<&str> = exposed.split(',').map(str::trim).collect();
+            names.sort_unstable();
             assert_eq!(
-                result.headers()["access-control-expose-headers"],
-                "x-rosetta-protocol-version"
+                names,
+                [
+                    "accept-ranges",
+                    "content-range",
+                    "etag",
+                    "x-rosetta-protocol-version",
+                ],
+                "{exposed}"
             );
         }
         for route in ["/ws/meta", "/ws/sessions/s1", "/ws/collaboration/s1"] {

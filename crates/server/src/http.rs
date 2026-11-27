@@ -480,10 +480,11 @@ pub fn router(state: AppState) -> Router {
 /// packaged Tauri/Electron shell, `--allow-origin`) may cross origins.
 /// Non-browser clients send no Origin and are unaffected.
 ///
-/// With a bearer configured, a preflight must admit `Authorization`, which
-/// the `*` wildcard never covers, so requested headers are mirrored; the
-/// refusal's reason and challenge headers are exposed to the page. Without
-/// one, the headers are exactly what they always were.
+/// Both branches expose the protocol header and a member's ranged answer
+/// (`Content-Range`, `Accept-Ranges`, `ETag`) to a page's fetch. With a
+/// bearer configured, a preflight must admit `Authorization`, which the `*`
+/// wildcard never covers, so requested headers are mirrored, and the
+/// refusal's reason and challenge headers are exposed too.
 fn cors_layer(auth: &Arc<crate::auth::AuthPolicy>) -> tower_http::cors::CorsLayer {
     use axum::http::HeaderName;
     use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
@@ -506,9 +507,13 @@ fn cors_layer(auth: &Arc<crate::auth::AuthPolicy>) -> tower_http::cors::CorsLaye
                 header::ETAG,
             ])
     } else {
-        layer
-            .allow_headers(tower_http::cors::Any)
-            .expose_headers([HeaderName::from_static("x-rosetta-protocol-version")])
+        layer.allow_headers(tower_http::cors::Any).expose_headers([
+            HeaderName::from_static("x-rosetta-protocol-version"),
+            // A member's ranged answer, readable by a page's fetch.
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::ETAG,
+        ])
     }
 }
 
