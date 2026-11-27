@@ -40,6 +40,36 @@ use serde::Deserialize;
 
 pub(crate) const ENROLLMENT_FORMAT: u32 = 1;
 
+/// The second format: stores of sources with filters (`stores::spec`). Only
+/// `serve` reads it.
+pub(crate) const ENROLLMENT_FORMAT_2: u32 = 2;
+
+/// The record's `format`, read before anything else in it, so each format's
+/// parser sees only its own files. Text that is not JSON, or holds no
+/// numeric `format`, keeps the words every refusal of an unreadable file has.
+pub(crate) fn enrollment_format(text: &str, path: &Path) -> Result<u32, String> {
+    #[derive(Deserialize)]
+    struct Head {
+        format: u32,
+    }
+    serde_json::from_str::<Head>(text)
+        .map(|head| head.format)
+        .map_err(|error| {
+            format!(
+                "--enroll {}: not a valid enrollment file: {error}",
+                path.display()
+            )
+        })
+}
+
+/// The refusal of a format this daemon does not read at all.
+pub(crate) fn unsupported_format(path: &Path, format: u32) -> String {
+    format!(
+        "--enroll {}: unsupported enrollment format {format} (this daemon reads formats {ENROLLMENT_FORMAT} and {ENROLLMENT_FORMAT_2})",
+        path.display()
+    )
+}
+
 /// The capture switch for files an agent sent the user by path
 /// ([`IngestOptions::observe_presented_media`]).
 const PRESENTED_MEDIA_ENV: &str = "ROSETTA_PRESENTED_MEDIA";
@@ -126,6 +156,18 @@ impl Enrollment {
         registry: &[&'static dyn AgentAdapter],
         home: &Path,
     ) -> Result<Self, String> {
+        // Format 2 is read by `stores::load`, for `serve` alone; every other
+        // command refuses it here.
+        match enrollment_format(text, path)? {
+            ENROLLMENT_FORMAT => {}
+            ENROLLMENT_FORMAT_2 => {
+                return Err(format!(
+                    "--enroll {}: unsupported enrollment format {ENROLLMENT_FORMAT_2} for this command (only `serve` reads format {ENROLLMENT_FORMAT_2})",
+                    path.display()
+                ));
+            }
+            other => return Err(unsupported_format(path, other)),
+        }
         let file: EnrollmentFile = serde_json::from_str(text).map_err(|error| {
             format!(
                 "--enroll {}: not a valid enrollment file: {error}",
@@ -133,11 +175,7 @@ impl Enrollment {
             )
         })?;
         if file.format != ENROLLMENT_FORMAT {
-            return Err(format!(
-                "--enroll {}: unsupported enrollment format {} (this daemon reads format {ENROLLMENT_FORMAT})",
-                path.display(),
-                file.format
-            ));
+            return Err(unsupported_format(path, file.format));
         }
         let exclude_cwds = CwdExclusions::new(file.exclude_cwds)
             .map_err(|error| format!("--enroll {}: {error}", path.display()))?;

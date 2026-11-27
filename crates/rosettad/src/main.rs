@@ -106,6 +106,7 @@ mod publication;
 mod recovery;
 mod runtime_ledger;
 mod serve;
+mod stores;
 #[cfg(test)]
 mod test_support;
 
@@ -178,7 +179,16 @@ fn main() -> ExitCode {
                 "   enabled_kinds consents discovered kinds at start, runtimes adds managed absolute roots that are consented by construction;"
             );
             eprintln!(
-                "   the file is authoritative: with it, consent is exactly enabled_kinds plus --agent/--all-agents, so dropping a kind REVOKES it)"
+                "   the file is authoritative: with it, consent is exactly enabled_kinds plus --agent/--all-agents, so dropping a kind REVOKES it;"
+            );
+            eprintln!(
+                "   or, read by serve alone, {{\"format\":2,\"stores\":[{{\"name\",\"sources\":[{{\"kind\",\"root\"?,\"label\"?,\"include\"?,\"exclude\"?}}...]}}...],\"delete\"?:[NAME...]}}:"
+            );
+            eprintln!(
+                "   stores in precedence order, each source a kind and a root (absent: the kind's own) with filters by project and by session,"
+            );
+            eprintln!(
+                "   include {{\"projects\",\"sessions\"}} taking in (absent: the whole root) and exclude leaving out; delete names stores whose folders go)"
             );
             eprintln!(
                 "  (serve access, docs/AUTH.md: --token-file FILE holds the bearer (32+ visible ASCII chars; the file is trimmed) and then EVERY route and"
