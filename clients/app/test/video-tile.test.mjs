@@ -172,9 +172,12 @@ test("the reader offers a captured video's member and nothing for the rest", () 
   assert.equal(closed.mediaAssetUrl, undefined, "a host without the door has none");
 });
 
-test("rosetta's host gives a video no address: the daemon serves it whole, which cannot seek", () => {
+test("rosetta's host gives a video the daemon's own address: the daemon serves it by range, which seeks", () => {
   const assets = assetsOver(new RosettaClient({ baseUrl: BASE }));
-  assert.equal(assets.mediaAssetUrl, undefined, "the room reads the bytes and plays an object URL instead");
+  // Changed in the open: this said `mediaAssetUrl` was undefined, because the daemon answered a member whole and a
+  // `<video>` on such an address cannot seek. The daemon serves byte ranges now, and the host answers the address.
+  assert.equal(assets.mediaAssetUrl(mp4()), `${BASE}/api/assets/${hex("a")}.mp4`, "an mp4 member plays from the daemon's address");
+  assert.equal(assets.mediaAssetUrl(mov()), `${BASE}/api/assets/${hex("b")}.mov`);
   assert.equal(assets.attachmentAssetUrl(mp4()), `${BASE}/api/assets/${hex("a")}.mp4`, "the member's identity stays");
   assert.equal(assets.attachmentAssetUrl(mov()), `${BASE}/api/assets/${hex("b")}.mov`);
   assert.equal(assets.attachmentAssetUrl({ ...mp4(), url: "https://example.test/clip.mp4" }), null, "only that daemon");

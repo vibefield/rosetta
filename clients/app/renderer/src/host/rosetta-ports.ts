@@ -84,15 +84,18 @@ export function sameOriginAssetUrl(client: Pick<RosettaClient, "baseUrl">, asset
 }
 
 /** Every image and attachment by the daemon's own URL: this daemon serves an
- * `<img src>` without a credential. A video has no address here
- * (`mediaAssetUrl` is left out): the daemon answers a member whole, without
- * byte ranges, and a `<video>` loaded from such an address plays but cannot
- * seek (every seek lands at 0, measured in this app's Electron, 2026-11-12).
- * The room therefore reads the member's bytes and plays an object URL, which
- * seeks. */
+ * `<img src>` without a credential. A video is answered the same way, by
+ * `client.mediaAssetUrl`: the daemon's own address for an mp4 or mov member,
+ * and null for anything else. The daemon serves a member by byte range (a
+ * ranged ask answers 206, with its `Content-Range` exposed to this page), so a
+ * `<video>` loaded from that address plays and seeks on its own. Before the
+ * daemon served ranges a seek landed at 0, measured in this app's Electron on
+ * 2026-11-12, and the room read the member's bytes into an object URL
+ * instead; it still does so for a host that gives it no address. */
 export function assetsOver(client: RosettaClient): AssetSource {
   return {
     imageAssetUrl: (asset, variant) => client.imageAssetUrl(asset, variant),
     attachmentAssetUrl: (asset) => sameOriginAssetUrl(client, asset),
+    mediaAssetUrl: (asset) => client.mediaAssetUrl(asset),
   };
 }
