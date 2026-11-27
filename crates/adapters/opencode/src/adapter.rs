@@ -4,13 +4,13 @@ use std::any::Any;
 use std::collections::BTreeSet;
 
 use rosetta_adapter_support::{
-    AgentAdapter, FileStat, GroundTruthDoc, LineOutcome, NormalizeCtx, SkimResult, SnapshotPlan,
-    StreamDriver,
+    AgentAdapter, BoundPlan, FileStat, GroundTruthDoc, LineOutcome, NormalizeCtx, ProjectTakeIn,
+    SkimResult, SnapshotPlan, StreamDriver,
 };
 use serde_json::Value;
 
 use crate::normalize::{self, OpenCodeState};
-use crate::{plan, spec};
+use crate::{bound, plan, spec};
 
 pub struct OpenCodeAdapter;
 
@@ -72,6 +72,19 @@ impl AgentAdapter for OpenCodeAdapter {
         tables: &BTreeSet<String>,
     ) -> Option<SnapshotPlan> {
         plan::plan_for_tables(stream_id, tables)
+    }
+
+    /// One database holds every session of a release channel, so a pass that
+    /// opens only chosen sessions reads it by statements bound to them, in the
+    /// shape its tables pick (`bound.rs`).
+    fn bound_plan(&self, stream_id: &str, tables: &BTreeSet<String>) -> Option<BoundPlan> {
+        bound::bound_plan_for_tables(stream_id, tables)
+    }
+
+    /// `directory` is each session's working folder, read with its id alone
+    /// (`BoundPlan::folders_sql`).
+    fn project_take_in(&self) -> ProjectTakeIn {
+        ProjectTakeIn::Columns
     }
 
     fn init_state(&self) -> Option<Box<dyn Any + Send>> {

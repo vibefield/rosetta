@@ -30,12 +30,11 @@ pub fn plan_for_tables(stream_id: &str, tables: &BTreeSet<String>) -> Option<Sna
     if stream_id != spec::DATABASE {
         return None;
     }
-    let has = |name: &str| tables.contains(name);
-    let v2 = has("session_v2") && has("session_message");
-    let v1 = has("session") && has("message") && has("part");
-    if !v2 {
-        return Some(v1_plan());
-    }
+    let v1 = match shape(tables) {
+        Shape::V1 => return Some(v1_plan()),
+        Shape::Mixed => true,
+        Shape::V2 => false,
+    };
     let mut record_queries = Vec::new();
     if v1 {
         record_queries.push(SnapshotQuery {
@@ -47,7 +46,7 @@ pub fn plan_for_tables(stream_id: &str, tables: &BTreeSet<String>) -> Option<Sna
         name: spec::TIMELINE_V2_QUERY.to_owned(),
         sql: timeline_v2_sql(v1),
     });
-    if has("event") {
+    if tables.contains("event") {
         record_queries.push(SnapshotQuery {
             name: spec::USAGE_V2_QUERY.to_owned(),
             sql: USAGE_V2_SQL.to_owned(),
@@ -59,13 +58,41 @@ pub fn plan_for_tables(stream_id: &str, tables: &BTreeSet<String>) -> Option<Sna
     })
 }
 
+/// The store shapes a database's tables say it has. The whole plan and the
+/// bound one (`bound.rs`) both read by this one decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    /// No 2.x tables: the 1.x plan, whatever else is there.
+    V1,
+    /// The 2.x tables beside the 1.x tables they were upgraded from.
+    Mixed,
+    /// The 2.x tables alone: a renamed lineage.
+    V2,
+}
+
+pub(crate) fn shape(tables: &BTreeSet<String>) -> Shape {
+    let has = |name: &str| tables.contains(name);
+    let v2 = has("session_v2") && has("session_message");
+    let v1 = has("session") && has("message") && has("part");
+    match (v2, v1) {
+        (false, _) => Shape::V1,
+        (true, true) => Shape::Mixed,
+        (true, false) => Shape::V2,
+    }
+}
+
+/// A 1.x session the one-time import has not copied into `session_v2` yet
+/// (`session` is the 1.x row's alias).
+pub(crate) const NOT_IMPORTED: &str =
+    "NOT EXISTS (SELECT 1 FROM session_v2 WHERE session_v2.id = session.id)";
+
 /// The 1.x plan: what a database without `session_v2` gets, and what the
 /// `AgentAdapter::snapshot_plan` contract (no table inventory) returns.
 pub fn v1_plan() -> SnapshotPlan {
     SnapshotPlan {
         sessions_sql: format!(
             "WITH RECURSIVE {}\n{}\nORDER BY native_session_id",
-            lineage_cte("lineage", "session"),
+            lineage_cte("lineage", "session", ""),
             sessions_select("session", "lineage", "")
         ),
         record_queries: vec![SnapshotQuery {
@@ -81,30 +108,28 @@ fn sessions_v2_sql(with_legacy: bool) -> String {
     if !with_legacy {
         return format!(
             "WITH RECURSIVE {}\n{}\nORDER BY native_session_id",
-            lineage_cte("lineage", "session_v2"),
+            lineage_cte("lineage", "session_v2", ""),
             sessions_select("session_v2", "lineage", "")
         );
     }
     format!(
         "WITH RECURSIVE {},\n{}\n{}\nUNION ALL\n{}\nORDER BY native_session_id",
-        lineage_cte("lineage_v2", "session_v2"),
-        lineage_cte("lineage_v1", "session"),
+        lineage_cte("lineage_v2", "session_v2", ""),
+        lineage_cte("lineage_v1", "session", ""),
         sessions_select("session_v2", "lineage_v2", ""),
-        sessions_select(
-            "session",
-            "lineage_v1",
-            "\nWHERE NOT EXISTS (SELECT 1 FROM session_v2 WHERE session_v2.id = session.id)"
-        ),
+        sessions_select("session", "lineage_v1", &format!("\nWHERE {NOT_IMPORTED}")),
     )
 }
 
 /// Resolve the root of each parent chain. A missing ancestor keeps the named
 /// parent as root; the pipeline materializes a placeholder for that retained
-/// relationship.
-fn lineage_cte(name: &str, table: &str) -> String {
+/// relationship. `seed` filters the sessions the walks start from: empty for
+/// the whole plan, the chosen ids for the bound one (`bound.rs`); each
+/// session's walk is its own, so its root is the same either way.
+pub(crate) fn lineage_cte(name: &str, table: &str, seed: &str) -> String {
     format!(
         "{name}(native_session_id, ancestor_id, parent_id, depth) AS (
-    SELECT id, id, parent_id, 0 FROM {table}
+    SELECT id, id, parent_id, 0 FROM {table}{seed}
     UNION ALL
     SELECT {name}.native_session_id, ancestor.id, ancestor.parent_id, {name}.depth + 1
     FROM {name}
@@ -116,7 +141,7 @@ fn lineage_cte(name: &str, table: &str) -> String {
 
 /// One session row in the standardized aliases. A 2.x fork
 /// (`fork_session_id`) is a sibling top-level session, never a child.
-fn sessions_select(table: &str, lineage: &str, filter: &str) -> String {
+pub(crate) fn sessions_select(table: &str, lineage: &str, filter: &str) -> String {
     format!(
         "SELECT
     session.id AS native_session_id,

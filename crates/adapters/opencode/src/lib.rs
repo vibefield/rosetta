@@ -14,6 +14,7 @@ pub mod tool;
 
 pub use adapter::OpenCodeAdapter;
 
+mod bound;
 mod images;
 mod normalize_v2;
 mod usage;
