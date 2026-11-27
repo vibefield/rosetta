@@ -368,6 +368,41 @@ async fn a_member_of_the_second_store_is_served_and_its_rendition_made_in_that_s
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
 }
 
+/// The transport's half of a store's delete: once the store leaves the set
+/// and the hub, neither its member nor a rendition of it is served, and none
+/// was ever made in another store's folder. Removing the folder itself, and
+/// with it every rendition, is the daemon's delete.
+#[tokio::test]
+async fn a_picture_of_a_store_that_left_the_set_is_no_longer_served() {
+    let asset = picture();
+    let name = asset.file_name().unwrap();
+    let t = two(
+        db(&["a1"], Vec::new()),
+        db(
+            &["b1"],
+            vec![IngestOp::ProjectionAsset {
+                asset: asset.clone(),
+            }],
+        ),
+        None,
+    );
+    let tile = format!("/api/assets/{name}?image=tile");
+    assert_eq!(get(&t.app, &tile).await.status, StatusCode::OK);
+
+    t.stores.remove("beta");
+    t.hub.remove_store("beta", 1);
+    assert_eq!(
+        get(&t.app, &format!("/api/assets/{name}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(get(&t.app, &tile).await.status, StatusCode::NOT_FOUND);
+    let alpha_media = rosetta_store::assets::asset_root(&t.alpha.path);
+    assert!(
+        files_under(&alpha_media).is_empty(),
+        "nothing of beta's picture is in alpha's folder"
+    );
+}
+
 #[tokio::test]
 async fn search_keeps_a_hit_only_from_the_store_that_owns_its_session() {
     let t = two(
