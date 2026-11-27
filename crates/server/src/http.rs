@@ -44,6 +44,7 @@ pub(crate) mod images;
 mod ingestions;
 pub mod members;
 mod shared_reads;
+mod turns;
 
 pub use artifacts::ExportRoot;
 
@@ -405,6 +406,9 @@ pub fn router(state: AppState) -> Router {
             get(collaboration_timeline),
         )
         .route("/api/sessions/{id}/timeline", get(timeline))
+        .route("/api/sessions/{id}/turns", get(turns::page))
+        .route("/api/sessions/{id}/turns/outline", get(turns::outline))
+        .route("/api/sessions/{id}/turns/{key}/rows", get(turns::rows))
         .route(
             "/api/sessions/{id}/timeline/{timeline_id}",
             get(timeline_entry),

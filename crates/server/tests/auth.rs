@@ -1002,6 +1002,7 @@ async fn every_allow_listed_route_is_a_real_route_a_grant_opens() {
             .replace("{timeline_id}", "t1")
             .replace("{revision}", "1")
             .replace("{publication_id}", "missing")
+            .replace("{key}", "k1")
             .replace("{name}", "00.png");
         // Past the credential check: the handler answers (200, 404, or a
         // plain GET on an upgrade route), never 401.
