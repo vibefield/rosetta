@@ -9,8 +9,6 @@
 //! from one store is not exactly comparable with a score from another: the
 //! order across stores is approximate, and within one store it is that
 //! store's own.
-//!
-//! @atlas layer query · domain search
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -38,19 +36,49 @@ impl CompositeSearch {
     /// Fold the states of the backends (in store order) into one.
     ///
     /// One backend passes through verbatim. None is ready with no identity.
-    /// Several: the least ready readiness and its progress, an epoch hashed
-    /// from every store's own, and no revision.
+    /// Several: a set that is partly readable is still searched, so while one
+    /// store builds the others keep answering full text.
+    ///
+    /// - When some backends serve hits and others do not, the set says
+    ///   `catching-up`.
+    /// - When every backend serves hits, or none does, the set says the least
+    ///   ready readiness.
+    /// - A failed backend counts only when every backend failed: otherwise the
+    ///   readiness and the progress are read from those that have not failed.
+    ///   A failed store stays said where each store is listed.
+    ///
+    /// The progress is the first least ready backend's (of those counted). The
+    /// epoch is hashed from every store's own, and there is no revision.
     fn fold(states: &[(&str, &SearchState)]) -> SearchState {
         match states {
             [] => SearchState::synchronous(),
             [(_, only)] => (*only).clone(),
             _ => {
-                let mut least = states[0].1;
-                for (_, state) in &states[1..] {
-                    if readiness_rank(state.readiness) < readiness_rank(least.readiness) {
-                        least = state;
+                let all_failed = states
+                    .iter()
+                    .all(|(_, state)| state.readiness == SearchReadiness::Failed);
+                let counted = states
+                    .iter()
+                    .map(|(_, state)| *state)
+                    .filter(|state| all_failed || state.readiness != SearchReadiness::Failed);
+                let mut least: Option<&SearchState> = None;
+                for state in counted {
+                    if least.is_none_or(|held| {
+                        readiness_rank(state.readiness) < readiness_rank(held.readiness)
+                    }) {
+                        least = Some(state);
                     }
                 }
+                let least = least.unwrap_or(states[0].1);
+                let serving = states
+                    .iter()
+                    .filter(|(_, state)| serves_hits(state.readiness))
+                    .count();
+                let readiness = if serving > 0 && serving < states.len() {
+                    SearchReadiness::CatchingUp
+                } else {
+                    least.readiness
+                };
                 let mut pairs: Vec<String> = states
                     .iter()
                     .map(|(store, state)| {
@@ -63,7 +91,7 @@ impl CompositeSearch {
                 pairs.sort();
                 let digest = blake3::hash(pairs.join("\n").as_bytes()).to_hex();
                 SearchState {
-                    readiness: least.readiness,
+                    readiness,
                     progress: least.progress.clone(),
                     projection_epoch: Some(digest[..16].to_owned()),
                     revision: None,

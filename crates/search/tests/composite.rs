@@ -149,23 +149,58 @@ fn no_backend_is_ready_and_empty() {
     assert!(output.hits.is_empty());
 }
 
+/// The fold of two stores' readiness, for every pair, read in both orders. A
+/// set that is partly readable is searched and says `catching-up`; `failed`
+/// only when every store failed; when no store serves hits, the least ready of
+/// those that have not failed.
 #[test]
-fn readiness_is_the_least_ready_of_every_pair() {
+fn readiness_of_every_pair_follows_the_fold() {
+    use SearchReadiness::{Building as B, CatchingUp as C, Failed as F, Ready as R, Stale as S};
+    let table = [
+        (F, F, F),
+        (F, B, B),
+        (F, C, C),
+        (F, S, S),
+        (F, R, C),
+        (B, B, B),
+        (B, C, C),
+        (B, S, B),
+        (B, R, C),
+        (C, C, C),
+        (C, S, C),
+        (C, R, C),
+        (S, S, S),
+        (S, R, C),
+        (R, R, R),
+    ];
     for (i, a) in ALL.iter().enumerate() {
-        for (j, b) in ALL.iter().enumerate() {
+        for b in &ALL[i..] {
+            assert!(
+                table
+                    .iter()
+                    .any(|(x, y, _)| (x, y) == (a, b) || (x, y) == (b, a)),
+                "the table names {a:?} with {b:?}"
+            );
+        }
+    }
+    for (a, b, expected) in table {
+        for (first, second) in [(a, b), (b, a)] {
             let composite = CompositeSearch::new(
                 named(vec![
-                    ("a", fake(state(*a, None), Vec::new())),
-                    ("b", fake(state(*b, None), Vec::new())),
+                    ("a", fake(state(first, None), Vec::new())),
+                    ("b", fake(state(second, None), Vec::new())),
                 ]),
                 keep_all(),
             );
-            let expected = ALL[i.min(j)];
-            assert_eq!(composite.state().readiness, expected, "{a:?} with {b:?}");
+            assert_eq!(
+                composite.state().readiness,
+                expected,
+                "{first:?} with {second:?}"
+            );
             assert_eq!(
                 composite.search(query(3)).unwrap().state.readiness,
                 expected,
-                "{a:?} with {b:?} in a search"
+                "{first:?} with {second:?} in a search"
             );
         }
     }
@@ -211,6 +246,51 @@ fn progress_is_the_first_least_ready_backends() {
         composite.search(query(3)).unwrap().state.progress,
         Some(progress(10))
     );
+}
+
+#[test]
+fn a_failed_store_gives_neither_the_readiness_nor_the_progress_while_another_has_not_failed() {
+    let progress = SearchBuildProgress {
+        stage: SearchBuildStage::Indexing,
+        documents_done: 40,
+        documents_total: 100,
+    };
+    let building = SearchState {
+        progress: Some(progress.clone()),
+        ..state(SearchReadiness::Building, None)
+    };
+    let composite = CompositeSearch::new(
+        named(vec![
+            ("a", fake(state(SearchReadiness::Failed, None), Vec::new())),
+            (
+                "b",
+                fake(state(SearchReadiness::Ready, None), vec![hit("b1", 1.0)]),
+            ),
+            ("c", fake(building, Vec::new())),
+        ]),
+        keep_all(),
+    );
+    let output = composite.search(query(5)).unwrap();
+    assert_eq!(output.state.readiness, SearchReadiness::CatchingUp);
+    assert_eq!(output.state.progress, Some(progress));
+    assert_eq!(ids(&output), vec!["b1"]);
+    assert_eq!(composite.state(), output.state);
+}
+
+#[test]
+fn every_store_failed_is_failed() {
+    let composite = CompositeSearch::new(
+        named(vec![
+            ("a", fake(state(SearchReadiness::Failed, None), Vec::new())),
+            ("b", fake(state(SearchReadiness::Failed, None), Vec::new())),
+            ("c", fake(state(SearchReadiness::Failed, None), Vec::new())),
+        ]),
+        keep_all(),
+    );
+    assert_eq!(composite.state().readiness, SearchReadiness::Failed);
+    let output = composite.search(query(5)).unwrap();
+    assert_eq!(output.state.readiness, SearchReadiness::Failed);
+    assert!(output.hits.is_empty());
 }
 
 #[test]
@@ -388,27 +468,59 @@ fn a_backends_error_is_the_composites_first_in_store_order() {
     );
 }
 
+/// A store that is building, stale or failed adds no hit, and the set it is
+/// part of is still searched: the stores that serve hits answer, and the set
+/// says `catching-up`, so a reader keeps full text on while one store builds.
 #[test]
-fn a_not_ready_backend_adds_no_hit_and_makes_the_composite_not_ready() {
-    for readiness in [
-        SearchReadiness::Failed,
-        SearchReadiness::Building,
-        SearchReadiness::Stale,
-    ] {
-        let composite = CompositeSearch::new(
-            named(vec![
-                (
-                    "a",
-                    fake(state(SearchReadiness::Ready, None), vec![hit("a1", 1.0)]),
-                ),
-                ("b", fake(state(readiness, None), vec![hit("b1", -9.0)])),
-            ]),
-            keep_all(),
-        );
-        let output = composite.search(query(5)).unwrap();
-        assert_eq!(output.state.readiness, readiness);
-        assert_eq!(ids(&output), vec!["a1"], "{readiness:?}");
+fn a_partly_readable_set_is_searched_and_says_catching_up() {
+    for serving in [SearchReadiness::Ready, SearchReadiness::CatchingUp] {
+        for readiness in [
+            SearchReadiness::Failed,
+            SearchReadiness::Building,
+            SearchReadiness::Stale,
+        ] {
+            let composite = CompositeSearch::new(
+                named(vec![
+                    ("a", fake(state(serving, None), vec![hit("a1", 1.0)])),
+                    ("b", fake(state(readiness, None), vec![hit("b1", -9.0)])),
+                ]),
+                keep_all(),
+            );
+            let output = composite.search(query(5)).unwrap();
+            assert_eq!(
+                output.state.readiness,
+                SearchReadiness::CatchingUp,
+                "{serving:?} with {readiness:?}"
+            );
+            assert_eq!(ids(&output), vec!["a1"], "{serving:?} with {readiness:?}");
+            assert_eq!(
+                composite.state().readiness,
+                SearchReadiness::CatchingUp,
+                "{serving:?} with {readiness:?}, the state alone"
+            );
+        }
     }
+}
+
+#[test]
+fn no_store_that_serves_hits_is_the_least_ready_of_those_not_failed() {
+    let composite = CompositeSearch::new(
+        named(vec![
+            (
+                "a",
+                fake(state(SearchReadiness::Stale, None), vec![hit("a1", 1.0)]),
+            ),
+            ("b", fake(state(SearchReadiness::Failed, None), Vec::new())),
+            (
+                "c",
+                fake(state(SearchReadiness::Building, None), vec![hit("c1", 2.0)]),
+            ),
+        ]),
+        keep_all(),
+    );
+    let output = composite.search(query(5)).unwrap();
+    assert_eq!(output.state.readiness, SearchReadiness::Building);
+    assert!(output.hits.is_empty());
 }
 
 #[test]
