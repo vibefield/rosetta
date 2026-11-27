@@ -11,9 +11,12 @@
 import Foundation
 
 public struct TurnsSubscriptionHandlers {
-  /// The newest turns, oldest first, with the generation they were read at and whether older turns exist. Every
+  /// The newest turns, oldest first, with the generation they were read at, whether older turns exist and whether
+  /// the session's rows are withheld (not public yet: its empty `turns` does not mean the session has none). Every
   /// snapshot replaces what the consumer holds.
-  public var onSnapshot: (@MainActor ((turns: [ConversationTurn], watermark: String, moreBefore: Bool)) -> Void)?
+  public var onSnapshot: (
+    @MainActor ((turns: [ConversationTurn], watermark: String, moreBefore: Bool, withheld: Bool)) -> Void
+  )?
   /// One turn, new or changed: it replaces the held turn with its key; a key newer than every held turn is appended.
   public var onTurn: (@MainActor (ConversationTurn) -> Void)?
   /// What is held is stale and a snapshot follows: the held turns stay shown until it comes. Said once per snapshot
@@ -25,7 +28,9 @@ public struct TurnsSubscriptionHandlers {
   public var onUnsupported: (@MainActor () -> Void)?
 
   public init(
-    onSnapshot: (@MainActor ((turns: [ConversationTurn], watermark: String, moreBefore: Bool)) -> Void)? = nil,
+    onSnapshot: (
+      @MainActor ((turns: [ConversationTurn], watermark: String, moreBefore: Bool, withheld: Bool)) -> Void
+    )? = nil,
     onTurn: (@MainActor (ConversationTurn) -> Void)? = nil, onReset: (@MainActor () -> Void)? = nil,
     onStatus: (@MainActor (SubscriptionStatus) -> Void)? = nil, onError: (@MainActor (ApiError) -> Void)? = nil,
     onUnsupported: (@MainActor () -> Void)? = nil
@@ -153,13 +158,13 @@ public final class TurnsSubscription {
   // status after `.closed` and hands over no further frame.
   private func handle(_ frame: ServerFrame) {
     switch frame {
-    case .turnsSnapshot(let stamp, _, let turns, let watermark, let moreBefore, _):
+    case .turnsSnapshot(let stamp, _, let turns, let watermark, let moreBefore, let withheld):
       // A snapshot over held turns (a changed watermark) is a reset, said once, as a resync's.
       reset()
       guard !closed else { return }
       self.stamp = stamp
       holding = true
-      handlers.onSnapshot?((turns: turns, watermark: watermark, moreBefore: moreBefore))
+      handlers.onSnapshot?((turns: turns, watermark: watermark, moreBefore: moreBefore, withheld: withheld))
       if !closed { live() }
     case .turnChanged(let stamp, let turn):
       handlers.onTurn?(turn)

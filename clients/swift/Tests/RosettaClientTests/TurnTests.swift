@@ -143,7 +143,7 @@ enum ClosingHandler {
 /// What a turns subscription said, in order.
 @MainActor
 final class TurnRecorder {
-  var snapshots: [(keys: [String], watermark: String, moreBefore: Bool)] = []
+  var snapshots: [(keys: [String], watermark: String, moreBefore: Bool, withheld: Bool)] = []
   var turns: [String] = []
   var statuses: [SubscriptionStatus] = []
   var errors: [ApiError] = []
@@ -156,7 +156,7 @@ final class TurnRecorder {
   var handlers: TurnsSubscriptionHandlers {
     TurnsSubscriptionHandlers(
       onSnapshot: { [self] in
-        snapshots.append(($0.turns.map(\.key), $0.watermark, $0.moreBefore))
+        snapshots.append(($0.turns.map(\.key), $0.watermark, $0.moreBefore, $0.withheld))
         closing(.snapshot)
       },
       onTurn: { [self] in
@@ -235,12 +235,35 @@ struct TurnsSubscriptionTests {
     #expect(recorder.snapshots.count == 1)
     #expect(recorder.snapshots.first?.keys == ["t-41"])
     #expect(recorder.snapshots.first?.watermark == "3.9.120" && recorder.snapshots.first?.moreBefore == true)
+    #expect(recorder.snapshots.first?.withheld == false, "the golden's own snapshot")
     #expect(recorder.resets == 0 && recorder.errors.isEmpty)
 
     let other = ScriptedSockets()
     let (narrow, _) = subscribed(other, limit: 5)
     defer { narrow.close() }
     #expect(other.dials.first?.url.query == "view=turns&limit=5")
+  }
+
+  @Test("a snapshot of a session whose rows are not public yet says withheld, so its empty window is not read as none")
+  func withheldSnapshot() async throws {
+    let sockets = ScriptedSockets()
+    let (sub, recorder) = subscribed(sockets)
+    defer { sub.close() }
+    let socket = try #require(sockets.latest)
+    var withheld = golden("turn_frames").arrayValue![0].objectValue!
+    withheld["turns"] = .array([])
+    withheld["more_before"] = .bool(false)
+    withheld["withheld"] = .bool(true)
+    socket.deliver(text(goldenFrame("hello")))
+    socket.deliver(text(.object(withheld)))
+    try await waitUntil("live after the withheld snapshot") { sub.status == .live }
+    #expect(recorder.snapshots.count == 1)
+    #expect(recorder.snapshots.first?.keys == [] && recorder.snapshots.first?.withheld == true)
+    #expect(recorder.snapshots.first?.watermark == "3.9.120" && recorder.snapshots.first?.moreBefore == false)
+
+    socket.deliver(turnFrame(0))
+    try await waitUntil("the golden's snapshot after it") { recorder.snapshots.count == 2 }
+    #expect(recorder.snapshots.last?.keys == ["t-41"] && recorder.snapshots.last?.withheld == false)
   }
 
   @Test("a changed turn is said as it comes")
