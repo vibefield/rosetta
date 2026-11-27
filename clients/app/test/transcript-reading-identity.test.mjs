@@ -248,7 +248,7 @@ const { renderToStaticMarkup } = fromRoom("react-dom/server");
 const { TranscriptDocument } = await import("../../room/src/components/transcript/Document.tsx");
 const { transcriptModel } = await import("../../room/src/components/transcript/document-model.ts");
 const { activityCuts, activityPlan } = await import("../../room/src/components/transcript/activity-plan.ts");
-const { retainReadingIdentity } = await import("../../room/src/components/transcript/reading-identity.ts");
+const { retainReadingIdentity, sameValue } = await import("../../room/src/components/transcript/reading-identity.ts");
 const { buildThreadIndex, messageDomId } = await import("../../room/src/components/transcript/thread-index.ts");
 const { RoomProvider } = await import("../../room/src/room-context.tsx");
 const { ports } = await import("./support/room-ports.mjs");
@@ -709,5 +709,26 @@ describe("a press on a forced run", () => {
     } finally {
       await reader.unmount();
     }
+  });
+});
+
+/* ── reading identity's equality ──────────────────────────────────────── */
+
+describe("reading identity's equality", () => {
+  it("compares plain objects by their own keys, and anything else that is not a list, a map or a set by identity", () => {
+    class Mark {}
+    assert.deepEqual({
+      dates: sameValue(new Date(1), new Date(2)),
+      patterns: sameValue(/a/, /b/),
+      instances: sameValue(new Mark(), new Mark()),
+    }, { dates: false, patterns: false, instances: false },
+    "two dates of different times, two patterns, two instances of a class with no own keys");
+    const day = new Date(1);
+    assert.equal(sameValue(day, day), true, "one date is itself");
+    assert.equal(sameValue({ a: 1, b: [1, { c: new Map([["d", new Set([2])]]) }] },
+      { a: 1, b: [1, { c: new Map([["d", new Set([2])]]) }] }), true, "two plain objects with equal keys");
+    assert.equal(sameValue(Object.assign(Object.create(null), { a: 1 }), Object.assign(Object.create(null), { a: 1 })),
+      true, "two objects with no prototype and equal keys");
+    assert.equal(sameValue({ at: new Date(1) }, { at: new Date(1) }), false, "a plain object holding two dates");
   });
 });

@@ -21,8 +21,10 @@ export function readingBlockRows(block: ReadingBlock): readonly TimelineEntry[] 
 const MAX_DEPTH = 48;
 
 /** Structural equality over the document's plain data: arrays, maps and sets
- * in order, own keys of plain objects, and identity for everything else. A
- * row that is the same object is equal without being read. */
+ * in order, own keys of plain objects (whose prototype is `Object.prototype`
+ * or null), and identity for everything else: two dates, two patterns or two
+ * instances of a class are equal only when they are one object. A row that is
+ * the same object is equal without being read. */
 export function sameValue(a: unknown, b: unknown, depth = 0): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null || depth > MAX_DEPTH) return false;
@@ -46,7 +48,8 @@ export function sameValue(a: unknown, b: unknown, depth = 0): boolean {
     for (const value of a) if (!sameValue(value, right.next().value, depth + 1)) return false;
     return true;
   }
-  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  const prototype = Object.getPrototypeOf(a);
+  if (prototype !== Object.getPrototypeOf(b) || (prototype !== Object.prototype && prototype !== null)) return false;
   const keys = Object.keys(a);
   if (keys.length !== Object.keys(b).length) return false;
   for (const key of keys) {
