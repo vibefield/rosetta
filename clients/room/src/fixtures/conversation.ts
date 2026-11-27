@@ -627,7 +627,7 @@ export function createConversationDemo(o: ConversationDemoOptions = {}): Convers
     if (session === undefined || !subscription.open) return;
     subscription.handlers.onSnapshot?.({
       turns: newest(session, subscription.limit), outline: subscription.outline ? outlineOf(session) : null,
-      watermark: watermarkOf(session), moreBefore: session.turns.length > subscription.limit,
+      watermark: watermarkOf(session), moreBefore: session.turns.length > subscription.limit, withheld: false,
     });
   };
 

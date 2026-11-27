@@ -29,8 +29,16 @@ export class TurnsUnsupportedError extends Error {
 }
 
 export type TurnsSubscriptionHandlers = {
-  /** The newest turns, oldest first; the session's outline when it was asked for. */
-  onSnapshot?(s: { turns: ConversationTurn[]; outline: TurnOutline | null; watermark: string; moreBefore: boolean }): void;
+  /** The newest turns, oldest first; the session's outline when it was asked
+   * for. `withheld` is the frame's own: the session is not readable yet, so no
+   * turn is not an empty conversation. */
+  onSnapshot?(s: {
+    turns: ConversationTurn[];
+    outline: TurnOutline | null;
+    watermark: string;
+    moreBefore: boolean;
+    withheld: boolean;
+  }): void;
   /** A turn that changed or arrived, whole. */
   onTurn?(t: ConversationTurn): void;
   /** The session is read again: held turns stay until the next snapshot. */
@@ -254,6 +262,7 @@ export class TurnsSubscription extends BaseSubscription {
       outline,
       watermark: frame.watermark,
       moreBefore: frame.more_before,
+      withheld: frame.withheld,
     });
     if (!this.closed) this.live();
   }

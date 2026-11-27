@@ -235,7 +235,7 @@ test("a snapshot hands over the newest turns; a change replaces its turn by key 
   socket.greet();
   socket.send(SNAPSHOT);
   const [, snapshot] = heard.find(([kind]) => kind === "snapshot");
-  assert.deepEqual(snapshot, { turns: SNAPSHOT.turns, outline: null, watermark: "3.9.120", moreBefore: true });
+  assert.deepEqual(snapshot, { turns: SNAPSHOT.turns, outline: null, watermark: "3.9.120", moreBefore: true, withheld: false });
   assert.deepEqual(kinds(), ["status:connecting", "status:syncing", "snapshot", "status:live"]);
 
   // The golden's change is a newer key: appended.
@@ -276,10 +276,29 @@ test("a resync resets the reader, and the held turns stay until the next snapsho
   const fresh = { ...SNAPSHOT, stamp: { epoch: 10, seq: 1 }, watermark: "3.10.1", more_before: false, turns: [CHANGED.turn] };
   socket.send(fresh);
   assert.deepEqual(sub.turns(), [CHANGED.turn]);
-  assert.deepEqual(heard.at(-2), ["snapshot", { turns: [CHANGED.turn], outline: null, watermark: "3.10.1", moreBefore: false }]);
+  assert.deepEqual(heard.at(-2), ["snapshot", { turns: [CHANGED.turn], outline: null, watermark: "3.10.1", moreBefore: false, withheld: false }]);
   assert.deepEqual(kinds().at(-1), "status:live");
   // One reset per reading again: the snapshot after a resync adds none.
   assert.equal(heard.filter(([kind]) => kind === "reset").length, 1);
+});
+
+test("a snapshot says whether the session is withheld, so a reader with no outline tells it from an empty one", async (t) => {
+  const { opened, FakeSocket } = fakeSockets();
+  const client = new RosettaClient({ baseUrl: BASE, WebSocketImpl: FakeSocket });
+  const { heard, handlers } = recorder();
+  const sub = client.subscribeTurns("s1", handlers);
+  t.after(() => sub.close());
+  const socket = opened[0];
+  socket.greet();
+  // Not yet readable: no turn, and the frame says why.
+  socket.send({ ...SNAPSHOT, turns: [], more_before: false, withheld: true });
+  // Read since, and empty.
+  socket.send({ ...SNAPSHOT, stamp: { epoch: 9, seq: 9 }, turns: [], more_before: false, withheld: false });
+  const snapshots = heard.filter(([kind]) => kind === "snapshot").map(([, snapshot]) => snapshot);
+  assert.deepEqual(snapshots, [
+    { turns: [], outline: null, watermark: "3.9.120", moreBefore: false, withheld: true },
+    { turns: [], outline: null, watermark: "3.9.120", moreBefore: false, withheld: false },
+  ]);
 });
 
 test("with the outline, each snapshot reads it first, and a turn that arrives grows it by its mark", async (t) => {

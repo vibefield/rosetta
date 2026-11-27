@@ -383,6 +383,7 @@ test("a subscription gets one snapshot, then each append as the turn before it a
   const first = await snapshot;
   assert.equal(first.turns.length, 5);
   assert.equal(first.moreBefore, true);
+  assert.equal(first.withheld, false, "the snapshot says the session is readable, as the client's does");
   assert.equal(first.outline.turns.length, 15);
   assert.equal(first.outline.turns.at(-1).key, first.turns.at(-1).key);
   demo.append("Make the list shorter.");

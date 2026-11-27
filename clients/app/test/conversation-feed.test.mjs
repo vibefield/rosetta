@@ -261,7 +261,7 @@ function bigPort({ count, bytes, openAt = -1, replies = 1, later = false }) {
     subscribeTurns(_id, handlers, options) {
       queueMicrotask(() => {
         handlers.onStatus?.("live");
-        handlers.onSnapshot?.({ turns: turns.slice(-options.limit), outline: options.outline ? outline : null, watermark: "w", moreBefore: true });
+        handlers.onSnapshot?.({ turns: turns.slice(-options.limit), outline: options.outline ? outline : null, watermark: "w", moreBefore: true, withheld: false });
       });
       return { close() {} };
     },

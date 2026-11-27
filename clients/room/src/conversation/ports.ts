@@ -32,7 +32,8 @@ import type { AssetSource } from "../ports";
  * import, is told by its `name` (`isTurnsUnsupported`).
  */
 export type TurnsSubscriptionHandlers = {
-  onSnapshot?(s: { turns: ConversationTurn[]; outline: TurnOutline | null; watermark: string; moreBefore: boolean }): void;
+  /** `withheld`: the session is not readable yet, so no turn is not an empty conversation. */
+  onSnapshot?(s: { turns: ConversationTurn[]; outline: TurnOutline | null; watermark: string; moreBefore: boolean; withheld: boolean }): void;
   onTurn?(t: ConversationTurn): void;
   /** Held turns stay until the next snapshot. */
   onReset?(): void;
