@@ -10,8 +10,10 @@ use rosetta_capture::ScannedFile;
 use rosetta_core::rows::RuntimeRow;
 use rosetta_store::{Store, queries};
 
-use super::pick::PickNames;
-use super::{CwdAdmission, MetaOutput, MetaReport, SessionFile, exclusions, inventory};
+use super::pick::{self, PickNames};
+use super::{
+    CwdAdmission, MetaOutput, MetaReport, Pass, SessionFile, exclusions, inventory, verify,
+};
 use crate::{IngestOptions, Instrument, PipelineError};
 
 #[derive(Debug, Default)]
@@ -96,6 +98,12 @@ impl AdmissionSources {
     /// Shared databases/documents are enumerated at their physical path.
     /// No metadata is journaled or applied by this check; retirement changes
     /// only the RAM publication gate for already interrupted sources.
+    ///
+    /// Under a selection the same bounded re-read is held to it as the
+    /// inventory was: a pass that opens only chosen sessions re-reads nothing
+    /// its names do not admit, verifies what it re-read against those names,
+    /// and every such pass keeps only what its source selects. A runtime
+    /// with no selection admits nothing and reads nothing.
     #[allow(clippy::too_many_arguments)]
     pub fn recheck(
         &mut self,
@@ -107,9 +115,17 @@ impl AdmissionSources {
         opts: &IngestOptions,
         instrument: &Instrument,
     ) -> Result<AdmissionCheck, PipelineError> {
-        if opts.exclude_cwds.is_empty() || files.is_empty() {
+        if opts.folder_policy_is_empty(&runtime.id) || files.is_empty() {
             return Ok(AdmissionCheck {
                 files: files.to_vec(),
+                excluded_sessions: BTreeSet::new(),
+                requires_admission: false,
+            });
+        }
+        let pass = Pass::of(opts, &runtime.id);
+        if matches!(pass, Pass::Nothing) {
+            return Ok(AdmissionCheck {
+                files: Vec::new(),
                 excluded_sessions: BTreeSet::new(),
                 requires_admission: false,
             });
@@ -121,15 +137,27 @@ impl AdmissionSources {
                 requires_admission: true,
             });
         }
+        // The names the inventory picked by. An inventory that read its whole
+        // root picked by none, and then a pass that opens only chosen
+        // sessions admits nothing by name.
+        let no_names = PickNames::default();
+        let by_name = matches!(pass, Pass::Selected(..));
         self.observe_sources(files);
+        let admission = CwdAdmission::new(opts.exclude_cwds.clone());
         let mut output = MetaOutput {
-            admission: CwdAdmission::new(opts.exclude_cwds.clone()),
+            admission: match pass.selection() {
+                Some(_) => admission.selecting(),
+                None => admission,
+            },
+            selection: pass.selection().cloned(),
+            take_in: by_name.then(|| self.pick_names().unwrap_or(&no_names).ids().clone()),
             ..MetaOutput::default()
         };
         let mut report = MetaReport::default();
         let mut pending: Vec<_> = files.iter().map(|file| file.session_id.clone()).collect();
         let mut visited = BTreeSet::new();
         let mut read = BTreeSet::new();
+        let mut reread = Vec::new();
         loop {
             let mut batch = BTreeMap::new();
             while let Some(id) = pending.pop() {
@@ -152,6 +180,9 @@ impl AdmissionSources {
                 }
                 for (path, source) in self.sources.get(&id).into_iter().flatten() {
                     if !read.insert(path.clone()) {
+                        continue;
+                    }
+                    if by_name && !self.pick_names().unwrap_or(&no_names).admits(adapter, path) {
                         continue;
                     }
                     let mut source = source.clone();
@@ -192,6 +223,7 @@ impl AdmissionSources {
                 &mut report,
                 &mut output,
             )?;
+            reread.extend(batch);
             // A rewritten child can name a parent absent from its retained
             // row. Expand before filtering, including ledger-only sources.
             for id in &visited {
@@ -217,7 +249,31 @@ impl AdmissionSources {
         });
         self.observe_sources(&output.files);
         let mut admission = std::mem::take(&mut output.admission);
-        let mut excluded = admission.filter(&mut output, store)?;
+        // What the re-read found is held to the selection where the
+        // inventory's skim was: verify, then select, then the folder policy.
+        let mut excluded = BTreeSet::new();
+        if let Some(selection) = pass.selection() {
+            let named = pick::names_of(adapter, &reread);
+            let picked = match &pass {
+                Pass::Selected(_, take_in) => Some(verify::Picked {
+                    names: self.pick_names().unwrap_or(&no_names),
+                    named: &named,
+                    take_in,
+                }),
+                Pass::Plain | Pass::Whole(_) | Pass::Nothing => None,
+            };
+            excluded = verify::settle(
+                selection,
+                picked,
+                false,
+                runtime,
+                &mut output,
+                &mut admission,
+                store,
+            )?
+            .withheld;
+        }
+        excluded.extend(admission.filter(&mut output, store)?);
         self.observe_parents(&admission);
         if !excluded.is_empty() {
             // Retire pending descendants too, without reading unrelated

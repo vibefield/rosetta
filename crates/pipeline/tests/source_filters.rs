@@ -1576,6 +1576,137 @@ fn a_withheld_session_leaves_no_placeholder_is_not_discovered_and_has_its_captur
     );
 }
 
+#[test]
+fn case_08_a_recheck_under_a_selection_rereads_only_its_own_source() {
+    let world = World::new();
+    let a = world.session("a", "/w/app", "alpha body");
+    let kid = world.child("kid", "a", "/w/app", "kid body");
+    let b = world.session("b", "/w/other", "beta body");
+    let only = |files: &[SessionFile], path: &str| -> Vec<SessionFile> {
+        files
+            .iter()
+            .filter(|file| file.relative_path == path)
+            .cloned()
+            .collect()
+    };
+
+    // A pass that takes in `a` by id.
+    let mut run = Run::new();
+    let opts = world.options(taking_in(&[], &["a"]));
+    let (mut report, files) = run.meta(&world, &BY_NAME, &opts).unwrap();
+    assert_eq!(paths(&files), BTreeSet::from([a.as_str(), kid.as_str()]));
+    let candidate = only(&files, &a);
+    let sources = &mut report.admission_sources;
+
+    // Every other file is closed: the recheck reads `a`'s own source alone.
+    let locked = Locked::new(&world.root, &[&kid, &b]);
+    let before = run.skimmed();
+    let check = sources
+        .recheck(
+            &BY_NAME,
+            &world.runtime,
+            &world.root,
+            &mut run.store,
+            &candidate,
+            &opts,
+            &run.instrument,
+        )
+        .unwrap();
+    assert_eq!(paths(&check.files), BTreeSet::from([a.as_str()]));
+    assert!(check.excluded_sessions.is_empty());
+    assert!(!check.requires_admission);
+    assert_eq!(run.skimmed() - before, 1);
+
+    // A runtime with no selection admits nothing at a recheck, and reads
+    // nothing to say so. With no selection and no folder policy at all, a
+    // recheck reads nothing and admits what it was given.
+    let everything = Locked::new(&world.root, &[&a]);
+    let nothing = IngestOptions {
+        selections: Some(Arc::new(Selections::default())),
+        ..plain()
+    };
+    for (opts, admitted) in [(&nothing, 0), (&plain(), 1)] {
+        let check = sources
+            .recheck(
+                &BY_NAME,
+                &world.runtime,
+                &world.root,
+                &mut run.store,
+                &candidate,
+                opts,
+                &run.instrument,
+            )
+            .unwrap();
+        assert_eq!(check.files.len(), admitted);
+        assert!(check.excluded_sessions.is_empty() && !check.requires_admission);
+    }
+    drop(everything);
+    drop(locked);
+
+    // `a`'s file now holds another session's content: refused at the
+    // recheck as at the inventory, and left to a full admission.
+    let original = std::fs::read(world.root.join(&a)).unwrap();
+    world.write(
+        &a,
+        &[
+            opening("c", Some("/w/app"), None),
+            message("c", "gamma body"),
+        ],
+    );
+    let locked = Locked::new(&world.root, &[&kid, &b]);
+    let check = sources
+        .recheck(
+            &BY_NAME,
+            &world.runtime,
+            &world.root,
+            &mut run.store,
+            &candidate,
+            &opts,
+            &run.instrument,
+        )
+        .unwrap();
+    drop(locked);
+    assert!(check.files.is_empty());
+    assert!(check.requires_admission);
+    assert!(check.excluded_sessions.contains(&world.id("c")));
+    std::fs::write(world.root.join(&a), original).unwrap();
+
+    // A whole pass less a folder: a source whose content now reports that
+    // folder is withheld at the recheck, with what hangs under it, and only
+    // its own source is read.
+    let mut whole = Run::new();
+    let opts = world.options(source(None, filter(&["/w/moved"], &[])));
+    let (mut report, files) = whole.meta(&world, &BY_NAME, &opts).unwrap();
+    assert_eq!(paths(&files).len(), 3);
+    let candidate = only(&files, &a);
+    world.write(
+        &a,
+        &[
+            opening("a", Some("/w/moved"), None),
+            message("a", "alpha body"),
+        ],
+    );
+    let locked = Locked::new(&world.root, &[&kid, &b]);
+    let before = whole.skimmed();
+    let check = report
+        .admission_sources
+        .recheck(
+            &BY_NAME,
+            &world.runtime,
+            &world.root,
+            &mut whole.store,
+            &candidate,
+            &opts,
+            &whole.instrument,
+        )
+        .unwrap();
+    drop(locked);
+    assert!(check.files.is_empty());
+    assert_eq!(check.excluded_sessions, ids_of(&world, &["a", "kid"]));
+    assert!(!check.requires_admission);
+    assert_eq!(whole.skimmed() - before, 1);
+}
+
 /// Codex's agent, giving two answers Codex's own adapter does not give yet:
 /// whose a rollout is, from its name (`rollout-<time>-<thread>[_<source>]`),
 /// and, when `source_ids`, the source id that name carries.
