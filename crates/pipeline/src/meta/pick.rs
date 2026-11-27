@@ -1,0 +1,841 @@
+//! Which files a pass that opens only chosen sessions reads, decided from
+//! names alone.
+//!
+//! A source that takes in by session or by project is never read whole. The
+//! pick turns its take-in into a list of the inventory's files without
+//! opening one transcript: an adapter says which session a path belongs to
+//! from the path alone ([`AgentAdapter::named_path`]), and, where its folders
+//! carry a working folder's name, which folder a path stands for. The only
+//! files the pick itself opens are the small folder index files an adapter
+//! asks for. A path whose name says nothing is not picked, and so an adapter
+//! that names no path reads nothing: there is no fall back to a whole read.
+//!
+//! What the names said is then checked against what the files hold
+//! ([`super::verify`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::Path;
+
+use rosetta_adapter_support::{AgentAdapter, FolderIndex, NamedPath, ProjectTakeIn};
+use rosetta_capture::ScannedFile;
+use rosetta_core::ids;
+use rosetta_core::rows::RuntimeRow;
+
+use super::bound_db::{self, DbSelection};
+use crate::instrument::{Instrument, Metric};
+use crate::{CwdExclusions, IngestOptions, PipelineError, TakeIn};
+
+/// The most links followed from a session to the session whose tree holds
+/// it, as names teach them. A longer chain, or a cycle, reaches nothing.
+const MAX_ROOT_LINKS: usize = 16;
+
+/// The most bytes of one folder index file that are read.
+const FOLDER_INDEX_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// What one pass picked.
+#[derive(Debug)]
+pub(super) struct Pick {
+    /// The inventory's files the pass reads, in inventory order.
+    pub files: Vec<ScannedFile>,
+    /// Each picked file's name, keyed as the source read from it is rostered
+    /// ([`name_key`]).
+    pub named: BTreeMap<String, NamedPath>,
+    /// Every native id picked: named by the source, found by a database, or
+    /// found under a taken-in project.
+    pub ids: BTreeSet<String>,
+    /// Projects were taken in and could not be applied by name: nothing was
+    /// picked by project.
+    pub project_clause_skipped: bool,
+    /// Session ids of the sessions whose folder, by its name, the source
+    /// leaves out. Nothing of them was picked.
+    pub left_out: BTreeSet<String>,
+    /// The named ids that picked no path and that no database confirmed.
+    pub not_found: BTreeSet<String>,
+    /// The names, for whatever looks at a path after this pass.
+    pub names: PickNames,
+}
+
+/// The names one pass picked by. It travels with the roster's dependency
+/// index, so that a path seen later (a hint, a poll's sighting, a source to
+/// re-read) can be asked about without opening it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PickNames {
+    /// Every native id picked.
+    ids: BTreeSet<String>,
+    /// Of `ids`, those found under a taken-in project and by nothing else.
+    by_project: BTreeSet<String>,
+    /// A session, and the session whose tree holds its paths, as a name said
+    /// it. `None` where two names disagree: such a link leads nowhere.
+    roots: BTreeMap<String, Option<String>>,
+    /// Native ids whose folder, by its name, the source leaves out.
+    left_out: BTreeSet<String>,
+    /// The folders by name, where the project clause was applied by name.
+    folders: Option<Folders>,
+    /// What the databases answered.
+    db: DbSelection,
+}
+
+/// A working folder for each path, by name, and the source's two project
+/// lists it is matched against.
+#[derive(Debug, Clone)]
+struct Folders {
+    index: FolderIndex,
+    taken_in: CwdExclusions,
+    left_out: CwdExclusions,
+}
+
+/// Where a path's folder, by its name, stands in the source's project lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Under a folder the source leaves out.
+    LeftOut,
+    /// Under a taken-in project, and not left out.
+    TakenIn,
+    /// Under neither, or the name does not say.
+    Elsewhere,
+}
+
+impl PickNames {
+    /// Whether these names pick the file at `relative_path`: a path whose
+    /// owner, or its owner's learned root, was picked; a path whose folder,
+    /// by its name, is under a taken-in project; a folder index file; a
+    /// database the pick keeps. Pure: nothing is opened.
+    ///
+    /// A path in a folder the source leaves out is never admitted, and
+    /// neither is one whose name says nothing.
+    pub(crate) fn admits(&self, adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
+        if self.is_index_path(adapter, relative_path)
+            || bound_db::keeps_database(adapter, relative_path, &self.db)
+        {
+            return true;
+        }
+        adapter
+            .named_path(relative_path)
+            .is_some_and(|name| self.picks(adapter, relative_path, &name))
+    }
+
+    /// Every native id the pass picked.
+    pub(crate) fn ids(&self) -> &BTreeSet<String> {
+        &self.ids
+    }
+
+    /// Whether `native` was found under a taken-in project and named by
+    /// nothing else, so that its folder is the only reason it was opened.
+    pub(super) fn by_project_alone(&self, native: &str) -> bool {
+        self.by_project.contains(native)
+    }
+
+    fn is_index_path(&self, adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
+        self.folders.as_ref().is_some_and(|folders| {
+            folders.index.contains_key(relative_path)
+                || adapter
+                    .folder_index_paths(&[relative_path])
+                    .iter()
+                    .any(|path| path == relative_path)
+        })
+    }
+
+    fn place(&self, adapter: &dyn AgentAdapter, relative_path: &str) -> Place {
+        let Some(folders) = &self.folders else {
+            return Place::Elsewhere;
+        };
+        let Some(folder) = adapter.folder_of_path(relative_path, &folders.index) else {
+            return Place::Elsewhere;
+        };
+        if folders.left_out.excludes(&folder) {
+            Place::LeftOut
+        } else if folders.taken_in.excludes(&folder) {
+            Place::TakenIn
+        } else {
+            Place::Elsewhere
+        }
+    }
+
+    fn picks(&self, adapter: &dyn AgentAdapter, relative_path: &str, name: &NamedPath) -> bool {
+        if name.confirm && !self.db.confirmed.contains(&name.owner) {
+            return false;
+        }
+        match self.place(adapter, relative_path) {
+            Place::LeftOut => false,
+            Place::TakenIn => !self.left_out.contains(&name.owner),
+            Place::Elsewhere => self.reaches_a_picked_id(&name.owner),
+        }
+    }
+
+    /// Whether `owner`, or the root its names lead to within
+    /// [`MAX_ROOT_LINKS`] links, was picked. A session whose folder the source
+    /// leaves out ends the walk: nothing is reached through it.
+    fn reaches_a_picked_id(&self, owner: &str) -> bool {
+        let mut current = owner;
+        for _ in 0..=MAX_ROOT_LINKS {
+            if self.left_out.contains(current) {
+                return false;
+            }
+            if self.ids.contains(current) {
+                return true;
+            }
+            match self.roots.get(current) {
+                Some(Some(root)) => current = root,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn learn_root(&mut self, session: &str, owner: &str) {
+        match self.roots.get_mut(session) {
+            None => {
+                self.roots
+                    .insert(session.to_owned(), Some(owner.to_owned()));
+            }
+            Some(root) => {
+                if root.as_deref() != Some(owner) {
+                    *root = None;
+                }
+            }
+        }
+    }
+}
+
+/// The path a source read from `relative_path` is rostered under: its
+/// logical path where the adapter locates transcripts, else the path itself.
+/// A document's members are rostered as `<path>#<native id>`.
+pub(super) fn name_key(adapter: &dyn AgentAdapter, relative_path: &str) -> String {
+    adapter
+        .transcript_location(relative_path)
+        .map_or_else(|| relative_path.to_owned(), |location| location.logical_path)
+}
+
+/// The names of `files`, keyed by [`name_key`].
+pub(super) fn names_of(
+    adapter: &dyn AgentAdapter,
+    files: &[ScannedFile],
+) -> BTreeMap<String, NamedPath> {
+    files
+        .iter()
+        .filter_map(|file| {
+            adapter
+                .named_path(&file.relative_path)
+                .map(|name| (name_key(adapter, &file.relative_path), name))
+        })
+        .collect()
+}
+
+/// Pick, from `inventory`, the files a pass over `take_in` reads. Opens only
+/// what each step names, and no transcript:
+///
+/// 1. the shared databases are asked, in place, which chosen sessions they
+///    hold ([`bound_db::expand`]);
+/// 2. the ids are the named ones and the ones a database found;
+/// 3. where projects are taken in and the agent's folders carry names, the
+///    folder index files are read whole (at most 4 MiB each) and every
+///    session whose folder is under a taken-in project becomes an id, except
+///    under a folder the source leaves out, where nothing is picked at all;
+/// 4. a path is picked when its owner, or the root its owner's names lead to,
+///    is an id.
+///
+/// A project clause that cannot be applied by name is skipped and said in
+/// [`Pick::project_clause_skipped`]; it never widens the pick.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick(
+    adapter: &dyn AgentAdapter,
+    runtime: &RuntimeRow,
+    root: &Path,
+    inventory: &[ScannedFile],
+    truncated: bool,
+    take_in: &TakeIn,
+    opts: &IngestOptions,
+    instrument: &Instrument,
+) -> Result<Pick, PipelineError> {
+    opts.check_cancelled()?;
+    let db = bound_db::expand(adapter, root, inventory, take_in, opts, instrument)?;
+    let named: Vec<Option<NamedPath>> = inventory
+        .iter()
+        .map(|file| adapter.named_path(&file.relative_path))
+        .collect();
+
+    let mut names = PickNames {
+        ids: take_in.sessions.union(&db.sessions).cloned().collect(),
+        db,
+        ..PickNames::default()
+    };
+    for name in named.iter().flatten() {
+        if let Some(session) = &name.session
+            && *session != name.owner
+        {
+            names.learn_root(session, &name.owner);
+        }
+    }
+
+    let mut project_clause_skipped = false;
+    if !take_in.projects.is_empty() {
+        match adapter.project_take_in() {
+            ProjectTakeIn::Names => {
+                match read_folder_index(adapter, root, inventory, truncated, opts, instrument)? {
+                    Some(index) => {
+                        names.folders = Some(Folders {
+                            index,
+                            taken_in: take_in.projects.clone(),
+                            left_out: take_in.excluded_projects.clone(),
+                        });
+                        let mut found = BTreeSet::new();
+                        for (file, name) in inventory.iter().zip(&named) {
+                            let Some(name) = name else {
+                                continue;
+                            };
+                            match names.place(adapter, &file.relative_path) {
+                                Place::LeftOut => {
+                                    names.left_out.insert(name.owner.clone());
+                                }
+                                Place::TakenIn => {
+                                    found.insert(name.owner.clone());
+                                }
+                                Place::Elsewhere => {}
+                            }
+                        }
+                        names.by_project = found.difference(&names.ids).cloned().collect();
+                        names.ids.extend(found);
+                    }
+                    None => project_clause_skipped = true,
+                }
+            }
+            // The databases were asked in step 1.
+            ProjectTakeIn::Columns => project_clause_skipped = names.db.project_unsupported,
+            ProjectTakeIn::None => project_clause_skipped = true,
+        }
+    }
+    // A folder the source leaves out wins over every way of being picked.
+    names.ids.retain(|id| !names.left_out.contains(id));
+    names.by_project.retain(|id| !names.left_out.contains(id));
+
+    let mut files = Vec::new();
+    let mut picked_names = BTreeMap::new();
+    let mut owners = BTreeSet::new();
+    for (file, name) in inventory.iter().zip(named) {
+        if bound_db::keeps_database(adapter, &file.relative_path, &names.db) {
+            files.push(file.clone());
+            continue;
+        }
+        let Some(name) = name else {
+            continue;
+        };
+        if !names.picks(adapter, &file.relative_path, &name) {
+            continue;
+        }
+        files.push(file.clone());
+        owners.insert(name.owner.clone());
+        picked_names.insert(name_key(adapter, &file.relative_path), name);
+    }
+
+    // A named id is found when a path was picked for it, when its folder is
+    // one the source leaves out, or when a database confirmed it.
+    let unseen = |id: &&String| !owners.contains(*id) && !names.left_out.contains(*id);
+    let not_found = take_in
+        .sessions
+        .iter()
+        .filter(|id| !names.db.confirmed.contains(*id))
+        .chain(&names.db.not_found)
+        .filter(unseen)
+        .cloned()
+        .collect();
+
+    Ok(Pick {
+        files,
+        named: picked_names,
+        ids: names.ids.clone(),
+        project_clause_skipped,
+        left_out: names
+            .left_out
+            .iter()
+            .map(|native| ids::session_id(&runtime.id, native))
+            .collect(),
+        not_found,
+        names,
+    })
+}
+
+/// Read whole the folder index files the adapter asks for. `None`: folders
+/// cannot be told by name in this pass, so nothing is picked by project.
+///
+/// That is the answer when the walk was truncated (an index file may be
+/// missing from it, and part of an index could name the wrong folder), when
+/// the adapter asks for a file the walk did not list, and when a file is over
+/// the bound or cannot be read.
+fn read_folder_index(
+    adapter: &dyn AgentAdapter,
+    root: &Path,
+    inventory: &[ScannedFile],
+    truncated: bool,
+    opts: &IngestOptions,
+    instrument: &Instrument,
+) -> Result<Option<FolderIndex>, PipelineError> {
+    if truncated {
+        return Ok(None);
+    }
+    let sizes: BTreeMap<&str, u64> = inventory
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file.size))
+        .collect();
+    let listed: Vec<&str> = inventory
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    let mut index = FolderIndex::new();
+    for path in adapter.folder_index_paths(&listed) {
+        opts.check_cancelled()?;
+        let Some(size) = sizes.get(path.as_str()) else {
+            return Ok(None);
+        };
+        if *size > FOLDER_INDEX_MAX_BYTES {
+            return Ok(None);
+        }
+        let Some(bytes) = instrument.time(Metric::SkimNanos, || {
+            read_whole(&root.join(&path), FOLDER_INDEX_MAX_BYTES)
+        }) else {
+            return Ok(None);
+        };
+        instrument.add(Metric::BytesRead, bytes.len() as u64);
+        index.insert(path, bytes);
+    }
+    Ok(Some(index))
+}
+
+/// A regular file's whole content, or `None` when it is not one, cannot be
+/// read, or holds more than `limit` bytes.
+fn read_whole(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use rosetta_adapter_support::{
+        FileStat, GroundTruthDoc, LineOutcome, NormalizeCtx, SkimResult, StreamDriver,
+    };
+
+    use super::*;
+
+    impl PickNames {
+        /// The folder index files that were read whole.
+        fn index_paths(&self) -> BTreeSet<String> {
+            self.folders
+                .as_ref()
+                .map(|folders| folders.index.keys().cloned().collect())
+                .unwrap_or_default()
+        }
+    }
+
+    /// `s/<dir>/<id>.jsonl` belongs to `<id>`; `s/<dir>/<parent>/<child>.jsonl`
+    /// lies in `<parent>`'s tree and is `<child>`'s own. `<dir>` is a working
+    /// folder with `/` written `+`, unless `folders.json` maps it.
+    struct Named {
+        folders: ProjectTakeIn,
+    }
+
+    impl AgentAdapter for Named {
+        fn kind(&self) -> &'static str {
+            "named"
+        }
+
+        fn layout(&self) -> &GroundTruthDoc {
+            static LAYOUT: OnceLock<GroundTruthDoc> = OnceLock::new();
+            LAYOUT.get_or_init(|| {
+                GroundTruthDoc::parse(r#"{"agent":"named","data_root":"~/.named","streams":[]}"#)
+                    .unwrap()
+            })
+        }
+
+        fn stream_driver(&self, _stream_id: &str) -> Option<StreamDriver> {
+            None
+        }
+
+        fn normalizer_version(&self) -> u32 {
+            1
+        }
+
+        fn skim(&self, _: &str, _: &FileStat, _: &[u8], _: &[u8]) -> SkimResult {
+            SkimResult::default()
+        }
+
+        fn ingest_line(&self, _: &mut NormalizeCtx, _: &str, _: &[u8]) -> LineOutcome {
+            LineOutcome::parsed(Vec::new())
+        }
+
+        fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+            let parts: Vec<&str> = relative_path.split('/').collect();
+            match parts.as_slice() {
+                ["s", _, file] => {
+                    let id = file.strip_suffix(".jsonl")?;
+                    Some(NamedPath {
+                        owner: id.to_owned(),
+                        session: Some(id.to_owned()),
+                        confirm: false,
+                    })
+                }
+                ["s", _, parent, file] => Some(NamedPath {
+                    owner: (*parent).to_owned(),
+                    session: Some(file.strip_suffix(".jsonl")?.to_owned()),
+                    confirm: false,
+                }),
+                ["confirmed", file] => Some(NamedPath {
+                    owner: file.strip_suffix(".jsonl")?.to_owned(),
+                    session: None,
+                    confirm: true,
+                }),
+                _ => None,
+            }
+        }
+
+        fn project_take_in(&self) -> ProjectTakeIn {
+            self.folders
+        }
+
+        fn folder_index_paths(&self, names: &[&str]) -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| **name == "folders.json")
+                .map(|name| (*name).to_owned())
+                .collect()
+        }
+
+        fn folder_of_path(&self, relative_path: &str, index: &FolderIndex) -> Option<String> {
+            let dir = relative_path.strip_prefix("s/")?.split('/').next()?;
+            if let Some(map) = index.get("folders.json") {
+                let map: serde_json::Value = serde_json::from_slice(map).ok()?;
+                if let Some(folder) = map[dir].as_str() {
+                    return Some(folder.to_owned());
+                }
+            }
+            Some(dir.replace('+', "/"))
+        }
+    }
+
+    const BY_NAME: Named = Named {
+        folders: ProjectTakeIn::Names,
+    };
+
+    fn runtime() -> RuntimeRow {
+        RuntimeRow {
+            id: ids::runtime_id("named", "~/.named"),
+            kind: "named".into(),
+            data_root: "~/.named".into(),
+            enabled: false,
+            account: None,
+            config: None,
+            skills: None,
+            versions_seen: None,
+            discovered_at: 0,
+            label: None,
+            provenance: Default::default(),
+        }
+    }
+
+    fn listed(paths: &[&str]) -> Vec<ScannedFile> {
+        paths
+            .iter()
+            .map(|path| ScannedFile {
+                relative_path: (*path).to_owned(),
+                size: 1,
+                modified_ms: 0,
+                class: None,
+            })
+            .collect()
+    }
+
+    fn take_in(sessions: &[&str], projects: &[&str], left_out: &[&str]) -> TakeIn {
+        let folders = |paths: &[&str]| {
+            CwdExclusions::new(paths.iter().map(|path| (*path).to_owned())).unwrap()
+        };
+        TakeIn {
+            sessions: sessions.iter().map(|id| (*id).to_owned()).collect(),
+            projects: folders(projects),
+            excluded_projects: folders(left_out),
+        }
+    }
+
+    /// The pick of `take_in` over `paths` in an empty root: nothing on disk is
+    /// needed unless an index file is listed.
+    fn picked(adapter: &Named, root: &Path, paths: &[&str], take_in: &TakeIn) -> Pick {
+        pick(
+            adapter,
+            &runtime(),
+            root,
+            &listed(paths),
+            false,
+            take_in,
+            &IngestOptions::default(),
+            &Instrument::new(),
+        )
+        .unwrap()
+    }
+
+    fn paths(pick: &Pick) -> Vec<&str> {
+        pick.files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect()
+    }
+
+    fn strings(values: &[&str]) -> BTreeSet<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_named_session_picks_its_own_paths_and_nothing_else() {
+        let root = tempfile::tempdir().unwrap();
+        let all = ["s/+w+a/a.jsonl", "s/+w+a/b.jsonl", "s/+w+b/c.jsonl", "notes.txt"];
+        let pick = picked(&BY_NAME, root.path(), &all, &take_in(&["a", "zz"], &[], &[]));
+        assert_eq!(paths(&pick), ["s/+w+a/a.jsonl"]);
+        assert_eq!(pick.ids, strings(&["a", "zz"]));
+        assert_eq!(pick.not_found, strings(&["zz"]));
+        assert!(!pick.project_clause_skipped);
+        assert!(pick.names.index_paths().is_empty());
+        assert_eq!(pick.named["s/+w+a/a.jsonl"].owner, "a");
+        // An empty take-in picks nothing.
+        let nothing = picked(&BY_NAME, root.path(), &all, &take_in(&[], &[], &[]));
+        assert!(nothing.files.is_empty() && nothing.ids.is_empty());
+    }
+
+    #[test]
+    fn a_child_is_picked_through_the_root_its_name_gives() {
+        let root = tempfile::tempdir().unwrap();
+        let all = [
+            "s/+w/root.jsonl",
+            "s/+w/root/child.jsonl",
+            "s/+w/child/grandchild.jsonl",
+            "s/+w/other.jsonl",
+            "s/+w/other/stray.jsonl",
+        ];
+        let pick = picked(&BY_NAME, root.path(), &all, &take_in(&["root"], &[], &[]));
+        assert_eq!(
+            paths(&pick),
+            ["s/+w/root.jsonl", "s/+w/root/child.jsonl", "s/+w/child/grandchild.jsonl"]
+        );
+        // Naming a child picks its own paths; its root's paths stay closed.
+        let child = picked(&BY_NAME, root.path(), &all, &take_in(&["child"], &[], &[]));
+        assert_eq!(paths(&child), ["s/+w/child/grandchild.jsonl"]);
+    }
+
+    #[test]
+    fn a_learned_root_is_followed_sixteen_links_and_a_cycle_ends() {
+        let mut names = PickNames {
+            ids: strings(&["n0"]),
+            ..PickNames::default()
+        };
+        for link in 0..40 {
+            names.learn_root(&format!("n{}", link + 1), &format!("n{link}"));
+        }
+        assert!(names.reaches_a_picked_id("n0"));
+        assert!(names.reaches_a_picked_id("n16"), "sixteen links are followed");
+        assert!(!names.reaches_a_picked_id("n17"), "the seventeenth is not");
+        assert!(!names.reaches_a_picked_id("n40"));
+
+        names.learn_root("x", "y");
+        names.learn_root("y", "x");
+        assert!(!names.reaches_a_picked_id("x"), "a cycle ends");
+        assert!(!names.reaches_a_picked_id("y"));
+        assert!(!names.reaches_a_picked_id("nobody"));
+
+        // Two names that disagree about a session's root lead nowhere.
+        names.learn_root("twice", "n0");
+        assert!(names.reaches_a_picked_id("twice"));
+        names.learn_root("twice", "n0");
+        assert!(names.reaches_a_picked_id("twice"));
+        names.learn_root("twice", "elsewhere");
+        assert!(!names.reaches_a_picked_id("twice"));
+        names.learn_root("twice", "n0");
+        assert!(!names.reaches_a_picked_id("twice"), "and stay so");
+    }
+
+    #[test]
+    fn a_project_picks_by_folder_name_on_component_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let all = [
+            "s/+w+a/a.jsonl",
+            "s/+w+a+sub/b.jsonl",
+            "s/+w+a-b/c.jsonl",
+            "s/relative/d.jsonl",
+        ];
+        let pick = picked(&BY_NAME, root.path(), &all, &take_in(&[], &["/w/a"], &[]));
+        assert_eq!(paths(&pick), ["s/+w+a/a.jsonl", "s/+w+a+sub/b.jsonl"]);
+        assert_eq!(pick.ids, strings(&["a", "b"]));
+        assert!(pick.names.by_project_alone("a"));
+        assert!(!pick.project_clause_skipped);
+        // Named as well as found by project: not by project alone.
+        let both = picked(&BY_NAME, root.path(), &all, &take_in(&["a"], &["/w/a"], &[]));
+        assert!(!both.names.by_project_alone("a"));
+        assert!(both.names.by_project_alone("b"));
+    }
+
+    #[test]
+    fn a_left_out_folder_inside_a_taken_in_one_is_never_picked() {
+        let root = tempfile::tempdir().unwrap();
+        let all = [
+            "s/+w+open/kept.jsonl",
+            "s/+w+secret/hidden.jsonl",
+            "s/+w+secret/hidden/child.jsonl",
+            "s/+w+secret/named.jsonl",
+        ];
+        let pick = picked(
+            &BY_NAME,
+            root.path(),
+            &all,
+            &take_in(&["named"], &["/w"], &["/w/secret"]),
+        );
+        assert_eq!(paths(&pick), ["s/+w+open/kept.jsonl"]);
+        assert_eq!(pick.ids, strings(&["kept"]));
+        let runtime = runtime();
+        let left_out: BTreeSet<String> = ["hidden", "named"]
+            .iter()
+            .map(|native| ids::session_id(&runtime.id, native))
+            .collect();
+        assert_eq!(pick.left_out, left_out);
+        // Found, and left out: not "not found".
+        assert!(pick.not_found.is_empty());
+        for path in &all[1..] {
+            assert!(!pick.names.admits(&BY_NAME, path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_project_clause_that_names_cannot_apply_is_skipped_never_widened() {
+        let root = tempfile::tempdir().unwrap();
+        let all = ["s/+w+a/a.jsonl", "s/+w+a/b.jsonl"];
+        let take = take_in(&["a"], &["/w/a"], &[]);
+        for folders in [ProjectTakeIn::None, ProjectTakeIn::Columns] {
+            let pick = picked(&Named { folders }, root.path(), &all, &take);
+            assert_eq!(paths(&pick), ["s/+w+a/a.jsonl"], "{folders:?}");
+            // A column reader that found nothing has still applied the clause.
+            assert_eq!(
+                pick.project_clause_skipped,
+                folders == ProjectTakeIn::None,
+                "{folders:?}"
+            );
+        }
+        // A truncated walk may have lost an index file.
+        let truncated = pick(
+            &BY_NAME,
+            &runtime(),
+            root.path(),
+            &listed(&all),
+            true,
+            &take,
+            &IngestOptions::default(),
+            &Instrument::new(),
+        )
+        .unwrap();
+        assert_eq!(paths(&truncated), ["s/+w+a/a.jsonl"]);
+        assert!(truncated.project_clause_skipped);
+        // No project taken in: nothing to skip.
+        let sessions_only = picked(&BY_NAME, root.path(), &all, &take_in(&["a"], &[], &[]));
+        assert!(!sessions_only.project_clause_skipped);
+    }
+
+    #[test]
+    fn a_folder_index_is_read_whole_within_its_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let index = root.path().join("folders.json");
+        std::fs::write(&index, br#"{"x1":"/w/a","x2":"/w/b"}"#).unwrap();
+        let mut inventory = listed(&["folders.json", "s/x1/a.jsonl", "s/x2/b.jsonl"]);
+        inventory[0].size = std::fs::metadata(&index).unwrap().len();
+        let take = take_in(&[], &["/w/a"], &[]);
+        let run = |inventory: &[ScannedFile]| {
+            pick(
+                &BY_NAME,
+                &runtime(),
+                root.path(),
+                inventory,
+                false,
+                &take,
+                &IngestOptions::default(),
+                &Instrument::new(),
+            )
+            .unwrap()
+        };
+        let pick = run(&inventory);
+        assert_eq!(paths(&pick), ["s/x1/a.jsonl"]);
+        assert_eq!(pick.names.index_paths(), strings(&["folders.json"]));
+        assert!(pick.names.admits(&BY_NAME, "folders.json"));
+        assert!(!pick.project_clause_skipped);
+
+        // Over the bound by its listed size: not opened.
+        let mut large = inventory.clone();
+        large[0].size = FOLDER_INDEX_MAX_BYTES + 1;
+        let skipped = run(&large);
+        assert!(skipped.files.is_empty() && skipped.project_clause_skipped);
+        assert!(skipped.names.index_paths().is_empty());
+
+        // Grown past the bound since the walk: read no further than the bound.
+        std::fs::write(&index, vec![b' '; FOLDER_INDEX_MAX_BYTES as usize + 1]).unwrap();
+        assert!(run(&inventory).project_clause_skipped);
+
+        // Gone since the walk.
+        std::fs::remove_file(&index).unwrap();
+        let gone = run(&inventory);
+        assert!(gone.files.is_empty() && gone.project_clause_skipped);
+    }
+
+    #[test]
+    fn a_path_that_needs_a_database_is_not_picked_without_one() {
+        let root = tempfile::tempdir().unwrap();
+        let pick = picked(
+            &BY_NAME,
+            root.path(),
+            &["confirmed/a.jsonl", "agent.db"],
+            &take_in(&["a"], &[], &[]),
+        );
+        assert!(pick.files.is_empty());
+        assert_eq!(pick.not_found, strings(&["a"]));
+        assert!(!pick.names.admits(&BY_NAME, "confirmed/a.jsonl"));
+        assert!(!pick.names.admits(&BY_NAME, "agent.db"));
+    }
+
+    #[test]
+    fn names_admit_what_the_pick_would_pick() {
+        let root = tempfile::tempdir().unwrap();
+        let all = ["s/+w+a/a.jsonl", "s/+w+a/a/child.jsonl", "s/+w+b/b.jsonl"];
+        let by_session = picked(&BY_NAME, root.path(), &all, &take_in(&["a"], &[], &[]));
+        let names = &by_session.names;
+        assert_eq!(names.ids(), &strings(&["a"]));
+        // The picked session's paths, the ones listed and one that is new.
+        assert!(names.admits(&BY_NAME, "s/+w+a/a.jsonl"));
+        assert!(names.admits(&BY_NAME, "s/+w+moved/a.jsonl"));
+        assert!(names.admits(&BY_NAME, "s/+w+a/a/later.jsonl"));
+        // A learned child's own paths.
+        assert!(names.admits(&BY_NAME, "s/+w+a/child/grandchild.jsonl"));
+        // Another session, a path with no name, an index file nobody read.
+        assert!(!names.admits(&BY_NAME, "s/+w+b/b.jsonl"));
+        assert!(!names.admits(&BY_NAME, "s/+w+a/new.jsonl"));
+        assert!(!names.admits(&BY_NAME, "notes.txt"));
+        assert!(!names.admits(&BY_NAME, "folders.json"));
+
+        // By project, a session that appears later under the folder is admitted,
+        // and so is the index file.
+        let by_project = picked(&BY_NAME, root.path(), &all, &take_in(&[], &["/w/a"], &[]));
+        let names = &by_project.names;
+        assert!(names.admits(&BY_NAME, "s/+w+a/new.jsonl"));
+        assert!(names.admits(&BY_NAME, "folders.json"));
+        assert!(!names.admits(&BY_NAME, "s/+w+b/new.jsonl"));
+        // Nothing picked admits nothing.
+        assert!(!PickNames::default().admits(&BY_NAME, "s/+w+a/a.jsonl"));
+    }
+
+    #[test]
+    fn a_source_is_rostered_under_its_logical_path() {
+        assert_eq!(name_key(&BY_NAME, "s/+w/a.jsonl"), "s/+w/a.jsonl");
+        let names = names_of(&BY_NAME, &listed(&["s/+w/a.jsonl", "notes.txt"]));
+        assert_eq!(names.len(), 1);
+        assert_eq!(names["s/+w/a.jsonl"].session.as_deref(), Some("a"));
+    }
+}

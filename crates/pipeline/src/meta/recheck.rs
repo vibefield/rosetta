@@ -10,6 +10,7 @@ use rosetta_capture::ScannedFile;
 use rosetta_core::rows::RuntimeRow;
 use rosetta_store::{Store, queries};
 
+use super::pick::PickNames;
 use super::{CwdAdmission, MetaOutput, MetaReport, SessionFile, exclusions, inventory};
 use crate::{IngestOptions, Instrument, PipelineError};
 
@@ -18,6 +19,9 @@ pub struct AdmissionSources {
     complete: bool,
     sources: BTreeMap<String, BTreeMap<String, ScannedFile>>,
     parents: BTreeMap<String, BTreeSet<String>>,
+    /// The names the inventory picked by, when it opened only chosen
+    /// sessions; `None` when it read its whole root.
+    pick: Option<PickNames>,
 }
 
 pub struct AdmissionCheck {
@@ -37,6 +41,18 @@ impl AdmissionSources {
 
     pub(crate) fn is_complete(&self) -> bool {
         self.complete
+    }
+
+    pub(super) fn picked_by(&mut self, names: PickNames) {
+        self.pick = Some(names);
+    }
+
+    /// The names the inventory picked by, for a path seen after it: `Some`
+    /// when the inventory opened only chosen sessions (or nothing at all),
+    /// so that a path its names do not admit must not be opened either.
+    /// `None`: the inventory read its whole root, and names decide nothing.
+    pub(crate) fn pick_names(&self) -> Option<&PickNames> {
+        self.pick.as_ref()
     }
 
     pub(crate) fn observe_sources(&mut self, files: &[SessionFile]) {

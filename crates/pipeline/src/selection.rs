@@ -139,7 +139,8 @@ impl EffectiveSelection {
     /// What a pass may OPEN. `None` for a whole pass
     /// ([`EffectiveSelection::whole_pass`]). Otherwise `include`'s lists,
     /// with the sessions this source leaves out by id removed; the projects
-    /// stay as taken in.
+    /// stay as taken in, and the folders this source leaves out ride beside
+    /// them, so that no folder under one is opened where its name says so.
     ///
     /// This is a list of what may be opened, not a verdict on belonging.
     /// Where the agent cannot name a folder's sessions without opening
@@ -158,6 +159,7 @@ impl EffectiveSelection {
                 .cloned()
                 .collect(),
             projects: include.projects.clone(),
+            excluded_projects: self.own.exclude.projects.clone(),
         })
     }
 }
@@ -169,6 +171,9 @@ impl EffectiveSelection {
 pub struct TakeIn {
     pub sessions: BTreeSet<String>,
     pub projects: CwdExclusions,
+    /// The source's own left-out folders. A session whose folder is known
+    /// before it is opened, and lies under one of these, is never opened.
+    pub excluded_projects: CwdExclusions,
 }
 
 /// One engine's selections, by runtime id. A runtime absent from the map
@@ -434,7 +439,7 @@ mod tests {
 
     #[test]
     fn rule1_shadows_subtract() {
-        // An earlier store takes in session "a" and every session under /w/app.
+        // An earlier store takes in session "d" and every session under /w/app.
         let earlier = source(Some(set(&["/w/app"], &["d"])), FilterSet::default());
         let whole = EffectiveSelection {
             own: SourceFilters::default(),
@@ -508,6 +513,8 @@ mod tests {
             take_in.projects.roots().collect::<Vec<_>>(),
             ["/w/app", "/w/other"]
         );
+        // The left-out folders ride beside what is taken in.
+        assert_eq!(take_in.excluded_projects, folders(&["/w/app/sub"]));
 
         // Shadows do not narrow what may be opened; `selects` subtracts them.
         let shadowed = EffectiveSelection {
@@ -522,6 +529,7 @@ mod tests {
         let take_in = empty.take_in().expect("a selected pass");
         assert!(take_in.sessions.is_empty());
         assert!(take_in.projects.is_empty());
+        assert!(take_in.excluded_projects.is_empty());
     }
 
     #[test]

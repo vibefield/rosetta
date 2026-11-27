@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use rosetta_adapter_support::{
     AgentAdapter, FileDiscipline, FileFormat, ProjectHint, SkimResult, StreamDriver, StreamSpec,
@@ -16,11 +17,13 @@ use rosetta_core::{IngestOp, ids};
 use rosetta_store::{ApplyStats, Batch, Store};
 
 use crate::instrument::{Instrument, Metric};
-use crate::{IngestOptions, PipelineError};
+use crate::{EffectiveSelection, IngestOptions, PipelineError, SelectionFor, TakeIn};
 
+mod bound_db;
 mod exclusions;
 use exclusions::CwdAdmission;
 mod inventory;
+mod pick;
 mod recheck;
 mod transcripts;
 pub use recheck::{AdmissionCheck, AdmissionSources};
@@ -97,6 +100,78 @@ pub struct MetaReport {
     /// disk-cold policy checks must still consult a retired sibling's cwd.
     pub admission_sources: AdmissionSources,
     pub stats: ApplyStats,
+    /// Files a pass picked by name whose content named another session, or
+    /// a working folder outside the projects they were picked for. Nothing
+    /// of the session such a file named was kept.
+    pub files_mismatched: usize,
+    /// Native ids the runtime's source takes in by session for which the
+    /// pass picked no path, and which no database confirmed.
+    pub sessions_not_found: usize,
+    /// The source takes in by project, and this pass could not tell a
+    /// folder's sessions by name: nothing was picked by project.
+    pub project_clause_skipped: bool,
+    /// Every ROOT session the pass kept under a selection, native id to
+    /// session id: the root of each session it kept. Empty in a pass with
+    /// no selection.
+    pub selected: BTreeMap<String, String>,
+}
+
+impl MetaReport {
+    /// What a pass under a selection has to say of `name`'s runtime, one
+    /// sentence each, for whoever prints the runtime's lines. Empty when
+    /// every picked file matched its name and no project clause was skipped.
+    pub fn selection_notes(&self, name: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.files_mismatched > 0 {
+            notes.push(format!(
+                "{name}: {} files picked by name did not match their content; not read",
+                self.files_mismatched
+            ));
+        }
+        if self.project_clause_skipped {
+            notes.push(format!(
+                "{name}: folders are not named by this agent; a take-in by project applies \
+                 only while its whole folder is read; sessions only"
+            ));
+        }
+        notes
+    }
+
+    /// The sentence for a runtime that has no selection, and so reads
+    /// nothing ([`crate::SelectionFor::Nothing`]).
+    pub fn no_selection_note(name: &str) -> String {
+        format!("{name}: no selection for this runtime; nothing read")
+    }
+}
+
+/// How one pass reads its runtime: [`IngestOptions::selection`]'s answer,
+/// with what a pass that opens only chosen sessions may open.
+pub(crate) enum Pass {
+    /// No selection applies: the pass every runtime had before selections.
+    Plain,
+    /// Read every source, then keep what the selection selects.
+    Whole(Arc<EffectiveSelection>),
+    /// Pick by name, read only what was picked, then keep what the
+    /// selection selects.
+    Selected(Arc<EffectiveSelection>, TakeIn),
+    /// Open nothing.
+    Nothing,
+}
+
+impl Pass {
+    pub(crate) fn of(opts: &IngestOptions, runtime_id: &str) -> Self {
+        match opts.selection(runtime_id) {
+            SelectionFor::Plain => Self::Plain,
+            SelectionFor::Whole(selection) => Self::Whole(selection),
+            // A selection that opens only chosen sessions names what it may
+            // open. One that does not opens nothing.
+            SelectionFor::Selected(selection) => match selection.take_in() {
+                Some(take_in) => Self::Selected(selection, take_in),
+                None => Self::Nothing,
+            },
+            SelectionFor::Nothing => Self::Nothing,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -112,6 +187,9 @@ struct MetaOutput {
     /// Keep skim ops attached to their source session until policy settles.
     ops: Vec<(Option<String>, IngestOp)>,
     admission: CwdAdmission,
+    /// The native ids a pass that opens only chosen sessions picked, set
+    /// before any source is read. `None` in every other pass.
+    take_in: Option<BTreeSet<String>>,
 }
 
 pub fn meta_ingest(
@@ -171,6 +249,12 @@ pub fn meta_ingest_into(
 /// Sources are read on a bounded pool (see `skim`); everything that merges
 /// their facts — sessions, projects, counters, databases — runs in inventory
 /// order, so the batch and its ledger frame match a serial skim exactly.
+///
+/// What is read is the runtime's selection ([`IngestOptions::selection`]).
+/// With none, every claimed file, as always. A source that takes in by
+/// session or by project has its files picked by name first (see `pick`),
+/// and nothing else under the root is opened. A runtime with no selection
+/// opens nothing, and yields what an empty inventory yields.
 ///
 /// A stop (`IngestOptions::cancel`) ends the pass between two sources with
 /// [`PipelineError::Cancelled`], before anything is journaled or applied: a
@@ -277,10 +361,13 @@ pub(crate) fn plan_inventory(
         ..MetaOutput::default()
     };
     report.walk_truncated = walk_truncated;
+    let pass = Pass::of(opts, &runtime.id);
 
     let mut seen = BTreeSet::new();
     let inventory: Vec<_> = inventory
         .iter()
+        // A runtime with no selection reads as an empty root does.
+        .filter(|_| !matches!(pass, Pass::Nothing))
         .filter(|file| {
             let key = adapter
                 .transcript_location(&file.relative_path)
@@ -289,11 +376,33 @@ pub(crate) fn plan_inventory(
         })
         .cloned()
         .collect();
+    // A source that takes in by session or by project is never read whole:
+    // its files are picked by their names, and only those are opened.
+    let picked = match &pass {
+        Pass::Selected(_, take_in) => {
+            let picked = pick::pick(
+                adapter,
+                runtime,
+                root,
+                &inventory,
+                walk_truncated,
+                take_in,
+                opts,
+                instrument,
+            )?;
+            output.take_in = Some(picked.ids.clone());
+            report.project_clause_skipped = picked.project_clause_skipped;
+            report.sessions_not_found = picked.not_found.len();
+            Some(picked)
+        }
+        Pass::Plain | Pass::Whole(_) | Pass::Nothing => None,
+    };
+    let reading = picked.as_ref().map_or(&inventory, |picked| &picked.files);
     inventory::read_inventory(
         adapter,
         runtime,
         root,
-        &inventory,
+        reading,
         opts,
         instrument,
         threads,
@@ -306,7 +415,7 @@ pub(crate) fn plan_inventory(
         runtime,
         root,
         store,
-        &inventory,
+        reading,
         opts,
         &mut report,
         &mut output,
@@ -326,6 +435,16 @@ pub(crate) fn plan_inventory(
     }
     report.excluded_sessions = admission.filter(&mut output, store)?;
     report.admission_sources.observe_parents(&admission);
+    match (picked, &pass) {
+        (Some(picked), _) => {
+            // A session whose folder, by its name, the source leaves out was
+            // never opened. It is withheld like any other.
+            report.excluded_sessions.extend(picked.left_out);
+            report.admission_sources.picked_by(picked.names);
+        }
+        (None, Pass::Nothing) => report.admission_sources.picked_by(pick::PickNames::default()),
+        (None, _) => {}
+    }
     report.admission_sources.finish_inventory();
     settle_projects(&mut output);
 
