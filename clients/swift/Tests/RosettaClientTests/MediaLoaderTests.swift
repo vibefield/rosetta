@@ -287,6 +287,33 @@ extension ClientTests {
       }
     }
 
+    @Test("a daemon that answers a ranged ask whole fails the first frame with the client's own refusal")
+    func firstFrameOfAWholeAnswer() async throws {
+      let fixture = try FixtureVideo.bytes()
+      StubHTTP.answer = { _ in StubHTTP.bytes(fixture, contentType: "video/mp4") }
+      await #expect(
+        throws: RosettaError.request(status: 200, code: nil, message: "\(Self.name) does not serve byte ranges")
+      ) {
+        _ = try await client().firstFrame(try Self.fixture(), maximumSize: CGSize(width: 64, height: 64))
+      }
+      #expect(ranges.first == "bytes=0-1")
+    }
+
+    @Test("an expired grant and no renewal fail the first frame with the client's expired refusal")
+    func firstFrameExpired() async throws {
+      StubHTTP.answer = { _ in StubHTTP.json(401, .object([:]), headers: ["x-rosetta-auth": "expired"]) }
+      do {
+        _ = try await client().firstFrame(try Self.fixture(), maximumSize: CGSize(width: 64, height: 64))
+        Issue.record("an image came back from an expired grant")
+      } catch {
+        guard case .unauthorized(.some(.expired), _)? = error as? RosettaError else {
+          Issue.record("not the client's expired refusal: \(error)")
+          return
+        }
+      }
+      #expect(StubHTTP.requests.withLock { $0.count } >= 1)
+    }
+
     @Test("a 64 MiB video's first frame reads under 1 MiB")
     func firstFrameOfALargeMember() async throws {
       let total = 64 << 20
