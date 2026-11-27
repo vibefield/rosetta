@@ -43,9 +43,16 @@ function eventAt(row: TimelineEntry): number | null {
   return row.body.type === "collaboration" ? collaborationStamp(row).at : row.at;
 }
 
+/** A missing stretch with no drawn row after it: its rows' count, and the first
+ * row past the stretch (the block's key and time). */
+export interface TrailingGap {
+  readonly count: number;
+  readonly row: TimelineEntry;
+}
+
 /** Tool lines must already have been cut at these boundaries before coalescing. */
 export function activityCuts(rows: readonly TimelineEntry[], watermark: number | null, displayedRows: readonly TimelineEntry[] = rows): {
-  gaps: Map<string, number>; watermarkId: string | null; cutBefore: Set<string>;
+  gaps: Map<string, number>; watermarkId: string | null; cutBefore: Set<string>; trailingGap: TrailingGap | null;
 } {
   const gaps = new Map<string, number>();
   const previous = new Map<string, number>();
@@ -59,8 +66,12 @@ export function activityCuts(rows: readonly TimelineEntry[], watermark: number |
   // A delivery copy may be removed by ownership reconciliation, and a turn that
   // finished is drawn as nothing (`drawsNoMarker`). Keep the paging boundary and
   // the live line of either before the next drawn source event, never discard them.
+  // A gap with no drawn row after it trails the document (`activityPlan` draws it
+  // after the last turn); the live line waits for the next drawn row to arrive.
   const displayed = displayedRows === rows ? null : new Set(displayedRows.map(row => row.timeline_id));
   let next: string | null = null;
+  let trailingCount = 0;
+  let trailingRow: TimelineEntry | null = null;
   // i walks rows from its last index down to 0.
   const rowAt = (index: number): TimelineEntry => rows[index]!;
   for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -71,21 +82,26 @@ export function activityCuts(rows: readonly TimelineEntry[], watermark: number |
     if (gap !== undefined) {
       gaps.delete(id);
       if (next !== null) gaps.set(next, (gaps.get(next) ?? 0) + gap);
+      else { trailingCount += gap; trailingRow = row; }
     }
     if (watermarkId === id) watermarkId = next;
   }
-  return { gaps, watermarkId, cutBefore: new Set([...gaps.keys(), ...(watermarkId === null ? [] : [watermarkId])]) };
+  return {
+    gaps, watermarkId, trailingGap: trailingRow === null ? null : { count: trailingCount, row: trailingRow },
+    cutBefore: new Set([...gaps.keys(), ...(watermarkId === null ? [] : [watermarkId])]),
+  };
 }
 
 export function activityPlan(plan: readonly PlannedSitting[], options: {
   readonly gaps: ReadonlyMap<string, number>;
   readonly watermarkId: string | null;
   readonly partial: boolean;
+  readonly trailingGap?: TrailingGap | null;
 }): ReadingSitting[] {
   const headed = new Set<string>();
   let firstContent = true;
   const bounded = new Set<string>();
-  return plan.map(({ sitting, parts }) => {
+  return plan.map(({ sitting, parts }, index) => {
     const blocks: ReadingBlock[] = [];
     let items: ActivityItem[] = [];
     let partial = false;
@@ -170,6 +186,11 @@ export function activityPlan(plan: readonly PlannedSitting[], options: {
       }
     }
     flush();
+    // A stretch missing after the last drawn row is still said, once, at the end.
+    const trailing = options.trailingGap ?? null;
+    if (trailing !== null && index === plan.length - 1) {
+      blocks.push({ kind: "gap", key: `gap:${activityRowKey(trailing.row)}`, count: trailing.count, at: eventAt(trailing.row) });
+    }
     return { sitting, blocks };
   });
 }
