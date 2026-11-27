@@ -1616,6 +1616,11 @@ fn case_08_a_recheck_under_a_selection_rereads_only_its_own_source() {
             .collect()
     };
 
+    // `b`'s source as a whole read rosters it, taken while it can be read.
+    let (_, every) = Run::new().meta(&world, &BY_NAME, &plain()).unwrap();
+    let b_source = only(&every, &b);
+    assert_eq!(b_source.len(), 1);
+
     // A pass that takes in `a` by id.
     let mut run = Run::new();
     let opts = world.options(taking_in(&[], &["a"]));
@@ -1642,6 +1647,26 @@ fn case_08_a_recheck_under_a_selection_rereads_only_its_own_source() {
     assert!(check.excluded_sessions.is_empty());
     assert!(!check.requires_admission);
     assert_eq!(run.skimmed() - before, 1);
+
+    // A source the names never picked, handed to the recheck (as a sighting
+    // hands one in), is not read: nothing is admitted, withheld or left to
+    // a full admission.
+    let before = run.skimmed();
+    let check = sources
+        .recheck(
+            &BY_NAME,
+            &world.runtime,
+            &world.root,
+            &mut run.store,
+            &b_source,
+            &opts,
+            &run.instrument,
+        )
+        .unwrap();
+    assert!(check.files.is_empty());
+    assert!(check.excluded_sessions.is_empty());
+    assert!(!check.requires_admission);
+    assert_eq!(run.skimmed(), before);
 
     // A runtime with no selection admits nothing at a recheck, and reads
     // nothing to say so. With no selection and no folder policy at all, a
