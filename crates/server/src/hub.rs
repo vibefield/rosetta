@@ -257,8 +257,15 @@ impl Hub {
         self.warm_store(HOME_STORE, conn)
     }
 
-    /// [`Hub::warm`] for one store's partition. Publishes nothing; a session
-    /// whose owner moves still resyncs its readers.
+    /// [`Hub::warm`] for one store's partition. While that partition is the
+    /// hub's only one, it is today's warm and publishes nothing: it is meant
+    /// for a store warmed before the transport binds. Beside other partitions
+    /// the store joins a merged view that may already be read, so the rows it
+    /// brings in are published as [`Hub::rewarm_store`] publishes them. A
+    /// session whose owner moves resyncs its readers either way. A store that
+    /// starts while the daemon serves, alone or not, calls
+    /// [`Hub::rewarm_store`] (after [`Hub::set_hide_pending_store`] for a
+    /// fresh build). Returns the rows loaded into the partition.
     pub fn warm_store(&self, name: &str, conn: &Connection) -> Result<usize, StoreError> {
         let mut state = self.state.lock().expect("hub state poisoned");
         let state = &mut *state;
@@ -268,9 +275,14 @@ impl Hub {
         let fold = state
             .merged
             .fold(&state.partitions, events, &Dropped::default());
-        let now = state.clock;
-        let resyncs = renew_moved(state, &fold.moved, now);
-        state.totals.resyncs += resyncs;
+        if state.partitions.len() > 1 {
+            prune_closed(state);
+            self.publish_fold(state, fold);
+        } else {
+            let now = state.clock;
+            let resyncs = renew_moved(state, &fold.moved, now);
+            state.totals.resyncs += resyncs;
+        }
         Ok(loaded)
     }
 
