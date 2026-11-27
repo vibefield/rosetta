@@ -82,22 +82,24 @@ test("a turn with no time takes the time of the turn before it; a first turn wit
   ] }], { items })), ["b:s", "d:s:a", "t:s:a", "d:s:b", "t:s:b", "t:s:c", "i:late", "d:s:d", "t:s:d"]);
 });
 
-test("a host's items stand by time: after the last turn at or before them, ties in the host's order", () => {
+test("a host's items stand by time: after the last turn at or before them, a tie in the host's order", () => {
   const sessions = [
     { sessionId: "s1", turns: [{ key: "a", first_at: T0 }, { key: "b", first_at: T0 + 10 * MINUTE }] },
     { sessionId: "s2", turns: [{ key: "c", first_at: T0 + 20 * MINUTE }] },
   ];
   const items = [
     { key: "second", at: T0 + 12 * MINUTE, side: "agent" },
-    { key: "first", at: T0 + 10 * MINUTE, side: "person" },     // the same row as `second`, given after it
-    { key: "same", at: T0 + 12 * MINUTE, side: "none" },
+    { key: "first", at: T0 + 10 * MINUTE, side: "person" },     // after the same row as `second`, earlier, given later
+    { key: "same", at: T0 + 12 * MINUTE, side: "none" },        // `second`'s time: the host's order
     { key: "early", at: T0 - MINUTE, side: "agent" },
     { key: "last", at: T0 + 30 * MINUTE, side: "agent" },
   ];
   const rows = rowsOf(sessions, { items, tail: true });
   assert.deepEqual(keys(rows), [
-    "b:s1", "i:early", "d:s1:a", "t:s1:a", "t:s1:b", "i:second", "i:first", "i:same", "b:s2", "t:s2:c", "i:last", "tail",
+    "b:s1", "i:early", "d:s1:a", "t:s1:a", "t:s1:b", "i:first", "i:second", "i:same", "b:s2", "t:s2:c", "i:last", "tail",
   ]);
+  assert.deepEqual(keys(rowsOf(sessions, { items: [items[2], items[0]] })).filter((key) => key.startsWith("i:")),
+    ["i:same", "i:second"], "two items of one time keep the host's order");
   assert.deepEqual(rows[1], { kind: "item", key: "i:early", itemKey: "early" });
   assert.deepEqual(rows.at(-1), { kind: "tail", key: "tail" });
   // An item at exactly a turn's time stands after that turn.

@@ -39,7 +39,8 @@ export interface ConversationRowsInput {
  * - A host's item stands after the last turn of the chain whose time is at or
  *   before the item's `at`. An item earlier than every turn (or when no turn
  *   has a time) stands after the first boundary; with no session at all, at
- *   the top. Items that stand after the same row keep the host's order.
+ *   the top. Items that stand after the same row are in time order, and items
+ *   of the same time keep the host's order.
  * - The tail, when asked, is last.
  */
 export function conversationRowsOf(input: ConversationRowsInput): readonly ConversationRowRef[] {
@@ -83,6 +84,8 @@ export function conversationRowsOf(input: ConversationRowsInput): readonly Conve
  * every turn, slot i + 1 after the chain's i-th turn. The last turn at or
  * before an item is found by halving over the turns' suffix minimum, which is
  * never decreasing, so the answer holds whether or not the times are in order.
+ * The items are taken in time order (a stable sort: the same time keeps the
+ * host's order), so each slot is in time order too.
  */
 function itemsByTurn(
   turns: readonly { at: number | null }[],
@@ -97,7 +100,7 @@ function itemsByTurn(
     if (at !== null && at < least) least = at;
     suffixMin[i] = least;
   }
-  for (const item of items) {
+  for (const item of [...items].sort((a, b) => a.at - b.at)) {
     // The largest i whose suffix minimum is at or before the item: that turn's
     // own time is, and no later turn's is.
     let low = 0;
