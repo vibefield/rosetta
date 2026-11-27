@@ -43,7 +43,7 @@ pub use health::{
     RuntimeTick,
 };
 pub use http::{AppState, ExportRoot, ProjectionReader, RawCommandReader, router};
-pub use hub::{AbsorbReport, Hub, HubConfig, HubItem, Subscription};
+pub use hub::{AbsorbReport, Hub, HubConfig, HubItem, RemovedStore, Subscription};
 pub use rosetta_protocol::{
     AdmissionCourse, BackfillState, DaemonMemory, DaemonStorage, DiscoveryRow, IngestPhase,
     PROTOCOL_VERSION, RuntimeProvenance,
