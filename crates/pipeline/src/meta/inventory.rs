@@ -247,6 +247,11 @@ fn admit_database(
     };
     report.files_skimmed += 1;
     instrument.add(Metric::FilesSkimmed, 1);
+    // The plan follows the tables of the copy it runs on.
+    let tables = crate::snapshot::snapshot_tables(&snapshot)?;
+    let plan = adapter
+        .snapshot_plan_for_tables(&stream.id, &tables)
+        .unwrap_or(plan);
 
     for row in snapshot.query_rows(&plan.sessions_sql, None)? {
         let value: serde_json::Value = serde_json::from_str(&row).map_err(|error| {

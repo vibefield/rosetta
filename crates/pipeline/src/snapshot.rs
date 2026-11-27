@@ -9,7 +9,7 @@
 //! full-content revision makes a separate audit lane unnecessary here — every
 //! pass verifies content, not metadata.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rosetta_adapter_support::{AgentAdapter, LineStatus, NormalizeCtx};
@@ -243,6 +243,12 @@ pub(crate) fn stream_snapshot_group(
         return Ok(());
     };
     let stamp = snapshot.stamp().clone();
+    // The plan follows the tables of the copy it runs on: an agent whose
+    // schema changed across releases can hold either shape, or both.
+    let tables = instrument.time(Metric::ReadNanos, || snapshot_tables(&snapshot))?;
+    let plan = adapter
+        .snapshot_plan_for_tables(&group[0].stream_id, &tables)
+        .unwrap_or(plan);
 
     for (file, cursor) in group.iter().zip(cursors) {
         opts.check_cancelled()?;
@@ -272,6 +278,33 @@ pub(crate) fn stream_snapshot_group(
         mark(file, complete, file_health, session_health);
     }
     Ok(())
+}
+
+/// The table names a database copy holds, for
+/// [`AgentAdapter::snapshot_plan_for_tables`]. The copy has no table list of
+/// its own, so this is one statement on it.
+pub(crate) fn snapshot_tables(
+    snapshot: &rosetta_capture::DbSnapshot,
+) -> Result<BTreeSet<String>, PipelineError> {
+    snapshot
+        .query_rows(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+            None,
+        )?
+        .iter()
+        .map(|row| {
+            let value: serde_json::Value = serde_json::from_str(row).map_err(|error| {
+                PipelineError::Config(format!("a table name row is not an object: {error}"))
+            })?;
+            value
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    PipelineError::Config(format!("a table name row has no string name: {row}"))
+                })
+        })
+        .collect()
 }
 
 /// Project one stable record snapshot through the common staged-generation
