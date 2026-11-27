@@ -8,6 +8,8 @@
 //      it reads nothing more.
 //   3. A reply's one picture draws large from its preview rendition, and a
 //      press opens the room's gallery, whose code is loaded only then.
+//   4. A prompt stored as a member draws its preview, then its whole text once
+//      it is read through the session; the host's prompt is given the same.
 //
 // Hidden window; no input event is sent (a press is the element's own
 // `click()`). The clip is recorded in the page from a painted canvas.
@@ -131,8 +133,21 @@ async function run() {
     assert.ok(dialog.width > 100 && dialog.height > 100 && dialog.position !== "static", JSON.stringify(dialog));
     console.log("media: one picture drawn large from its preview, and the gallery opened on its press");
 
+    // 4. A prompt stored as a member: its preview until the read answers, then its whole text.
+    const before = await check(() => ({ bubble: document.querySelector('[data-turn-key="m-r7"] .tr-conv__bubble')?.textContent ?? null,
+      reads: window.mediaFixture.textReads, told: window.mediaFixture.prompts.at(-1) ?? null, preview: window.mediaFixture.preview }));
+    assert.equal(before.bubble, before.preview, "the preview stands before the read");
+    assert.equal(before.told, before.preview, "and the host is given it");
+    assert.equal(before.reads, 1, "the whole text is asked once");
+    await check(() => { window.mediaFixture.releaseText(); return true; });
+    await until(() => document.querySelector('[data-turn-key="m-r7"] .tr-conv__bubble')?.textContent === window.mediaFixture.whole,
+      "the read text should replace the preview in the bubble");
+    assert.equal(await check(() => window.mediaFixture.prompts.at(-1) === window.mediaFixture.whole), true, "the host is given the whole text");
+    assert.equal(await check(() => window.mediaFixture.textReads), 1);
+    console.log("media: a prompt stored as a member drew its preview, then its whole text once read");
+
     assert.deepEqual(errors, []);
-    console.log("PASS: a video's first frame and play in place, a run's rows read once, a picture large and its gallery.");
+    console.log("PASS: a video's first frame and play in place, a run's rows read once, a picture large and its gallery, a stored prompt whole.");
   } catch (error) {
     failed = true;
     console.error(error);

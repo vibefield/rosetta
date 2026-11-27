@@ -1,9 +1,11 @@
-// Two turns of the conversation view, drawn alone with no daemon: one whose
+// Three turns of the conversation view, drawn alone with no daemon: one whose
 // reply sent a video and whose run can be opened, one whose reply sent one
-// picture. The video is recorded in this page from a painted canvas, and the
-// host's address for it (`mediaAssetUrl`) is an object URL, which honours byte
-// ranges, offered before play (`mediaFirstFrame`). Every read the turn makes
-// of its run's rows is counted.
+// picture, and one whose prompt is stored as a member. The video is recorded
+// in this page from a painted canvas, and the host's address for it
+// (`mediaAssetUrl`) is an object URL, which honours byte ranges, offered before
+// play (`mediaFirstFrame`). Every read the turn makes of its run's rows is
+// counted. The member's whole text is answered once the test calls
+// `releaseText()`; every prompt the host is given is logged.
 import { useMemo } from "react";
 import { createRoot } from "react-dom/client";
 import { ConversationGalleryHost } from "../../room/src/conversation/ConversationMedia";
@@ -17,7 +19,14 @@ import "../../room/src/styles/conversation-turn.css";
 const T0 = Date.UTC(2026, 0, 5, 10);
 const VIDEO = "a1".repeat(32);
 const PICTURE = "b2".repeat(32);
-const log = { rowReads: 0, media: 0, images: [], ready: false, error: null };
+const PASTE = "c3".repeat(32);
+const log = { rowReads: 0, media: 0, images: [], ready: false, error: null, textReads: 0, prompts: [],
+  preview: "The first lines of a long paste", whole: "The first lines of a long paste, and every line after them." };
+let releaseText = () => {};
+const textGate = new Promise((resolve) => {
+  releaseText = resolve;
+});
+log.releaseText = () => releaseText();
 window.mediaFixture = log;
 
 const row = (ordinal, body) => ({
@@ -107,7 +116,15 @@ function Fixture({ clipUrl, picture }) {
       mediaFirstFrame: true,
     },
     sessions: createSessionLeases({
-      open: () => ({ readAsset: () => new Promise(() => {}), readTextAsset: () => new Promise(() => {}) }),
+      open: () => ({
+        readAsset: () => new Promise(() => {}),
+        async readTextAsset(asset) {
+          log.textReads += 1;
+          await textGate;
+          if (asset.digest !== PASTE) throw new Error("not a member of this page");
+          return log.whole;
+        },
+      }),
       close() {},
     }),
     host: null,
@@ -126,12 +143,21 @@ function Fixture({ clipUrl, picture }) {
   const pictureTurn = turnOf("m-r5", 5, 6, [
     { kind: "reply", row: reply(6, "And the picture.", [attachment("shot", "image", PICTURE, "image/png", "png", 4000, 160, 100)]) },
   ]);
+  const pasted = { type: "member", preview: log.preview, byte_len: 48 * 1024,
+    asset: { url: `/api/assets/${PASTE}.txt`, digest: PASTE, media_type: "text/plain", byte_len: 48 * 1024 } };
+  const pasteTurn = { ...turnOf("m-r7", 7, 8, [{ kind: "reply", row: reply(8, "Read it.", []) }]),
+    prompt: row(7, { type: "user", text: pasted, attachments: [] }) };
+  const pasteSlots = useMemo(() => turnSlotsOf({ renderPrompt: (prompt, drawn) => {
+    log.prompts.push(prompt.text);
+    return drawn;
+  } }, { readRows: () => Promise.reject(new Error("no run in this turn")) }), []);
   return (
     <PartsContext.Provider value={value}>
       <ConversationGalleryHost homeDir={null} onReceipt={() => {}}>
         <div className="tr-conv" style={{ width: 640, padding: 24 }}>
           <ConversationTurnView sessionId="m" turn={videoTurn} index={0} lead={false} slots={slots} />
           <ConversationTurnView sessionId="m" turn={pictureTurn} index={1} lead={false} slots={slots} />
+          <ConversationTurnView sessionId="m" turn={pasteTurn} index={2} lead={false} slots={pasteSlots} />
         </div>
       </ConversationGalleryHost>
     </PartsContext.Provider>

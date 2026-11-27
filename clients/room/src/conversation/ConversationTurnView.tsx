@@ -92,9 +92,11 @@ function textOf(text: CanonicalText | null): string {
   return text.type === "inline" ? text.text : text.preview;
 }
 
-/** A prompt as the host may draw it: the row, its plain words, its time. */
-export function promptOf(sessionId: string, turnKey: string, row: TimelineEntry): ConversationPrompt {
-  const text = row.body.type === "user" ? textOf(row.body.text) : "";
+/** A prompt as the host may draw it: the row, its plain words, its time. A
+ * prompt stored as a member has its preview for words until its `whole` text
+ * is read. */
+export function promptOf(sessionId: string, turnKey: string, row: TimelineEntry, whole?: string): ConversationPrompt {
+  const text = whole ?? (row.body.type === "user" ? textOf(row.body.text) : "");
   return { sessionId, turnKey, row, text, at: row.at };
 }
 
@@ -110,7 +112,11 @@ function mediaOfRow(row: TimelineEntry): ConversationMediaItem[] {
 function Prompt({ sessionId, turnKey, row, slots }: {
   readonly sessionId: string; readonly turnKey: string; readonly row: TimelineEntry; readonly slots: ConversationTurnSlots;
 }) {
-  const prompt = promptOf(sessionId, turnKey, row);
+  // A prompt stored as a member (a long paste) reads its whole text through
+  // the session, as a reply does; its preview stands until then, and the host
+  // is given the same words the bubble draws.
+  const text = useWholeText(row.body.type === "user" ? row.body.text : null);
+  const prompt = promptOf(sessionId, turnKey, row, text);
   const drawn = (
     <div className="tr-conv__you">
       {prompt.text !== "" && <p className="tr-conv__bubble">{prompt.text}</p>}
@@ -120,8 +126,8 @@ function Prompt({ sessionId, turnKey, row, slots }: {
   return <>{slots.renderPrompt === undefined ? drawn : slots.renderPrompt(prompt, drawn)}</>;
 }
 
-/** A reply stored as a member reads its whole text through the session; its
- * preview stands until then. */
+/** A prompt or a reply stored as a member reads its whole text through the
+ * session; its preview stands until then. */
 function useWholeText(text: CanonicalText | null): string {
   const { sessions } = useParts();
   const sessionId = useReadingSession();

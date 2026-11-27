@@ -114,6 +114,24 @@ test("the host draws the prompt its own way, given the prompt and the view's own
   order(markup, `<section data-host="${turn.key}">`, 'class="tr-conv__you"', "</section>");
 });
 
+test("a prompt stored as a member draws its preview until its whole text is read, and the host is given those words", () => {
+  // A prompt past the store's inline cap is a member: its row carries a preview, and its whole text is read through
+  // the session once the turn is drawn in a window (conversation-media.electron.mjs reads it). A server render runs
+  // no read, so the preview stands, in the bubble and in the prompt the host is given.
+  const paste = "abcd".repeat(16);
+  const stored = { type: "member", preview: "The first lines of a long paste", byte_len: 48 * 1024,
+    asset: { url: `/api/assets/${paste}.txt`, digest: paste, media_type: "text/plain", byte_len: 48 * 1024 } };
+  const turn = turnOf([{ kind: "reply", row: reply(2, "Read it.") }], { prompt: row(1, { type: "user", text: stored, attachments: [] }) });
+  const seen = [];
+  const markup = drawWith({ turn });
+  assert.ok(markup.includes('<p class="tr-conv__bubble">The first lines of a long paste</p>'), markup.slice(0, 400));
+  drawWith({ turn, props: { renderPrompt: (prompt, drawn) => {
+    seen.push(prompt.text);
+    return drawn;
+  } } });
+  assert.deepEqual(seen, ["The first lines of a long paste"]);
+});
+
 test("a run's line says the host's words, and none at all when the host answers null", () => {
   const turn = find((each) => runOf(each) !== undefined, "a turn with a run");
   const used = drawWith({ turn, props: { runWords: (run) => `Used ${run.tools} tools` } });

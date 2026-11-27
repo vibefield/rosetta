@@ -77,7 +77,10 @@ export interface ConversationSessionPort {
  * is, for the agent's lead. */
 export interface ConversationHostItem { readonly key: string; readonly at: number; readonly side: "agent" | "person" | "none" }
 
-/** A turn's prompt, as the host may draw it instead of the view's own bubble. */
+/** A turn's prompt, as the host may draw it instead of the view's own bubble.
+ * `text` is the words the bubble draws: for a prompt stored as a member (past
+ * the store's inline size), its preview until the whole text is read, then the
+ * whole; the host is asked again when it lands. */
 export interface ConversationPrompt { sessionId: string; turnKey: string; row: TimelineEntry; text: string; at: number | null }
 
 /** A turn's facts, for a node the host draws after it. `index` is the turn's
