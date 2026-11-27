@@ -139,8 +139,7 @@ impl EffectiveSelection {
     /// What a pass may OPEN. `None` for a whole pass
     /// ([`EffectiveSelection::whole_pass`]). Otherwise `include`'s lists,
     /// with the sessions this source leaves out by id removed; the projects
-    /// stay as taken in, and the folders this source leaves out ride beside
-    /// them, so that no folder under one is opened where its name says so.
+    /// stay as taken in.
     ///
     /// This is a list of what may be opened, not a verdict on belonging.
     /// Where the agent cannot name a folder's sessions without opening
@@ -171,8 +170,8 @@ impl EffectiveSelection {
 pub struct TakeIn {
     pub sessions: BTreeSet<String>,
     pub projects: CwdExclusions,
-    /// The source's own left-out folders. A session whose folder is known
-    /// before it is opened, and lies under one of these, is never opened.
+    /// The source's own left-out folders. A pick by project never opens a
+    /// session whose folder, as its name tells it, lies under one of these.
     pub excluded_projects: CwdExclusions,
 }
 

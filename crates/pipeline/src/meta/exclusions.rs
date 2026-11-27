@@ -14,13 +14,16 @@ use crate::{CwdExclusions, PipelineError};
 /// Older disk cold loads can already hold an unfinished source when a new
 /// start excludes it. Retain its rows/fence, but stop waiting for its capture
 /// at publication. Sources absent from today's walk use retained metadata.
+///
+/// `excluded` are the sessions this pass withheld, by a folder policy or by
+/// a selection alike: an unfinished source of any of them is retired too.
 pub(super) fn retire_interrupted_sources(
     runtime_id: &str,
     store: &mut Store,
     policy: &CwdExclusions,
     excluded: &BTreeSet<String>,
 ) -> Result<(), PipelineError> {
-    if policy.is_empty() {
+    if policy.is_empty() && excluded.is_empty() {
         return Ok(());
     }
     for (cursor, session, checkpoint) in queries::incomplete_cursors(store.conn(), runtime_id)? {
@@ -39,6 +42,10 @@ pub(super) fn retire_interrupted_sources(
 #[derive(Debug, Default)]
 pub(super) struct CwdAdmission {
     policy: CwdExclusions,
+    /// A selection applies to the pass. No folder may be excluded, and each
+    /// source's links are learned all the same: a selection judges a session
+    /// by its root.
+    selecting: bool,
     excluded: BTreeSet<String>,
     pub(super) parents: BTreeMap<String, BTreeSet<String>>,
 }
@@ -51,8 +58,17 @@ impl CwdAdmission {
         }
     }
 
+    /// Learn every source's parent and root links, whatever the folder
+    /// policy: the pass is under a selection.
+    pub(super) fn selecting(mut self) -> Self {
+        self.selecting = true;
+        self
+    }
+
+    /// Neither a folder policy nor a selection applies: nothing is withheld
+    /// from the pass, and nothing needs learning.
     pub(super) fn is_empty(&self) -> bool {
-        self.policy.is_empty()
+        self.policy.is_empty() && !self.selecting
     }
 
     pub(super) fn excludes_cwd(&self, cwd: Option<&str>) -> bool {
@@ -98,7 +114,7 @@ impl CwdAdmission {
         output: &mut MetaOutput,
         store: &Store,
     ) -> Result<BTreeSet<String>, PipelineError> {
-        if self.is_empty() {
+        if self.policy.is_empty() {
             return Ok(BTreeSet::new());
         }
         for row in &output.sessions {

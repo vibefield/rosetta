@@ -202,9 +202,10 @@ impl PickNames {
 /// logical path where the adapter locates transcripts, else the path itself.
 /// A document's members are rostered as `<path>#<native id>`.
 pub(super) fn name_key(adapter: &dyn AgentAdapter, relative_path: &str) -> String {
-    adapter
-        .transcript_location(relative_path)
-        .map_or_else(|| relative_path.to_owned(), |location| location.logical_path)
+    adapter.transcript_location(relative_path).map_or_else(
+        || relative_path.to_owned(),
+        |location| location.logical_path,
+    )
 }
 
 /// The names of `files`, keyed by [`name_key`].
@@ -418,7 +419,8 @@ fn read_whole(path: &Path, limit: u64) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
 
     use rosetta_adapter_support::{
         FileStat, GroundTruthDoc, LineOutcome, NormalizeCtx, SkimResult, StreamDriver,
@@ -594,8 +596,18 @@ mod tests {
     #[test]
     fn a_named_session_picks_its_own_paths_and_nothing_else() {
         let root = tempfile::tempdir().unwrap();
-        let all = ["s/+w+a/a.jsonl", "s/+w+a/b.jsonl", "s/+w+b/c.jsonl", "notes.txt"];
-        let pick = picked(&BY_NAME, root.path(), &all, &take_in(&["a", "zz"], &[], &[]));
+        let all = [
+            "s/+w+a/a.jsonl",
+            "s/+w+a/b.jsonl",
+            "s/+w+b/c.jsonl",
+            "notes.txt",
+        ];
+        let pick = picked(
+            &BY_NAME,
+            root.path(),
+            &all,
+            &take_in(&["a", "zz"], &[], &[]),
+        );
         assert_eq!(paths(&pick), ["s/+w+a/a.jsonl"]);
         assert_eq!(pick.ids, strings(&["a", "zz"]));
         assert_eq!(pick.not_found, strings(&["zz"]));
@@ -620,7 +632,11 @@ mod tests {
         let pick = picked(&BY_NAME, root.path(), &all, &take_in(&["root"], &[], &[]));
         assert_eq!(
             paths(&pick),
-            ["s/+w/root.jsonl", "s/+w/root/child.jsonl", "s/+w/child/grandchild.jsonl"]
+            [
+                "s/+w/root.jsonl",
+                "s/+w/root/child.jsonl",
+                "s/+w/child/grandchild.jsonl"
+            ]
         );
         // Naming a child picks its own paths; its root's paths stay closed.
         let child = picked(&BY_NAME, root.path(), &all, &take_in(&["child"], &[], &[]));
@@ -637,7 +653,10 @@ mod tests {
             names.learn_root(&format!("n{}", link + 1), &format!("n{link}"));
         }
         assert!(names.reaches_a_picked_id("n0"));
-        assert!(names.reaches_a_picked_id("n16"), "sixteen links are followed");
+        assert!(
+            names.reaches_a_picked_id("n16"),
+            "sixteen links are followed"
+        );
         assert!(!names.reaches_a_picked_id("n17"), "the seventeenth is not");
         assert!(!names.reaches_a_picked_id("n40"));
 
@@ -673,7 +692,12 @@ mod tests {
         assert!(pick.names.by_project_alone("a"));
         assert!(!pick.project_clause_skipped);
         // Named as well as found by project: not by project alone.
-        let both = picked(&BY_NAME, root.path(), &all, &take_in(&["a"], &["/w/a"], &[]));
+        let both = picked(
+            &BY_NAME,
+            root.path(),
+            &all,
+            &take_in(&["a"], &["/w/a"], &[]),
+        );
         assert!(!both.names.by_project_alone("a"));
         assert!(both.names.by_project_alone("b"));
     }
@@ -784,6 +808,104 @@ mod tests {
         std::fs::remove_file(&index).unwrap();
         let gone = run(&inventory);
         assert!(gone.files.is_empty() && gone.project_clause_skipped);
+    }
+
+    /// [`Named`] by folder name, which raises a stop while the pick asks it
+    /// which index files to read: after the pick's own first check, before
+    /// its first read.
+    struct StopsAtIndex {
+        stop: Arc<AtomicBool>,
+    }
+
+    impl AgentAdapter for StopsAtIndex {
+        fn kind(&self) -> &'static str {
+            BY_NAME.kind()
+        }
+
+        fn layout(&self) -> &GroundTruthDoc {
+            BY_NAME.layout()
+        }
+
+        fn stream_driver(&self, stream_id: &str) -> Option<StreamDriver> {
+            BY_NAME.stream_driver(stream_id)
+        }
+
+        fn normalizer_version(&self) -> u32 {
+            BY_NAME.normalizer_version()
+        }
+
+        fn skim(&self, stream_id: &str, stat: &FileStat, head: &[u8], tail: &[u8]) -> SkimResult {
+            BY_NAME.skim(stream_id, stat, head, tail)
+        }
+
+        fn ingest_line(&self, ctx: &mut NormalizeCtx, stream_id: &str, line: &[u8]) -> LineOutcome {
+            BY_NAME.ingest_line(ctx, stream_id, line)
+        }
+
+        fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+            BY_NAME.named_path(relative_path)
+        }
+
+        fn project_take_in(&self) -> ProjectTakeIn {
+            ProjectTakeIn::Names
+        }
+
+        fn folder_index_paths(&self, names: &[&str]) -> Vec<String> {
+            self.stop.store(true, Ordering::Relaxed);
+            BY_NAME.folder_index_paths(names)
+        }
+
+        fn folder_of_path(&self, relative_path: &str, index: &FolderIndex) -> Option<String> {
+            BY_NAME.folder_of_path(relative_path, index)
+        }
+    }
+
+    #[test]
+    fn a_stop_is_honoured_before_the_pick_reads_and_before_each_read() {
+        let root = tempfile::tempdir().unwrap();
+        let index = root.path().join("folders.json");
+        std::fs::write(&index, br#"{"x1":"/w/a"}"#).unwrap();
+        let mut inventory = listed(&["folders.json", "s/x1/a.jsonl"]);
+        inventory[0].size = std::fs::metadata(&index).unwrap().len();
+        let take = take_in(&[], &["/w/a"], &[]);
+        let run = |adapter: &dyn AgentAdapter, stop: &Arc<AtomicBool>| {
+            let instrument = Instrument::new();
+            let opts = IngestOptions {
+                cancel: Some(Arc::clone(stop)),
+                ..IngestOptions::default()
+            };
+            let picked = pick(
+                adapter,
+                &runtime(),
+                root.path(),
+                &inventory,
+                false,
+                &take,
+                &opts,
+                &instrument,
+            );
+            (picked, instrument.snapshot().get(Metric::BytesRead))
+        };
+
+        // Raised before the pick: nothing is asked or read.
+        let stop = Arc::new(AtomicBool::new(true));
+        let (picked, read) = run(&BY_NAME, &stop);
+        assert!(matches!(picked, Err(PipelineError::Cancelled)));
+        assert_eq!(read, 0);
+
+        // Raised once the pick is under way: the read it would make next is
+        // not made.
+        let adapter = StopsAtIndex {
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let (picked, read) = run(&adapter, &adapter.stop);
+        assert!(matches!(picked, Err(PipelineError::Cancelled)));
+        assert_eq!(read, 0);
+
+        // Never raised: the index is read, and the project picks.
+        let (picked, read) = run(&BY_NAME, &Arc::new(AtomicBool::new(false)));
+        assert_eq!(paths(&picked.unwrap()), ["s/x1/a.jsonl"]);
+        assert_eq!(read, std::fs::metadata(&index).unwrap().len());
     }
 
     #[test]

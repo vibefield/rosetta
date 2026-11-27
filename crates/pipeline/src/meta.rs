@@ -26,6 +26,7 @@ mod inventory;
 mod pick;
 mod recheck;
 mod transcripts;
+mod verify;
 pub use recheck::{AdmissionCheck, AdmissionSources};
 
 /// One source file the stream phase will tail, with the ids minted here.
@@ -172,6 +173,14 @@ impl Pass {
             SelectionFor::Nothing => Self::Nothing,
         }
     }
+
+    /// The selection the pass keeps by, when one applies.
+    pub(crate) fn selection(&self) -> Option<&Arc<EffectiveSelection>> {
+        match self {
+            Self::Whole(selection) | Self::Selected(selection, _) => Some(selection),
+            Self::Plain | Self::Nothing => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -190,6 +199,11 @@ struct MetaOutput {
     /// The native ids a pass that opens only chosen sessions picked, set
     /// before any source is read. `None` in every other pass.
     take_in: Option<BTreeSet<String>>,
+    /// The selection the pass keeps by. `None`: no selection applies.
+    selection: Option<Arc<EffectiveSelection>>,
+    /// Each identified source as its content named it, noted only under a
+    /// selection: what was picked by name is checked against these.
+    skims: Vec<verify::SkimNote>,
 }
 
 pub fn meta_ingest(
@@ -255,6 +269,12 @@ pub fn meta_ingest_into(
 /// session or by project has its files picked by name first (see `pick`),
 /// and nothing else under the root is opened. A runtime with no selection
 /// opens nothing, and yields what an empty inventory yields.
+///
+/// Under a selection the pass keeps only what its source selects, judged on
+/// each session's root (see `verify`); a file picked by name is first held
+/// to that name. Whatever is withheld leaves the pass before anything is
+/// journaled, is reported in [`MetaReport::excluded_sessions`], is never
+/// counted as discovered, and has its interrupted capture retired.
 ///
 /// A stop (`IngestOptions::cancel`) ends the pass between two sources with
 /// [`PipelineError::Cancelled`], before anything is journaled or applied: a
@@ -356,12 +376,17 @@ pub(crate) fn plan_inventory(
     threads: usize,
 ) -> Result<(MetaReport, Vec<SessionFile>, Vec<IngestOp>), PipelineError> {
     let mut report = MetaReport::default();
+    let pass = Pass::of(opts, &runtime.id);
+    let admission = CwdAdmission::new(opts.exclude_cwds.clone());
     let mut output = MetaOutput {
-        admission: CwdAdmission::new(opts.exclude_cwds.clone()),
+        admission: match pass.selection() {
+            Some(_) => admission.selecting(),
+            None => admission,
+        },
+        selection: pass.selection().cloned(),
         ..MetaOutput::default()
     };
     report.walk_truncated = walk_truncated;
-    let pass = Pass::of(opts, &runtime.id);
 
     let mut seen = BTreeSet::new();
     let inventory: Vec<_> = inventory
@@ -433,7 +458,34 @@ pub(crate) fn plan_inventory(
     if !admission.is_empty() {
         report.admission_sources.observe_sources(&output.files);
     }
-    report.excluded_sessions = admission.filter(&mut output, store)?;
+    if let Some(selection) = pass.selection() {
+        let picked = match (&picked, &pass) {
+            (Some(picked), Pass::Selected(_, take_in)) => Some(verify::Picked {
+                names: &picked.names,
+                named: &picked.named,
+                take_in,
+            }),
+            _ => None,
+        };
+        let settled = verify::settle(
+            selection,
+            picked,
+            matches!(pass, Pass::Whole(_)),
+            runtime,
+            &mut output,
+            &mut admission,
+            store,
+        )?;
+        report.files_mismatched = settled.mismatched;
+        report.selected = settled.selected;
+        report.excluded_sessions = settled.withheld;
+    }
+    report
+        .excluded_sessions
+        .extend(admission.filter(&mut output, store)?);
+    report
+        .selected
+        .retain(|_, id| !report.excluded_sessions.contains(id));
     report.admission_sources.observe_parents(&admission);
     match (picked, &pass) {
         (Some(picked), _) => {
@@ -442,7 +494,9 @@ pub(crate) fn plan_inventory(
             report.excluded_sessions.extend(picked.left_out);
             report.admission_sources.picked_by(picked.names);
         }
-        (None, Pass::Nothing) => report.admission_sources.picked_by(pick::PickNames::default()),
+        (None, Pass::Nothing) => report
+            .admission_sources
+            .picked_by(pick::PickNames::default()),
         (None, _) => {}
     }
     report.admission_sources.finish_inventory();
@@ -467,7 +521,7 @@ pub(crate) fn plan_inventory(
 
     report.sessions = output.sessions.len();
     report.projects = output.projects.len();
-    if !opts.exclude_cwds.is_empty() {
+    if !opts.folder_policy_is_empty(&runtime.id) {
         // Policy settles after every sibling and ancestor has contributed.
         // Never advertise candidates that will be withheld as discovered.
         instrument.add(Metric::SessionsDiscovered, report.sessions as u64);
@@ -839,6 +893,15 @@ fn admit_identified(
     let sessions_before = output.sessions.len();
     let session_id = ids::session_id(&runtime.id, &native_session_id);
     output.admission.observe(&runtime.id, &session_id, &skim);
+    if output.selection.is_some() {
+        output.skims.push(verify::SkimNote {
+            relative_path: source.relative_path.clone(),
+            driver: source.driver,
+            session_id: session_id.clone(),
+            native_session_id: native_session_id.clone(),
+            cwd: skim.cwd.clone(),
+        });
+    }
 
     if skim.ledger_only {
         // No row carries this source's family link, so the source does.
@@ -1056,7 +1119,14 @@ fn admit_skim(
         if output.admission.excludes_cwd(skim.cwd.as_deref()) {
             return;
         }
-        if !skim.ledger_only {
+        // No session owns these facts. Under a selection they are kept only
+        // where the source can be shown to select them: by the folder this
+        // source reports, with an id no source can name.
+        let selected = output
+            .selection
+            .as_ref()
+            .is_none_or(|selection| selection.selects(verify::NO_SESSION, skim.cwd.as_deref()));
+        if !skim.ledger_only && selected {
             output.ops.extend(
                 std::mem::take(&mut skim.ops)
                     .into_iter()

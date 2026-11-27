@@ -21,12 +21,14 @@ use rosetta_adapter_support::{
     ProjectTakeIn, SkimResult, SnapshotPlan, SnapshotQuery, StreamDriver,
 };
 use rosetta_capture::{Ledger, LedgerEntry, scan_ledger};
-use rosetta_core::rows::{MessageKind, MessageRow, ProjectRow, RuntimeRow};
+use rosetta_core::rows::{
+    MessageKind, MessageRow, ProjectRow, RuntimeRow, SessionRow, StreamState,
+};
 use rosetta_core::{IngestOp, ids};
 use rosetta_pipeline::{
     CwdExclusions, EffectiveSelection, FilterSet, IngestOptions, Instrument, LedgerMetadata,
     MetaReport, Metric, PipelineError, Selections, SessionFile, SourceFilters, meta_ingest_into,
-    stream_backfill_into,
+    reserve_unsealed_generation, stream_backfill_into,
 };
 use rosetta_store::{Store, queries};
 use serde_json::{Value, json};
@@ -322,6 +324,33 @@ impl World {
             &relative,
             &[opening(native, None, Some(parent)), message(native, body)],
         );
+        relative
+    }
+
+    /// A source the agent keeps for itself: captured, with no session of its
+    /// own. It hangs under `parent`, or under nothing.
+    fn internal(&self, native: &str, parent: Option<&str>, cwd: &str, body: &str) -> String {
+        let relative = match parent {
+            Some(parent) => format!("sessions/{}/{parent}/{native}.jsonl", dir(cwd)),
+            None => format!("sessions/{}/{native}.jsonl", dir(cwd)),
+        };
+        let mut first = opening(native, parent.is_none().then_some(cwd), parent);
+        first["internal"] = json!(true);
+        self.write(
+            &relative,
+            &[first, json!({"type": "internal", "body": body})],
+        );
+        relative
+    }
+
+    /// A file that names no session and carries one fact, a project `note-<tag>`.
+    fn note(&self, tag: &str, cwd: Option<&str>, at: &str) -> String {
+        let relative = format!("sessions/{}/note-{tag}.jsonl", dir(at));
+        let mut record = json!({"type": "note", "tag": tag});
+        if let Some(cwd) = cwd {
+            record["cwd"] = json!(cwd);
+        }
+        self.write(&relative, &[record]);
         relative
     }
 
@@ -661,6 +690,7 @@ fn case_10_a_selected_pass_opens_no_database_and_says_what_it_did_not_find() {
     assert_eq!(run.natives(), natives(&["a"]));
     assert_eq!(files.len(), 1);
     assert_eq!((report.files_matched, report.files_skimmed), (1, 1));
+    assert_eq!(selected(&report), ["a"]);
     // Named, with no file of that name, and no database was asked.
     assert_eq!(report.sessions_not_found, 2);
     assert!(!run.ledger_text().contains("database"));
@@ -688,8 +718,10 @@ fn case_11_an_adapter_that_names_no_path_reads_nothing() {
     assert!(report.project_clause_skipped);
     assert_eq!(
         report.selection_notes(KIND),
-        ["named: folders are not named by this agent; a take-in by project applies only \
-          while its whole folder is read; sessions only"]
+        [
+            "named: folders are not named by this agent; a take-in by project applies only \
+          while its whole folder is read; sessions only"
+        ]
     );
 }
 
@@ -701,8 +733,11 @@ fn case_12_a_project_clause_that_cannot_be_applied_by_name_is_skipped_and_said()
         let a = world.session("a", "/w/app", "alpha");
         let b = world.session("b", "/w/app", "beta");
         let adapter = if oversized_index {
-            std::fs::write(world.root.join("folders.json"), vec![b' '; 4 * 1024 * 1024 + 1])
-                .unwrap();
+            std::fs::write(
+                world.root.join("folders.json"),
+                vec![b' '; 4 * 1024 * 1024 + 1],
+            )
+            .unwrap();
             BY_NAME
         } else {
             Named {
@@ -719,6 +754,7 @@ fn case_12_a_project_clause_that_cannot_be_applied_by_name_is_skipped_and_said()
         // Nothing is picked by project; the named session still comes in.
         assert_eq!(paths(&files), BTreeSet::from([a.as_str()]));
         assert_eq!(run.natives(), natives(&["a"]), "{oversized_index}");
+        assert_eq!(selected(&report), ["a"]);
         assert!(report.project_clause_skipped, "{oversized_index}");
         assert_eq!(report.files_skimmed, 1);
         assert_eq!(report.selection_notes(KIND).len(), 1);
@@ -754,6 +790,9 @@ fn case_17_a_learned_root_is_followed_sixteen_links_and_a_cycle_ends() {
     let mut expected: Vec<String> = (0..=17).map(|link| format!("n{link}")).collect();
     expected.sort();
     assert_eq!(run.natives(), expected);
+    // Every one of them hangs under the one root that was named.
+    assert_eq!(selected(&report), ["n0"]);
+    assert!(report.excluded_sessions.is_empty());
     assert_eq!(files.len(), 18);
     assert_eq!(report.files_skimmed, 18);
     let text = run.ledger_text();
@@ -782,17 +821,756 @@ fn a_pick_by_project_never_opens_a_folder_the_source_leaves_out() {
     assert_eq!((report.files_matched, report.files_skimmed), (1, 1));
     assert_eq!(run.skimmed(), 1);
     assert_eq!(run.natives(), natives(&["open"]));
-    assert!(report.excluded_sessions.contains(&world.id("hidden")));
+    assert_eq!(selected(&report), ["open"]);
+    assert_eq!(report.excluded_sessions, ids_of(&world, &["hidden"]));
     assert!(!report.project_clause_skipped);
     assert!(!run.ledger_text().contains("left out"));
 }
 
-/// Kept for the cases that compare two projections.
-#[allow(dead_code)]
-fn rows_by_native(run: &Run) -> BTreeMap<String, rosetta_core::rows::SessionRow> {
-    queries::all_sessions(run.store.conn())
+fn selected(report: &MetaReport) -> Vec<&str> {
+    report.selected.keys().map(String::as_str).collect()
+}
+
+fn ids_of(world: &World, natives: &[&str]) -> BTreeSet<String> {
+    natives.iter().map(|native| world.id(native)).collect()
+}
+
+/// The ids a whole read and a selected read must agree on for one session:
+/// its runtime's, its own row (session and project ids among it), its
+/// project's row, and its messages'.
+fn identity(
+    run: &Run,
+    session_id: &str,
+) -> (Vec<String>, SessionRow, Option<ProjectRow>, Vec<String>) {
+    let conn = run.store.conn();
+    let row = queries::session(conn, session_id).unwrap().unwrap();
+    let project = queries::all_projects(conn)
         .unwrap()
         .into_iter()
-        .map(|row| (row.native_session_id.clone(), row))
+        .find(|project| Some(&project.id) == row.project_id.as_ref());
+    (
+        queries::all_runtimes(conn)
+            .unwrap()
+            .into_iter()
+            .map(|runtime| runtime.id)
+            .collect(),
+        row,
+        project,
+        run.message_ids(session_id),
+    )
+}
+
+/// The `note-` projects a projection holds.
+fn notes(run: &Run) -> Vec<String> {
+    queries::all_projects(run.store.conn())
+        .unwrap()
+        .into_iter()
+        .map(|project| project.id)
+        .filter(|id| id.starts_with("note-"))
         .collect()
+}
+
+#[test]
+fn case_01_a_session_taken_in_by_id_is_read_alone_and_keeps_a_whole_reads_ids() {
+    let world = World::new();
+    let a = world.session("a", "/w/app", "alpha body");
+    let b = world.session("b", "/w/other", "beta body");
+    let locked = Locked::new(&world.root, &[&b]);
+    a_whole_read_fails(&world, &BY_NAME, &locked);
+
+    let mut picked = Run::new();
+    let opts = world.options(taking_in(&[], &["a"]));
+    let (report, files) = picked.ingest(&world, &BY_NAME, &opts).unwrap();
+    drop(locked);
+
+    assert_eq!(paths(&files), BTreeSet::from([a.as_str()]));
+    assert_eq!((report.files_matched, report.files_skimmed), (1, 1));
+    assert_eq!(picked.skimmed(), 1);
+    assert_eq!(
+        report.selected,
+        BTreeMap::from([("a".to_owned(), world.id("a"))])
+    );
+    assert!(report.excluded_sessions.is_empty());
+    assert_eq!((report.files_mismatched, report.sessions_not_found), (0, 0));
+    assert!(report.selection_notes(KIND).is_empty());
+
+    // The store and the ledger hold nothing of the other session.
+    assert_eq!(picked.natives(), natives(&["a"]));
+    assert_eq!(
+        picked.journaled_sessions(),
+        BTreeSet::from(["a".to_owned()])
+    );
+    let text = picked.ledger_text();
+    assert!(text.contains("alpha body"));
+    assert!(!text.contains("beta body") && !text.contains(&b));
+    assert!(
+        queries::cursor_state(picked.store.conn(), &world.runtime.id, &b)
+            .unwrap()
+            .is_none()
+    );
+
+    // Its ids are those of a whole read into a fresh store.
+    let mut whole = Run::new();
+    whole.ingest(&world, &BY_NAME, &plain()).unwrap();
+    assert_eq!(whole.natives(), natives(&["a", "b"]));
+    let id = world.id("a");
+    let before = identity(&picked, &id);
+    assert_eq!(before, identity(&whole, &id));
+    assert!(before.2.is_some(), "the session has a project");
+    assert_eq!(before.3.len(), 1, "and a message");
+    assert_eq!(before.1.stream_state, StreamState::Indexed);
+
+    // A later whole read over the same projection moves none of them.
+    picked.ingest(&world, &BY_NAME, &plain()).unwrap();
+    assert_eq!(picked.natives(), natives(&["a", "b"]));
+    assert_eq!(identity(&picked, &id), before);
+}
+
+#[test]
+fn case_02_a_project_takes_in_on_component_boundaries() {
+    let world = World::new();
+    let a = world.session("a", "/w/a", "alpha body");
+    let sub = world.session("sub", "/w/a/sub", "sub body");
+    let sibling = world.session("sibling", "/w/a-b", "sibling body");
+    let locked = Locked::new(&world.root, &[&sibling]);
+    a_whole_read_fails(&world, &BY_NAME, &locked);
+
+    let mut run = Run::new();
+    let opts = world.options(taking_in(&["/w/a"], &[]));
+    let (report, files) = run.ingest(&world, &BY_NAME, &opts).unwrap();
+    drop(locked);
+
+    assert_eq!(paths(&files), BTreeSet::from([a.as_str(), sub.as_str()]));
+    assert_eq!(run.natives(), natives(&["a", "sub"]));
+    assert_eq!(selected(&report), ["a", "sub"]);
+    assert_eq!(report.files_skimmed, 2);
+    assert!(!report.project_clause_skipped);
+    assert!(report.excluded_sessions.is_empty());
+    assert_eq!(report.files_mismatched, 0);
+    assert!(!run.ledger_text().contains("sibling body"));
+}
+
+#[test]
+fn case_03_a_file_whose_content_names_another_session_is_refused() {
+    let world = World::new();
+    // Named `a`; its content says it is `c`.
+    let a = "sessions/+w+app/a.jsonl";
+    world.write(
+        a,
+        &[
+            opening("c", Some("/w/app"), None),
+            message("c", "gamma body"),
+        ],
+    );
+    world.session("good", "/w/app", "good body");
+
+    let mut run = Run::new();
+    // `c` is taken in as well: under another session's name its content is
+    // refused all the same.
+    let opts = world.options(taking_in(&[], &["a", "c", "good"]));
+    let (report, files) = run.ingest(&world, &BY_NAME, &opts).unwrap();
+
+    assert_eq!(report.files_skimmed, 2);
+    assert_eq!(report.files_mismatched, 1);
+    assert_eq!(
+        report.selection_notes(KIND),
+        ["named: 1 files picked by name did not match their content; not read"]
+    );
+    // `c` has no file of its own name.
+    assert_eq!(report.sessions_not_found, 1);
+    assert_eq!(report.excluded_sessions, ids_of(&world, &["c"]));
+    assert_eq!(selected(&report), ["good"]);
+    // Nothing of `c` is in the store or the ledger.
+    assert_eq!(run.natives(), natives(&["good"]));
+    assert_eq!(
+        run.journaled_sessions(),
+        BTreeSet::from(["good".to_owned()])
+    );
+    assert!(!paths(&files).contains(a));
+    let text = run.ledger_text();
+    assert!(text.contains("good body") && !text.contains("gamma body"));
+    assert!(
+        queries::cursor_state(run.store.conn(), &world.runtime.id, a)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn case_05_exclude_wins_over_include_and_an_earlier_stores_source_subtracts() {
+    let world = World::new();
+    let a = world.session("a", "/w/app", "alpha body");
+    let b = world.session("b", "/w/app/private", "beta body");
+    let c = world.session("c", "/w/other", "gamma body");
+    let d = world.session("d", "/w/other", "delta body");
+
+    // Exclude wins. `b` is named, and its folder is left out; `c` is named,
+    // and left out by id, so it is not even opened.
+    let locked = Locked::new(&world.root, &[&c, &d]);
+    let mut run = Run::new();
+    let opts = world.options(source(
+        Some(filter(&[], &["a", "b", "c"])),
+        filter(&["/w/app/private"], &["c"]),
+    ));
+    let (report, files) = run.ingest(&world, &BY_NAME, &opts).unwrap();
+    drop(locked);
+    assert_eq!(paths(&files), BTreeSet::from([a.as_str()]));
+    assert_eq!(run.natives(), natives(&["a"]));
+    assert_eq!(report.files_skimmed, 2);
+    assert_eq!(report.excluded_sessions, ids_of(&world, &["b"]));
+    assert_eq!(selected(&report), ["a"]);
+    assert_eq!((report.files_mismatched, report.sessions_not_found), (0, 0));
+    let text = run.ledger_text();
+    assert!(text.contains("alpha body"));
+    for withheld in ["beta body", "gamma body", "delta body"] {
+        assert!(!text.contains(withheld), "{withheld}");
+    }
+
+    // An earlier store's source subtracts. This source reads its whole root,
+    // less what the earlier one selects by id and by project.
+    let mut later = Run::new();
+    let opts = world.options(EffectiveSelection {
+        own: SourceFilters::default(),
+        shadowed_by: vec![SourceFilters {
+            include: Some(filter(&["/w/other"], &["a"])),
+            exclude: FilterSet::default(),
+        }],
+        root_read_whole: false,
+    });
+    let (report, files) = later.ingest(&world, &BY_NAME, &opts).unwrap();
+    assert_eq!(paths(&files), BTreeSet::from([b.as_str()]));
+    assert_eq!(later.natives(), natives(&["b"]));
+    assert_eq!(report.files_skimmed, 4);
+    assert_eq!(report.excluded_sessions, ids_of(&world, &["a", "c", "d"]));
+    assert_eq!(selected(&report), ["b"]);
+    assert_eq!((report.sessions, report.projects), (1, 1));
+    // What the pass withholds is never counted as discovered.
+    assert_eq!(
+        later.instrument.snapshot().get(Metric::SessionsDiscovered),
+        1
+    );
+    let text = later.ledger_text();
+    assert!(text.contains("beta body"));
+    for withheld in ["alpha body", "gamma body", "delta body"] {
+        assert!(!text.contains(withheld), "{withheld}");
+    }
+}
+
+/// Everything a projection holds that a metadata pass and its capture write.
+fn projection(run: &Run, world: &World) -> String {
+    let conn = run.store.conn();
+    let messages: Vec<(String, String, i64, Option<String>)> = conn
+        .prepare("SELECT timeline_id, session_id, ordinal, content FROM message ORDER BY 1")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let cursors: Vec<_> = queries::cursor_sources_with_prefix(conn, &world.runtime.id, "")
+        .unwrap()
+        .into_iter()
+        .map(|(path, stream, session)| {
+            let cursor = queries::cursor_state(conn, &world.runtime.id, &path)
+                .unwrap()
+                .unwrap();
+            (
+                path,
+                stream,
+                session,
+                cursor.checkpoint,
+                cursor.active_generation,
+                cursor.highest_generation,
+            )
+        })
+        .collect();
+    format!(
+        "{:#?}\n{:#?}\n{:#?}\n{messages:#?}\n{cursors:#?}",
+        queries::all_runtimes(conn).unwrap(),
+        queries::all_projects(conn).unwrap(),
+        queries::all_sessions(conn).unwrap(),
+    )
+}
+
+#[test]
+fn case_06_no_selections_and_a_plain_selection_journal_and_apply_the_same() {
+    let world = World::new();
+    world.session("a", "/w/app", "alpha body");
+    world.child("kid", "a", "/w/app", "kid body");
+    world.session("b", "/w/other", "beta body");
+    world.internal("aux", Some("a"), "/w/app", "aux body");
+    world.note("plain", Some("/w/app"), "/w/app");
+    world.database();
+
+    let mut none = Run::new();
+    let (none_report, none_files) = none.ingest(&world, &BY_NAME, &plain()).unwrap();
+
+    // A source that is its whole root, with nothing left out and no earlier
+    // store: the pass is the one a record with no selections runs.
+    let opts = world.options(EffectiveSelection::default());
+    assert!(opts.folder_policy_is_empty(&world.runtime.id));
+    let mut whole = Run::new();
+    let (report, files) = whole.ingest(&world, &BY_NAME, &opts).unwrap();
+
+    // The ledgers hold the same entries, byte for byte, and the projections
+    // the same rows.
+    let entries = scan_ledger(&none.ledger_dir).unwrap().entries;
+    assert!(entries.len() > 8, "{}", entries.len());
+    assert_eq!(entries, scan_ledger(&whole.ledger_dir).unwrap().entries);
+    assert_eq!(projection(&none, &world), projection(&whole, &world));
+    assert_eq!(
+        none.natives(),
+        natives(&["a", "b", "db-one", "db-two", "kid"])
+    );
+    assert_eq!(notes(&none), ["note-plain"]);
+
+    let counted = |report: &MetaReport| {
+        (
+            report.files_matched,
+            report.files_skimmed,
+            report.files_unidentified,
+            report.files_inventory_only,
+            report.sessions,
+            report.projects,
+        )
+    };
+    assert_eq!(counted(&none_report), counted(&report));
+    assert_eq!(paths(&none_files), paths(&files));
+    for report in [&none_report, &report] {
+        assert!(report.selected.is_empty() && report.excluded_sessions.is_empty());
+        assert_eq!((report.files_mismatched, report.sessions_not_found), (0, 0));
+        assert!(report.selection_notes(KIND).is_empty());
+    }
+    assert_eq!(
+        none.instrument.snapshot().get(Metric::SessionsDiscovered),
+        whole.instrument.snapshot().get(Metric::SessionsDiscovered)
+    );
+}
+
+#[test]
+fn case_07_a_child_comes_with_its_root_and_only_with_it() {
+    let world = World::new();
+    let root = world.session("root", "/w/app", "root body");
+    let kid = world.child("kid", "root", "/w/app", "kid body");
+    // Another tree, not taken in: its root, a child in its folder, and a
+    // child whose transcript sits at the top under its own name.
+    let other = world.session("other", "/w/app", "other body");
+    let other_kid = world.child("other-kid", "other", "/w/app", "other kid body");
+    let loose = "sessions/+w+app/loose.jsonl";
+    world.write(
+        loose,
+        &[
+            opening("loose", None, Some("other")),
+            message("loose", "loose body"),
+        ],
+    );
+    let locked = Locked::new(&world.root, &[&other, &other_kid]);
+
+    let mut run = Run::new();
+    // Both of those children are named. A child goes where its root goes.
+    let opts = world.options(taking_in(&[], &["root", "other-kid", "loose"]));
+    let (report, files) = run.ingest(&world, &BY_NAME, &opts).unwrap();
+    drop(locked);
+
+    assert_eq!(paths(&files), BTreeSet::from([root.as_str(), kid.as_str()]));
+    assert_eq!(run.natives(), natives(&["kid", "root"]));
+    assert_eq!(
+        report.selected,
+        BTreeMap::from([("root".to_owned(), world.id("root"))])
+    );
+    let row = queries::session(run.store.conn(), &world.id("kid"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.parent_session_id, Some(world.id("root")));
+    // `loose` was opened, by its own name. Its root is not taken in, so
+    // nothing of it is kept, and no row is left to stand in for that root.
+    assert_eq!(report.files_skimmed, 3);
+    assert_eq!(report.files_mismatched, 0);
+    assert_eq!(
+        report.excluded_sessions,
+        ids_of(&world, &["loose", "other"])
+    );
+    assert_eq!(
+        run.journaled_sessions(),
+        BTreeSet::from(["kid".to_owned(), "root".to_owned()])
+    );
+    // `other-kid` owns no path: its transcript is its root's to pick.
+    assert_eq!(report.sessions_not_found, 1);
+    let text = run.ledger_text();
+    assert!(text.contains("kid body"));
+    assert!(!text.contains("loose body") && !text.contains("other"));
+}
+
+#[test]
+fn case_13_a_file_picked_by_project_must_report_a_folder_under_it() {
+    let world = World::new();
+    let at = |native: &str, cwd: Option<&str>, body: &str| {
+        // Every one sits in the taken-in project's folder by its name.
+        let relative = format!("sessions/+w+app/{native}.jsonl");
+        world.write(
+            &relative,
+            &[opening(native, cwd, None), message(native, body)],
+        );
+    };
+    at("inside", Some("/w/app"), "inside body");
+    at("deeper", Some("/w/app/sub"), "deeper body");
+    // Its content reports a folder outside the project.
+    at("moved", Some("/elsewhere"), "moved body");
+    // Its content reports no folder: nothing against its name, and no folder
+    // recorded for a project to select it by.
+    at("silent", None, "silent body");
+    // Named as well: its folder is not what it was opened for.
+    at("named", Some("/elsewhere"), "named body");
+
+    let mut run = Run::new();
+    let opts = world.options(taking_in(&["/w/app"], &["named"]));
+    let (report, _) = run.ingest(&world, &BY_NAME, &opts).unwrap();
+
+    assert_eq!(report.files_skimmed, 5);
+    assert_eq!(report.files_mismatched, 1);
+    assert_eq!(report.selection_notes(KIND).len(), 1);
+    assert_eq!(run.natives(), natives(&["deeper", "inside", "named"]));
+    assert_eq!(selected(&report), ["deeper", "inside", "named"]);
+    assert_eq!(
+        report.excluded_sessions,
+        ids_of(&world, &["moved", "silent"])
+    );
+    let text = run.ledger_text();
+    assert!(!text.contains("moved body") && !text.contains("silent body"));
+}
+
+#[test]
+fn case_14_a_whole_pass_keeps_what_its_source_selects_internal_sources_included() {
+    let world = World::new();
+    world.session("keep", "/w/keep", "keep body");
+    world.session("drop", "/w/drop", "drop body");
+    // Sources kept for the ledger alone. One hangs under each session; two
+    // hang under nothing.
+    world.internal("keep-aux", Some("keep"), "/w/keep", "keep aux body");
+    world.internal("drop-aux", Some("drop"), "/w/drop", "drop aux body");
+    world.internal("lone-keep", None, "/w/keep", "lone keep body");
+    world.internal("lone-drop", None, "/w/drop", "lone drop body");
+
+    // The whole root, less a folder.
+    let mut run = Run::new();
+    let opts = world.options(source(None, filter(&["/w/drop"], &[])));
+    let (report, files) = run.ingest(&world, &BY_NAME, &opts).unwrap();
+
+    assert_eq!(report.files_skimmed, 6);
+    assert_eq!(files.len(), 3);
+    assert_eq!(run.natives(), natives(&["keep"]));
+    assert_eq!(selected(&report), ["keep"]);
+    assert_eq!(
+        report.excluded_sessions,
+        ids_of(&world, &["drop", "drop-aux", "lone-drop"])
+    );
+    // An internal source is captured raw with what it hangs under, and not
+    // otherwise: nothing of an unselected session reaches the ledger.
+    let text = run.ledger_text();
+    for kept in ["keep body", "keep aux body", "lone keep body"] {
+        assert!(text.contains(kept), "{kept}");
+    }
+    for withheld in ["drop body", "drop aux body", "lone drop body"] {
+        assert!(!text.contains(withheld), "{withheld}");
+    }
+
+    // The same by session id.
+    let mut by_id = Run::new();
+    let opts = world.options(source(None, filter(&[], &["keep", "lone-keep"])));
+    let (report, _) = by_id.ingest(&world, &BY_NAME, &opts).unwrap();
+    assert_eq!(by_id.natives(), natives(&["drop"]));
+    assert_eq!(
+        report.excluded_sessions,
+        ids_of(&world, &["keep", "keep-aux", "lone-keep"])
+    );
+    let text = by_id.ledger_text();
+    for kept in ["drop body", "drop aux body", "lone drop body"] {
+        assert!(text.contains(kept), "{kept}");
+    }
+    for withheld in ["keep body", "keep aux body", "lone keep body"] {
+        assert!(!text.contains(withheld), "{withheld}");
+    }
+}
+
+#[test]
+fn case_15_a_held_session_the_pass_did_not_pick_is_left_as_it_is() {
+    let world = World::new();
+    world.session("a", "/w/app", "alpha body");
+    let b = world.session("b", "/w/app", "beta body");
+    let mut run = Run::new();
+    run.ingest(&world, &BY_NAME, &plain()).unwrap();
+
+    let id = world.id("b");
+    let held = |run: &Run| {
+        let cursor = queries::cursor_state(run.store.conn(), &world.runtime.id, &b)
+            .unwrap()
+            .unwrap();
+        (
+            identity(run, &id),
+            cursor.checkpoint,
+            cursor.active_generation,
+            cursor.highest_generation,
+            cursor.session_id,
+        )
+    };
+    let before = held(&run);
+    assert_eq!(before.0.1.stream_state, StreamState::Indexed);
+
+    // The source now takes in `a` alone. `b` grows meanwhile, and is not
+    // opened.
+    let mut grown = std::fs::read(world.root.join(&b)).unwrap();
+    grown.extend_from_slice(b"{\"type\":\"message\",\"id\":\"b-2\",\"body\":\"beta grows\"}\n");
+    std::fs::write(world.root.join(&b), grown).unwrap();
+    let locked = Locked::new(&world.root, &[&b]);
+    let opts = world.options(taking_in(&[], &["a"]));
+    let (report, files) = run.ingest(&world, &BY_NAME, &opts).unwrap();
+    drop(locked);
+
+    // Its rows, its cursor and its readiness are untouched, and no field of
+    // the report names it.
+    assert_eq!(held(&run), before);
+    assert_eq!(run.natives(), natives(&["a", "b"]));
+    assert!(!paths(&files).contains(b.as_str()));
+    assert!(report.excluded_sessions.is_empty());
+    assert_eq!(selected(&report), ["a"]);
+    assert_eq!((report.files_mismatched, report.sessions_not_found), (0, 0));
+    assert_eq!((report.files_matched, report.files_skimmed), (1, 1));
+    assert!(!run.ledger_text().contains("beta grows"));
+}
+
+#[test]
+fn a_file_that_names_no_session_keeps_its_fact_only_where_the_source_selects_it() {
+    let world = World::new();
+    world.session("keep", "/w/keep", "keep body");
+    world.note("keep", Some("/w/keep"), "/w/keep");
+    world.note("drop", Some("/w/drop"), "/w/drop");
+    world.note("bare", None, "/w/keep");
+
+    // No selection: every such fact is kept, as always.
+    let mut none = Run::new();
+    let (report, _) = none.ingest(&world, &BY_NAME, &plain()).unwrap();
+    assert_eq!(notes(&none), ["note-bare", "note-drop", "note-keep"]);
+    assert_eq!(report.files_unidentified, 3);
+
+    // The whole root less a folder: the fact from that folder is dropped.
+    let mut less = Run::new();
+    let opts = world.options(source(None, filter(&["/w/drop"], &[])));
+    let (report, _) = less.ingest(&world, &BY_NAME, &opts).unwrap();
+    assert_eq!(notes(&less), ["note-bare", "note-keep"]);
+    assert_eq!(report.files_unidentified, 3);
+    assert!(!less.ledger_text().contains("note-drop"));
+
+    // A project, read while another source reads the root whole: only a fact
+    // whose own source reports a folder under the project.
+    let mut by_project = Run::new();
+    let opts = world.options(EffectiveSelection {
+        own: SourceFilters {
+            include: Some(filter(&["/w/keep"], &[])),
+            exclude: FilterSet::default(),
+        },
+        shadowed_by: Vec::new(),
+        root_read_whole: true,
+    });
+    by_project.ingest(&world, &BY_NAME, &opts).unwrap();
+    assert_eq!(notes(&by_project), ["note-keep"]);
+    assert_eq!(by_project.natives(), natives(&["keep"]));
+
+    // Sessions alone: no id can show such a fact selected.
+    let mut by_session = Run::new();
+    let opts = world.options(taking_in(&[], &["keep", "note-keep", "note-bare"]));
+    let (report, _) = by_session.ingest(&world, &BY_NAME, &opts).unwrap();
+    assert!(notes(&by_session).is_empty());
+    assert_eq!(by_session.natives(), natives(&["keep"]));
+    assert_eq!((report.files_skimmed, report.files_unidentified), (3, 2));
+    assert!(!by_session.ledger_text().contains("note-"));
+}
+
+#[test]
+fn a_withheld_session_has_its_interrupted_capture_retired() {
+    let world = World::new();
+    world.session("kept", "/w/app", "kept body");
+    world.session("dropped", "/w/app", "dropped body");
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_progressive(&dir.path().join("projection.sqlite")).unwrap();
+    let instrument = Instrument::new();
+    let meta = |store: &mut Store, opts: &IngestOptions| {
+        meta_ingest_into(
+            &BY_NAME,
+            &world.runtime,
+            &world.root,
+            store,
+            opts,
+            &instrument,
+            None,
+        )
+        .unwrap()
+    };
+
+    // A first load reads one session to its end and stops inside the other.
+    let (_, files) = meta(&mut store, &plain());
+    let (kept, dropped): (Vec<SessionFile>, Vec<SessionFile>) = files
+        .into_iter()
+        .partition(|file| file.native_session_id == "kept");
+    stream_backfill_into(
+        &BY_NAME,
+        &world.runtime,
+        &world.root,
+        &mut store,
+        &kept,
+        &plain(),
+        &instrument,
+        None,
+    )
+    .unwrap();
+    reserve_unsealed_generation(
+        &BY_NAME,
+        &world.runtime,
+        &mut store,
+        &dropped[0],
+        3,
+        &instrument,
+    )
+    .unwrap();
+    assert_eq!(
+        queries::incomplete_cursors(store.conn(), &world.runtime.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    // The interrupted source holds the load open.
+    assert!(store.finish_progressive_load().is_err());
+
+    // A pass whose source selects that session leaves it interrupted.
+    let (report, _) = meta(
+        &mut store,
+        &world.options(taking_in(&[], &["kept", "dropped"])),
+    );
+    assert!(report.excluded_sessions.is_empty());
+    assert!(store.finish_progressive_load().is_err());
+
+    // A pass whose source leaves it out withholds it, and retires its
+    // capture: nothing waits for it any longer.
+    let (report, files) = meta(
+        &mut store,
+        &world.options(source(None, filter(&[], &["dropped"]))),
+    );
+    assert_eq!(report.excluded_sessions, ids_of(&world, &["dropped"]));
+    assert_eq!(files.len(), 1);
+    store.finish_progressive_load().unwrap();
+    // Its history stays.
+    let mut held: Vec<_> = queries::all_sessions(store.conn())
+        .unwrap()
+        .into_iter()
+        .map(|row| row.native_session_id)
+        .collect();
+    held.sort();
+    assert_eq!(held, natives(&["dropped", "kept"]));
+}
+
+#[test]
+fn a_withheld_session_leaves_no_placeholder_is_not_discovered_and_has_its_capture_retired() {
+    let world = World::new();
+    world.session("root", "/w/app", "root body");
+    let other = world.session("other", "/w/app", "other body");
+    // A child kept under its own name, which hangs under `other`.
+    let loose = "sessions/+w+app/loose.jsonl";
+    world.write(
+        loose,
+        &[
+            opening("loose", None, Some("other")),
+            message("loose", "loose body"),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_progressive(&dir.path().join("projection.sqlite")).unwrap();
+    let first = Instrument::new();
+
+    // A first load reads `root` and `other` to their ends and stops inside
+    // `loose`.
+    let (_, files) = meta_ingest_into(
+        &BY_NAME,
+        &world.runtime,
+        &world.root,
+        &mut store,
+        &plain(),
+        &first,
+        None,
+    )
+    .unwrap();
+    let (ended, interrupted): (Vec<SessionFile>, Vec<SessionFile>) = files
+        .into_iter()
+        .partition(|file| file.native_session_id != "loose");
+    stream_backfill_into(
+        &BY_NAME,
+        &world.runtime,
+        &world.root,
+        &mut store,
+        &ended,
+        &plain(),
+        &first,
+        None,
+    )
+    .unwrap();
+    reserve_unsealed_generation(
+        &BY_NAME,
+        &world.runtime,
+        &mut store,
+        &interrupted[0],
+        3,
+        &first,
+    )
+    .unwrap();
+    assert!(store.finish_progressive_load().is_err());
+
+    // The source now takes in `root` and `loose` by id. `loose` is opened by
+    // its own name; the session it hangs under is not taken in, and is not
+    // opened.
+    let locked = Locked::new(&world.root, &[&other]);
+    let ledger_dir = dir.path().join("ledger");
+    let mut ledger = Ledger::open(&ledger_dir).unwrap();
+    let counted = Instrument::new();
+    let (report, files) = meta_ingest_into(
+        &BY_NAME,
+        &world.runtime,
+        &world.root,
+        &mut store,
+        &world.options(taking_in(&[], &["root", "loose"])),
+        &counted,
+        Some(&mut ledger),
+    )
+    .unwrap();
+    ledger.flush().unwrap();
+    drop(locked);
+
+    assert_eq!(report.files_skimmed, 2);
+    assert_eq!(
+        report.excluded_sessions,
+        ids_of(&world, &["loose", "other"])
+    );
+    assert_eq!(selected(&report), ["root"]);
+    assert_eq!(paths(&files).len(), 1);
+    // No row of this pass stands in for the session `loose` hangs under: the
+    // journaled batch names `root` alone.
+    let mut journaled = BTreeSet::new();
+    for entry in scan_ledger(&ledger_dir).unwrap().entries {
+        if let LedgerEntry::Meta { payload, .. } = entry {
+            for op in LedgerMetadata::decode(&payload).unwrap().ops {
+                if let IngestOp::SessionMeta(row) = op {
+                    journaled.insert(row.native_session_id);
+                }
+            }
+        }
+    }
+    assert_eq!(journaled, BTreeSet::from(["root".to_owned()]));
+    // Only what the pass keeps is counted as discovered.
+    assert_eq!(counted.snapshot().get(Metric::SessionsDiscovered), 1);
+    // The withheld session's interrupted capture is retired: nothing waits
+    // for it any longer, and its history stays.
+    store.finish_progressive_load().unwrap();
+    assert!(
+        queries::session(store.conn(), &world.id("loose"))
+            .unwrap()
+            .is_some()
+    );
 }
