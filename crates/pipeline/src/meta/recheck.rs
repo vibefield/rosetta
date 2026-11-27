@@ -24,6 +24,11 @@ pub struct AdmissionSources {
     /// The names the inventory picked by, when it opened only chosen
     /// sessions; `None` when it read its whole root.
     pick: Option<PickNames>,
+    /// The inventory's runtime has no selection, so it opened nothing.
+    opened_nothing: bool,
+    /// The transcripts the inventory refused for what they held, by the path
+    /// each is rostered by. Only [`AdmissionSources::considered`] reads them.
+    refused: BTreeSet<String>,
 }
 
 pub struct AdmissionCheck {
@@ -47,6 +52,34 @@ impl AdmissionSources {
 
     pub(super) fn picked_by(&mut self, names: PickNames) {
         self.pick = Some(names);
+    }
+
+    /// The inventory's runtime has no selection: it picked by no name, and
+    /// considered nothing.
+    pub(super) fn opened_nothing(&mut self) {
+        self.pick = Some(PickNames::default());
+        self.opened_nothing = true;
+    }
+
+    /// The transcripts the inventory refused, by the path each is rostered
+    /// by. A recheck adds none: one that refuses a re-read source asks for a
+    /// full admission, which takes a new inventory.
+    pub(super) fn refused(&mut self, paths: BTreeSet<String>) {
+        self.refused = paths;
+    }
+
+    /// [`super::MetaReport::considered`]: whether the finished inventory read
+    /// a source at `relative_path`, or would read one that appeared there.
+    pub(super) fn considered(&self, adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
+        if !self.complete || self.opened_nothing {
+            return false;
+        }
+        match &self.pick {
+            None => true,
+            Some(names) => {
+                names.admits(adapter, relative_path) && !self.refused.contains(relative_path)
+            }
+        }
     }
 
     /// The names the inventory picked by, for a path seen after it: `Some`

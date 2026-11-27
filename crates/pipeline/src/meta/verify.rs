@@ -72,6 +72,10 @@ pub(super) struct Settled {
     pub withheld: BTreeSet<String>,
     /// Sources whose content did not match the name they were picked by.
     pub mismatched: usize,
+    /// The transcripts refused, alone or with their session, by the path
+    /// each is rostered by. A document or a database is never among them for
+    /// a member it refused: the pass read its other members.
+    pub refused: BTreeSet<String>,
     /// The root session of every session the pass keeps: native id, then
     /// session id.
     pub selected: BTreeMap<String, String>,
@@ -408,6 +412,9 @@ pub(super) fn settle(
             } else {
                 settled.withheld.insert(note.session_id.clone());
                 refused.insert(file_of(note));
+                if note.driver == StreamDriver::JsonLines {
+                    settled.refused.insert(note.relative_path.clone());
+                }
             }
         }
     } else {
@@ -418,6 +425,7 @@ pub(super) fn settle(
     // verified; with none, it is withheld, as a refusal withholds it.
     for (file, session) in &output.refused {
         refused.insert(file.as_str());
+        settled.refused.insert(file.clone());
         if !held.contains(session.as_str()) {
             settled.withheld.insert(session.clone());
         }

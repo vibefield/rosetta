@@ -661,6 +661,16 @@ fn case_09_a_runtime_with_no_selection_opens_nothing() {
         MetaReport::no_selection_note(KIND),
         "named: no selection for this runtime; nothing read"
     );
+    // It considered no path, and neither did a report no inventory made.
+    for path in [
+        a.as_str(),
+        b.as_str(),
+        db.as_str(),
+        "sessions/+w+new/new.jsonl",
+    ] {
+        assert!(!report.considered(&BY_NAME, path), "{path}");
+        assert!(!MetaReport::default().considered(&BY_NAME, path), "{path}");
+    }
 
     // What an empty root yields: the runtime's own row, and nothing else.
     let empty = World::new();
@@ -988,6 +998,8 @@ fn case_03_a_file_whose_content_names_another_session_is_refused() {
         BTreeSet::from(["good".to_owned()])
     );
     assert!(!paths(&files).contains(a));
+    assert!(!report.considered(&BY_NAME, a));
+    assert!(report.considered(&BY_NAME, "sessions/+w+app/good.jsonl"));
     let text = run.ledger_text();
     assert!(text.contains("good body") && !text.contains("gamma body"));
     assert!(
@@ -1031,6 +1043,13 @@ fn a_stray_copy_of_a_chosen_sessions_transcript_is_refused_alone() {
             .is_none()
     );
     assert!(!run.ledger_text().contains(copy));
+    // The report says the pass did not consider the copy's path, though its
+    // name was picked; it considered the two transcripts it kept, and a path
+    // that appears later under the project.
+    assert!(!report.considered(&BY_NAME, copy));
+    assert!(report.considered(&BY_NAME, &good));
+    assert!(report.considered(&BY_NAME, &other));
+    assert!(report.considered(&BY_NAME, "sessions/+w+app/later.jsonl"));
     // The session it copies keeps its own transcript: it is withheld from
     // nothing, and is what a whole read makes of it.
     assert!(report.excluded_sessions.is_empty());
@@ -1194,6 +1213,18 @@ fn case_06_no_selections_and_a_plain_selection_journal_and_apply_the_same() {
         none.instrument.snapshot().get(Metric::SessionsDiscovered),
         whole.instrument.snapshot().get(Metric::SessionsDiscovered)
     );
+    // Either pass considered every path, listed or not.
+    for report in [&none_report, &report] {
+        for path in [
+            "sessions/+w+app/a.jsonl",
+            "sessions/+w+other/b.jsonl",
+            "agent.db",
+            "sessions/+w+new/new.jsonl",
+            "notes.txt",
+        ] {
+            assert!(report.considered(&BY_NAME, path), "{path}");
+        }
+    }
 }
 
 #[test]
@@ -1312,6 +1343,12 @@ fn case_13_a_file_picked_by_project_must_report_a_folder_under_it() {
     );
     let text = run.ledger_text();
     assert!(!text.contains("moved body") && !text.contains("silent body"));
+    // A transcript refused with its session was not considered. One whose
+    // session the selection did not keep was: the pass read it, and refused
+    // nothing of what it held.
+    assert!(!report.considered(&BY_NAME, "sessions/+w+app/moved.jsonl"));
+    assert!(report.considered(&BY_NAME, "sessions/+w+app/silent.jsonl"));
+    assert!(report.considered(&BY_NAME, "sessions/+w+app/inside.jsonl"));
 }
 
 #[test]
@@ -1348,6 +1385,15 @@ fn case_14_a_whole_pass_keeps_what_its_source_selects_internal_sources_included(
     for withheld in ["drop body", "drop aux body", "lone drop body"] {
         assert!(!text.contains(withheld), "{withheld}");
     }
+    // A pass that read its whole root considered every path, those of the
+    // sessions it did not keep among them.
+    for path in [
+        "sessions/+w+keep/keep.jsonl",
+        "sessions/+w+drop/drop.jsonl",
+        "sessions/+w+new/new.jsonl",
+    ] {
+        assert!(report.considered(&BY_NAME, path), "{path}");
+    }
 
     // The same by session id.
     let mut by_id = Run::new();
@@ -1370,7 +1416,7 @@ fn case_14_a_whole_pass_keeps_what_its_source_selects_internal_sources_included(
 #[test]
 fn case_15_a_held_session_the_pass_did_not_pick_is_left_as_it_is() {
     let world = World::new();
-    world.session("a", "/w/app", "alpha body");
+    let a = world.session("a", "/w/app", "alpha body");
     let b = world.session("b", "/w/app", "beta body");
     let mut run = Run::new();
     run.ingest(&world, &BY_NAME, &plain()).unwrap();
@@ -1411,6 +1457,13 @@ fn case_15_a_held_session_the_pass_did_not_pick_is_left_as_it_is() {
     assert_eq!((report.files_mismatched, report.sessions_not_found), (0, 0));
     assert_eq!((report.files_matched, report.files_skimmed), (1, 1));
     assert!(!run.ledger_text().contains("beta grows"));
+    // The report says the pass did not consider `b`'s path. It considered
+    // `a`'s, and the paths of `a`'s that its names admit and the walk did not
+    // list: under another folder, and in `a`'s own tree.
+    assert!(!report.considered(&BY_NAME, &b));
+    assert!(report.considered(&BY_NAME, &a));
+    assert!(report.considered(&BY_NAME, "sessions/+w+moved/a.jsonl"));
+    assert!(report.considered(&BY_NAME, "sessions/+w+app/a/later.jsonl"));
 }
 
 #[test]

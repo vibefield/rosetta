@@ -148,6 +148,29 @@ impl MetaReport {
     pub fn no_selection_note(name: &str) -> String {
         format!("{name}: no selection for this runtime; nothing read")
     }
+
+    /// Whether the inventory that made this report read a source at
+    /// `relative_path`, or would read one that appeared there. Nothing is
+    /// opened to answer.
+    ///
+    /// `relative_path` is the path a source is rostered by
+    /// ([`SessionFile::relative_path`]); a member of a document or of a
+    /// shared database is asked by the file that holds it.
+    ///
+    /// - A pass with no selection, or one that read its whole root: every
+    ///   path.
+    /// - A pass that opened only chosen sessions: a path its names admit,
+    ///   unless the pass refused the transcript there for what it held. A
+    ///   document or a database one of whose members was refused is still
+    ///   considered: the pass read its other members.
+    /// - A runtime with no selection: no path.
+    /// - A report no inventory made: no path.
+    ///
+    /// The answer travels with [`MetaReport::admission_sources`]: once they
+    /// are taken from the report, it answers as a report no inventory made.
+    pub fn considered(&self, adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
+        self.admission_sources.considered(adapter, relative_path)
+    }
 }
 
 /// How one pass reads its runtime: [`IngestOptions::selection`]'s answer,
@@ -495,6 +518,7 @@ pub(crate) fn plan_inventory(
         report.files_mismatched = settled.mismatched;
         report.selected = settled.selected;
         report.excluded_sessions = settled.withheld;
+        report.admission_sources.refused(settled.refused);
     }
     report
         .excluded_sessions
@@ -510,9 +534,7 @@ pub(crate) fn plan_inventory(
             report.excluded_sessions.extend(picked.left_out);
             report.admission_sources.picked_by(picked.names);
         }
-        (None, Pass::Nothing) => report
-            .admission_sources
-            .picked_by(pick::PickNames::default()),
+        (None, Pass::Nothing) => report.admission_sources.opened_nothing(),
         (None, _) => {}
     }
     report.admission_sources.finish_inventory();
