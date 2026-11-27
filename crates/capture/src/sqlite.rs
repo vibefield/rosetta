@@ -218,6 +218,13 @@ impl DbSnapshot {
             .and_then(|mut stmt| rows::collect(&mut stmt, bind))
             .map_err(rows::RowsError::into_capture)
     }
+
+    /// The names of the copy's tables (`sqlite_master`, type `table`), listed
+    /// as the in-place reader lists them ([`ReadTxn::tables`]).
+    pub fn tables(&self) -> Result<std::collections::BTreeSet<String>, CaptureError> {
+        rows::tables(&self.conn)
+            .map_err(|error| CaptureError::InvalidConfig(format!("listing tables: {error}")))
+    }
 }
 
 #[cfg(test)]

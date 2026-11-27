@@ -5,6 +5,8 @@
 //! database was read: a revision hashed over them cannot tell the reads
 //! apart.
 
+use std::collections::BTreeSet;
+
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, Statement};
 use serde_json::{Map, Value};
@@ -40,6 +42,15 @@ impl RowsError {
             Self::Column { name, error } => format!("reading column {name}: {error}"),
         })
     }
+}
+
+/// The names of a database's tables (`sqlite_master`, type `table`): the one
+/// table lister every read of an agent's database goes through, the copy's
+/// and the in-place reader's alike, so a plan chosen by them is chosen on the
+/// same list.
+pub(super) fn tables(conn: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    stmt.query_map([], |row| row.get::<_, String>(0))?.collect()
 }
 
 pub(super) fn prepare<'c>(conn: &'c Connection, sql: &str) -> Result<Statement<'c>, RowsError> {

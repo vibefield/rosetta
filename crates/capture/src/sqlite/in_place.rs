@@ -15,7 +15,8 @@
 //!   built to read any name that begins `file:` as a URI. So a path that is
 //!   not absolute is refused; an absolute one begins at its root, never with
 //!   `file:`.
-//! - The connection runs `PRAGMA query_only = ON` and the copy's busy timeout.
+//! - The connection runs `PRAGMA query_only = ON` and the reader's busy
+//!   timeout ([`Bounds::busy_timeout`]).
 //! - [`DbReader::read`] runs its closure inside ONE deferred read transaction:
 //!   the first statement takes the snapshot, every statement the closure runs
 //!   sees that one committed state, and the transaction ends when the closure
@@ -169,10 +170,12 @@ impl DbReader {
     }
 
     /// Run `f` inside one read transaction: every statement it runs sees one
-    /// committed state of the database. `Ok(None)`: busy past the copy's own
-    /// bound. A busy or locked step anywhere rolls back and runs `f` again,
-    /// so `f` must build its answer afresh on every call. An error from `f`
-    /// rolls back and is returned as it is. Reads do not nest.
+    /// committed state of the database. `Ok(None)`: busy past the reader's
+    /// bound ([`Bounds::COPY`] unless it was opened with
+    /// [`open_in_place_bounded`]). A busy or locked step anywhere rolls back
+    /// and runs `f` again, so `f` must build its answer afresh on every call.
+    /// An error from `f` rolls back and is returned as it is. Reads do not
+    /// nest.
     pub fn read<T>(
         &self,
         mut f: impl FnMut(&ReadTxn<'_>) -> Result<T, CaptureError>,
@@ -265,15 +268,7 @@ impl ReadTxn<'_> {
     /// read in this transaction.
     pub fn tables(&self) -> Result<BTreeSet<String>, CaptureError> {
         self.ensure_open()?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .map_err(|error| self.failed("listing tables", error))?;
-        let names = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .and_then(|names| names.collect::<Result<BTreeSet<_>, _>>())
-            .map_err(|error| self.failed("listing tables", error))?;
-        Ok(names)
+        rows::tables(self.conn).map_err(|error| self.failed("listing tables", error))
     }
 
     /// Run one declared statement with an optional single text binding
@@ -781,6 +776,31 @@ mod tests {
         }
         assert_eq!(in_place[0].len(), 5, "every value kind was compared");
         assert!(in_place[4].is_empty());
+    }
+
+    #[test]
+    fn the_copy_and_the_reader_list_the_same_tables() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("tables.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE b (id INTEGER PRIMARY KEY);
+             CREATE TABLE a (id INTEGER PRIMARY KEY, b INTEGER);
+             CREATE INDEX a_b ON a (b);
+             CREATE VIEW v AS SELECT id FROM a;",
+        )
+        .unwrap();
+        drop(conn);
+        let SnapshotOutcome::Ready(copy) = snapshot(&db).unwrap() else {
+            panic!("expected a ready snapshot");
+        };
+        let reader = ready(&db);
+        let listed = reader.read(|txn| txn.tables()).unwrap().unwrap();
+        // Tables alone: an index or a view is not one.
+        assert_eq!(listed, BTreeSet::from(["a".to_string(), "b".to_string()]));
+        assert_eq!(copy.tables().unwrap(), listed);
+        // Listing the tables is no declared statement.
+        assert_eq!(reader.stats(), ReadStats::default());
     }
 
     #[test]
