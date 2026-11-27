@@ -135,11 +135,6 @@ extension ClientTests {
   }
 }
 
-/// A handler that closes the subscription that says it, as a consumer may.
-enum ClosingHandler {
-  case snapshot, turn, reset, error
-}
-
 /// What a turns subscription said, in order.
 @MainActor
 final class TurnRecorder {

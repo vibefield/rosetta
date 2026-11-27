@@ -7,6 +7,9 @@
 // Its state is the main actor's, as the TypeScript client's is its one thread's, and its handlers are called there.
 // One difference, said: the TypeScript client says `syncing` when its socket opens; a URLSession WebSocket reports no
 // open without a delegate, so this one says it at the daemon's hello, the first thing an open socket hears.
+//
+// Any handler may call `close()`. From then on `.closed` is the last status said: no further snapshot, change, reset
+// or error is handed over, and no socket is dialled.
 
 import Foundation
 
@@ -103,6 +106,8 @@ public final class SessionSubscription {
     reconnectTask = nil
     let resume = stamp.map { "?epoch=\($0.epoch)&seq=\($0.seq)" } ?? ""
     setStatus(.connecting)
+    // A consumer that closed it on `.connecting` (a restart's) is dialled no socket.
+    guard !closed else { return }
     guard let url = URL(string: client.socketURL("/ws/sessions/\(encodeComponent(sessionId))") + resume) else {
       retry()
       return
@@ -146,6 +151,8 @@ public final class SessionSubscription {
       if case .error(let error) = frame { onError(error) } else { handle(frame) }
     } catch {
       onError(ApiError(code: .internal, message: (error as? FrameError)?.message ?? "Invalid daemon frame"))
+      // A consumer that closed it in `onError` hears nothing more: no reset after `.closed`.
+      guard !closed else { return }
       stamp = nil
       invalidate()
       opened.close()
@@ -268,10 +275,14 @@ public final class SessionSubscription {
     if hadSnapshot { handlers.onReset?() }
   }
 
+  // Every handler may close the subscription. Once one has, nothing more is done: a closed subscription says no
+  // status after `.closed` and hands over no further frame.
   private func handle(_ frame: ServerFrame) {
     switch frame {
     case .timelineSnapshot(let stamp, let entries, let timelineMeta, let cursor, let watermark):
+      // A snapshot over held rows says reset first; a consumer that closed it there is not handed this one.
       invalidate()
+      guard !closed else { return }
       self.watermark = watermark
       for row in entries {
         rows[row.timelineId] = row
@@ -280,6 +291,7 @@ public final class SessionSubscription {
       meta = timelineMeta
       self.stamp = stamp
       handlers.onSnapshot?(TimelinePage(entries: entries, watermark: watermark, cursor: cursor))
+      guard !closed else { return }
       rowsDirty = true
       metaDirty = true
       live()
@@ -311,7 +323,7 @@ public final class SessionSubscription {
     case .resync:
       stamp = nil
       invalidate()
-      setStatus(.resyncing)
+      if !closed { setStatus(.resyncing) }
     default:
       break
     }
@@ -399,7 +411,8 @@ public final class SessionSubscription {
     } catch let error as RosettaError {
       if case .cursorExpired(let message) = error, generation == self.generation {
         restart()
-        handlers.onError?(ApiError(code: .cursorExpired, message: message))
+        // The restart says `onReset`, which may have closed it.
+        if !closed { handlers.onError?(ApiError(code: .cursorExpired, message: message)) }
       }
       throw error
     }
@@ -410,7 +423,8 @@ public final class SessionSubscription {
       rowsDirty = false
       handlers.onChange?(entries)
     }
-    if metaDirty {
+    // `onChange` may have closed it.
+    if metaDirty, !closed {
       metaDirty = false
       handlers.onTimelineMetaChange?(meta)
     }
