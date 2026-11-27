@@ -35,6 +35,10 @@
     "test:room-host": "electron test/room-host.electron.mjs",
     "test:video-tile": "electron test/video-tile.electron.mjs",
     "test:cold-import": "electron test/cold-import.electron.mjs",
+    "test:conversation-window": "electron test/conversation-window.electron.mjs",
+    "test:conversation-media": "electron test/conversation-media.electron.mjs",
+    "test:conversation-bench": "electron test/conversation-bench.electron.mjs",
+    "test:transcript-arrival": "electron test/transcript-arrival.electron.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

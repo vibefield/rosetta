@@ -129,6 +129,17 @@ jobs:
         # Step-driven and timing-free (ux:M5); scale 0.25 still sends the
         # metadata burst through the hub's resync + snapshot path.
         run: xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' npm run test:cold-import -w @vibefield/rosetta-agent-history -- --no-sandbox --scale=0.25
+      - name: Exercise the conversation view and History's reader in Electron
+        # The view's window, its media and its bench (an arriving turn costs what it costs at 200 turns, with 5,000
+        # behind it), the reader's arrival cost, and the five window tests of the reader's run fold. Each test opens
+        # its own windows on the virtual display and prints its figures; every one runs, and the step fails if any did.
+        run: |
+          failed=0
+          for script in test:conversation-window test:conversation-media test:conversation-bench test:transcript-arrival \
+            test:image-strips test:image-gallery test:activity-fold test:history-window test:transcript-loading; do
+            xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' npm run "$script" -w @vibefield/rosetta-agent-history -- --no-sandbox || { echo "::error::$script failed"; failed=1; }
+          done
+          exit "$failed"
 
   check:
     name: CI passed
