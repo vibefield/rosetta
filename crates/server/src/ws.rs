@@ -83,7 +83,7 @@ fn accept(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
     upgrade.protocols([crate::auth::WS_PROTOCOL])
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -95,6 +95,11 @@ fn now_ms() -> i64 {
 pub(crate) struct ResumeQuery {
     epoch: Option<u64>,
     seq: Option<u64>,
+    /// `turns` asks for the view by turns; any other value, or none, is
+    /// today's socket.
+    view: Option<String>,
+    /// Turns in the view's snapshot (1 to 100, default 20).
+    limit: Option<i64>,
 }
 
 impl ResumeQuery {
@@ -118,6 +123,14 @@ pub(crate) async fn session(
         // Either side ending tears the connection down: a Close/error on the
         // read half cancels the stream, dropping the subscription so the hub
         // prunes it.
+        if resume.view.as_deref() == Some("turns") {
+            let limit = crate::ws_turns::clamp_limit(resume.limit);
+            tokio::select! {
+                _ = crate::ws_turns::run_turns_stream(state, id, resume.stamp(), limit, &mut sink) => {}
+                _ = drain_until_close(receiver) => {}
+            }
+            return;
+        }
         tokio::select! {
             _ = run_session_stream(state, id, resume.stamp(), &mut sink) => {}
             _ = drain_until_close(receiver) => {}
@@ -451,7 +464,7 @@ pub(crate) async fn run_session_stream<S: FrameSink>(
 /// during a cold build, `http/shared_reads.rs`) keeps its code, so a client
 /// reconnects quietly instead of showing an error; any other failure stays
 /// one opaque internal error.
-fn snapshot_failure(failure: Failure) -> ServerFrame {
+pub(crate) fn snapshot_failure(failure: Failure) -> ServerFrame {
     let error = failure.into_error();
     let error = if error.code == rosetta_protocol::ErrorCode::NotReady {
         error
@@ -468,7 +481,7 @@ fn snapshot_failure(failure: Failure) -> ServerFrame {
 /// Whether `session_id` is behind the cold admission barrier right now. A
 /// failed read answers yes: the caller then takes the snapshot path, which
 /// applies the barrier itself.
-async fn withheld(projection: &Arc<ProjectionReader>, session_id: &str) -> bool {
+pub(crate) async fn withheld(projection: &Arc<ProjectionReader>, session_id: &str) -> bool {
     if projection.is_published() {
         return false;
     }
@@ -480,14 +493,14 @@ async fn withheld(projection: &Arc<ProjectionReader>, session_id: &str) -> bool 
     .unwrap_or(true)
 }
 
-enum ItemOrEnd {
+pub(crate) enum ItemOrEnd {
     Item(HubItem),
     End,
 }
 
 /// Wait for the next hub item, pinging on idle so a dead transport surfaces
 /// within one keepalive interval instead of never.
-async fn next_or_ping<S: FrameSink>(sub: &Subscription, sink: &mut S) -> ItemOrEnd {
+pub(crate) async fn next_or_ping<S: FrameSink>(sub: &Subscription, sink: &mut S) -> ItemOrEnd {
     loop {
         match tokio::time::timeout(KEEPALIVE, sub.recv()).await {
             Ok(item) => return ItemOrEnd::Item(item),
