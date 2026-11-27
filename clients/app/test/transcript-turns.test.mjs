@@ -530,6 +530,19 @@ describe("documentTurns — the run", () => {
     assert.ok(!ledger.rows.some((row) => row.timeline_id === end.timeline_id));
   });
 
+  it("a cut placed on a finished end still closes the run there", () => {
+    const end = notice({ type: "turn_ended", outcome: "finished", reason: null });
+    const ls = shell("ls");
+    const cat = shell("cat");
+    const [turn] = documentTurns([prompt("go"), ls, end, cat, agent("Done.")], {
+      cutBefore: new Set([end.timeline_id]),
+    });
+    assert.deepEqual(turn.segments.map((segment) => segment.kind), ["ledger", "ledger", "prose"]);
+    assert.deepEqual(turn.segments[0].rows.map((row) => row.timeline_id), [ls.timeline_id]);
+    assert.deepEqual(turn.segments[1].rows.map((row) => row.timeline_id), [cat.timeline_id]);
+    assert.ok(turn.rows.some((row) => row.timeline_id === end.timeline_id));
+  });
+
   it("a blank agent row said nothing, so it closes nothing", () => {
     const [turn] = documentTurns([prompt("go"), shell("ls"), agent("   "), shell("cat"), agent("Done.")]);
     assert.deepEqual(turn.segments.map((segment) => segment.kind), ["ledger", "prose"]);
