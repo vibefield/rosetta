@@ -96,7 +96,8 @@ export function activityPlan(plan: readonly PlannedSitting[], options: {
   readonly gaps: ReadonlyMap<string, number>;
   readonly watermarkId: string | null;
   readonly partial: boolean;
-  readonly trailingGap?: TrailingGap | null;
+  /** Required: a caller that left it out would say nothing of a stretch missing at the end. */
+  readonly trailingGap: TrailingGap | null;
 }): ReadingSitting[] {
   const headed = new Set<string>();
   let firstContent = true;
@@ -187,7 +188,7 @@ export function activityPlan(plan: readonly PlannedSitting[], options: {
     }
     flush();
     // A stretch missing after the last drawn row is still said, once, at the end.
-    const trailing = options.trailingGap ?? null;
+    const trailing = options.trailingGap;
     if (trailing !== null && index === plan.length - 1) {
       blocks.push({ kind: "gap", key: `gap:${activityRowKey(trailing.row)}`, count: trailing.count, at: eventAt(trailing.row) });
     }

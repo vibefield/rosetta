@@ -366,12 +366,13 @@ async function press(button) {
 const lists = (container) => elementsUnder(container).filter((element) => hasClass(element, "tr-activity__list"));
 const heads = (container) => elementsUnder(container).filter((element) => hasClass(element, "tr-activity__head"));
 
-/** The reading blocks the document derives, retained across `previous`. */
+/** The reading blocks the document derives, retained across `previous`: its
+ * own call, option for option. */
 function readingOf(rows, previous = []) {
   const model = transcriptModel(rows, SESSION, null, NOW);
   const cuts = activityCuts(rows, null, rows);
   return retainReadingIdentity(previous, activityPlan(model.plan, {
-    gaps: cuts.gaps, watermarkId: cuts.watermarkId, partial: false,
+    gaps: cuts.gaps, watermarkId: cuts.watermarkId, trailingGap: cuts.trailingGap, partial: false,
   }));
 }
 const blocksOf = (reading) => reading.flatMap((sitting) => sitting.blocks);
@@ -496,6 +497,34 @@ describe("a reading block's identity", () => {
     assert.equal(same, old.length, "every block but the last is the previous object");
     assert.equal(after.slice(0, -1).every((sitting, index) => sitting === before[index]), true,
       "every sitting but the last is the previous object");
+  });
+});
+
+/* ── a missing stretch before a session's last, finished end ─────────── */
+
+/** A prompt and its reply, then rows 3 to 5 missing, then the turn's end: it
+ * finished, so it draws nothing, and nothing drawn follows it. */
+function endedAfterAStretch() {
+  const rows = conversation(2);
+  const end = entry({ type: "notice", notice: { type: "turn_ended", outcome: "finished", reason: null } },
+    { timeline_id: "r6", ordinal: 6, at: rows[1].at + 1000, group: rows[1].group });
+  return [...rows, end];
+}
+
+describe("an ended session whose last turn finished after missing rows", () => {
+  it("ends the document's reading in one gap block of their count", () => {
+    const rows = endedAfterAStretch();
+    const blocks = blocksOf(readingOf(rows));
+    assert.deepEqual(blocks.map((block) => block.kind), ["prompt", "reply", "gap"]);
+    assert.equal(blocks[2].count, 3);
+    assert.equal(blocks[2].key, "gap:s1:r6");
+  });
+
+  it("is drawn by the document itself", () => {
+    const markup = renderToStaticMarkup(inRoom(createElement(Reader, { rows: endedAfterAStretch() })))
+      .replaceAll("<!-- -->", "");
+    assert.equal((markup.match(/class="tr-mark tr-mark--gap"/g) ?? []).length, 1, "one gap is drawn");
+    assert.match(markup, /gap · 3 messages not indexed/);
   });
 });
 

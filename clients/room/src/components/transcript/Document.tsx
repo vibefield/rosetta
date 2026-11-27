@@ -178,7 +178,7 @@ export function TranscriptDocument({
   const previousReading = useRef<{ sessionId: string; reading: readonly ReadingSitting[] } | null>(null);
   const reading = useMemo(() => retainReadingIdentity(
     previousReading.current?.sessionId === session.id ? previousReading.current.reading : [], activityPlan(model.plan, {
-    gaps: cuts.gaps, watermarkId: cuts.watermarkId, partial: !feed.snapshotReady || feed.earlier.kind !== "none",
+    gaps: cuts.gaps, watermarkId: cuts.watermarkId, trailingGap: cuts.trailingGap, partial: !feed.snapshotReady || feed.earlier.kind !== "none",
   })), [session.id, model.plan, cuts, feed.snapshotReady, feed.earlier.kind]);
   useLayoutEffect(() => { previousReading.current = { sessionId: session.id, reading }; }, [session.id, reading]);
   const workflowAttempts = useRetained(useMemo(() => workflowAttemptIndex(displayedRows), [displayedRows]));
