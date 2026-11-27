@@ -428,7 +428,8 @@ pub trait AgentAdapter: Send + Sync {
     /// The default ignores the tables and answers
     /// [`AgentAdapter::snapshot_plan`]; an agent whose schema took different
     /// shapes across releases overrides it to pick the plan for the shape on
-    /// disk. `None`, as for `snapshot_plan`: the stream has no plan.
+    /// disk. `None`: no plan of its own for these tables, and the pipeline
+    /// reads with the stream's [`AgentAdapter::snapshot_plan`].
     fn snapshot_plan_for_tables(
         &self,
         stream_id: &str,
