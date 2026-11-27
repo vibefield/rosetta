@@ -26,6 +26,7 @@ use rosetta_store::hot::{Mutation, Replay};
 use rosetta_store::{queries, turn_read};
 use rusqlite::Connection;
 
+use crate::http::stores::for_session;
 use crate::http::{AppState, Failure, behind_admission, with_read};
 use crate::hub::{HubItem, Subscription};
 use crate::ws::{FrameSink, ItemOrEnd, next_or_ping, now_ms, snapshot_failure, withheld};
@@ -225,6 +226,10 @@ fn not_found(session_id: &str) -> ServerFrame {
 
 /// One turns subscription's state between bursts.
 struct TurnsStream<'a, S: FrameSink> {
+    /// The state the socket was opened with: a resync resolves the owner
+    /// store from it again.
+    base: AppState,
+    /// The state as the store that owns the session answers it.
     state: AppState,
     session_id: String,
     limit: i64,
@@ -431,6 +436,7 @@ impl<S: FrameSink> TurnsStream<'_, S> {
                     return;
                 };
                 self.stamp = stamp;
+                self.state = for_session(&self.base, &self.session_id).await;
                 if self.snapshot(stamp).await.is_err() {
                     return;
                 }
@@ -442,12 +448,13 @@ impl<S: FrameSink> TurnsStream<'_, S> {
 /// One session subscription in the turns view: hello, a snapshot or the
 /// replayed changes, then live bursts until the client disconnects.
 pub(crate) async fn run_turns_stream<S: FrameSink>(
-    state: AppState,
+    base: AppState,
     session_id: String,
     resume: Option<Stamp>,
     limit: i64,
     sink: &mut S,
 ) {
+    let state = for_session(&base, &session_id).await;
     let (sub, stamp, replay) = state.hub.subscribe_resuming(&session_id, resume, now_ms());
     // As the rows view: before publication a Pending session's reconnect
     // takes the (withheld) snapshot rather than a replay.
@@ -470,6 +477,7 @@ pub(crate) async fn run_turns_stream<S: FrameSink>(
         return;
     }
     let mut stream = TurnsStream {
+        base,
         state,
         session_id,
         limit,

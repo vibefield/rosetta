@@ -44,6 +44,7 @@ pub(crate) mod images;
 mod ingestions;
 pub mod members;
 mod shared_reads;
+pub(crate) mod stores;
 mod turns;
 
 pub use artifacts::ExportRoot;
@@ -97,6 +98,10 @@ pub struct AppState {
     /// The daemon's answers to the store routes; `None` where nothing runs
     /// stores (a one-store daemon, a static reader).
     pub control: Option<Arc<dyn crate::stores::StoreControl>>,
+    /// The state serves one store, `_home`, made of its own fields: a builder
+    /// that replaces one of them makes the store again, so the routes that
+    /// resolve a store read what the builder set.
+    home: bool,
 }
 
 pub trait RawCommandReader: Send + Sync {
@@ -125,6 +130,7 @@ impl AppState {
             export_root: None,
             stores: Arc::default(),
             control: None,
+            home: true,
         }
         .with_home_store()
     }
@@ -148,6 +154,7 @@ impl AppState {
             export_root: None,
             stores: Arc::default(),
             control: None,
+            home: true,
         }
         .with_home_store()
     }
@@ -189,6 +196,7 @@ impl AppState {
             export_root: None,
             stores,
             control,
+            home: false,
         }
     }
 
@@ -197,15 +205,41 @@ impl AppState {
     /// builder that replaces one of them (`with_projection`) leaves the
     /// store's copy as it was.
     fn with_home_store(mut self) -> Self {
-        let home = crate::stores::StoreHandle::sharing(
+        let mut home = crate::stores::StoreHandle::sharing(
             crate::stores::HOME_STORE,
             self.db.clone(),
             self.projection.clone(),
             self.search.clone(),
             self.images.clone(),
         );
+        home.raw_commands = self.raw_commands.clone();
+        home.health = self.health.clone();
+        home.boost = self.boost.clone();
         self.stores = Arc::new(crate::stores::StoreSet::new(vec![Arc::new(home)]));
         self
+    }
+
+    /// A one-store state's `_home`, made again from the fields a builder just
+    /// set. A state of several stores is left as it is.
+    fn refresh_home(self) -> Self {
+        if self.home {
+            self.with_home_store()
+        } else {
+            self
+        }
+    }
+
+    /// This state as one store answers it: that store's projection, search,
+    /// renditions, command reader and boost in place of the state's own.
+    pub(crate) fn scoped(&self, store: &crate::stores::StoreHandle) -> Self {
+        let mut state = self.clone();
+        state.db = store.db.clone();
+        state.projection = store.projection.clone();
+        state.search = store.search.clone();
+        state.images = store.images.clone();
+        state.raw_commands = store.raw_commands.clone();
+        state.boost = store.boost.clone();
+        state
     }
 
     /// Attach this start's enrolled-runtime presentation (the serve loop
@@ -231,7 +265,7 @@ impl AppState {
     /// Attach the daemon's health surface (the serve loop updates it).
     pub fn with_daemon_health(mut self, health: Arc<crate::health::DaemonHealth>) -> Self {
         self.health = Some(health);
-        self
+        self.refresh_home()
     }
 
     /// Attach the consent gate (the serve loop arms and awaits it).
@@ -243,21 +277,21 @@ impl AppState {
     /// Attach the boost ledger (the serve loop drains it between files).
     pub fn with_boost(mut self, boost: Arc<crate::consent::BoostLedger>) -> Self {
         self.boost = Some(boost);
-        self
+        self.refresh_home()
     }
 
     /// Attach the daemon's append-only-ledger reader. Static projection
     /// servers omit it and answer honestly that source expansion is absent.
     pub fn with_raw_commands(mut self, reader: Arc<dyn RawCommandReader>) -> Self {
         self.raw_commands = Some(reader);
-        self
+        self.refresh_home()
     }
 
     /// Override the canonical read target without changing where durable
     /// assets and detached search live. Used only by fresh cold serve.
     pub fn with_projection(mut self, projection: Arc<ProjectionReader>) -> Self {
         self.projection = projection;
-        self
+        self.refresh_home()
     }
 }
 
@@ -380,6 +414,18 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(ingestions::resume).route_layer(origin_guard()),
         )
         .route("/api/discoveries", get(discoveries))
+        // The daemon's stores: bearer only (no grant lists them), and the two
+        // writes under the origin guard like every write.
+        .route("/api/stores", get(stores::list))
+        .route("/api/stores/{name}/sessions", get(stores::sessions))
+        .route(
+            "/api/enrollment/reload",
+            axum::routing::post(stores::reload).route_layer(origin_guard()),
+        )
+        .route(
+            "/api/stores/{name}/delete",
+            axum::routing::post(stores::delete).route_layer(origin_guard()),
+        )
         // The two writes a reader's intent can make. Both carry the same
         // origin guard the WS upgrades do: a browser page from a foreign
         // origin is refused outright, preflight or not.
@@ -648,7 +694,13 @@ async fn asset(
         }
         let variant = query.variant()?;
         let retry = query.retry.is_some_and(|v| v > 0);
-        let response = images::asset_rendition(state.images.clone(), name, variant, retry).await?;
+        // A rendition is made by the store whose media folder holds the base,
+        // in its own cache: it lives and dies with that store's folder.
+        let images = match members::member_at(&state, &name) {
+            Some((_, Some(store))) => store.images.clone(),
+            _ => state.images.clone(),
+        };
+        let response = images::asset_rendition(images, name, variant, retry).await?;
         return Ok(images::conditional(response, &headers));
     }
     // The member itself, whole or by one byte range (`http/members.rs`).
@@ -703,6 +755,7 @@ async fn read_plan_revision(
     State(state): State<AppState>,
     UrlPath((session_id, revision)): UrlPath<(String, i64)>,
 ) -> Result<Response, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     let document = with_read(state.projection.clone(), move |conn| {
         if behind_admission(conn, &session_id, hide_pending)? {
@@ -720,6 +773,7 @@ async fn read_timeline_plan(
     State(state): State<AppState>,
     UrlPath((session_id, timeline_id)): UrlPath<(String, String)>,
 ) -> Result<Response, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     let document = with_read(state.projection.clone(), move |conn| {
         if behind_admission(conn, &session_id, hide_pending)? {
@@ -739,6 +793,7 @@ async fn read_file_target(
     Query(query): Query<images::ImageQuery>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     // The path is looked up from the canonical row. There is intentionally no
     // path query parameter: the browser can ask for target 0, but it cannot
     // substitute a different file for the one the transcript recorded.
@@ -866,7 +921,10 @@ fn clamp_limit(limit: Option<i64>, default: i64) -> i64 {
 }
 
 async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
-    let search_state = state.search.state();
+    let search_state = stores::search_backend(&state).state();
+    // Over several stores the library's revision is the hub's one value over
+    // every store it serves (the sum of each store's revision + 1).
+    let several = state.stores.all().len() > 1;
     let daemon = state
         .health
         .as_ref()
@@ -908,7 +966,11 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
                 SearchState::failed()
             },
             daemon,
-            artifacts_revision,
+            artifacts_revision: if several {
+                state.hub.library_revision()
+            } else {
+                artifacts_revision
+            },
         },
         // No readable projection — a fresh install still cold-loading its
         // private file. Status is the app's connectivity truth and answers
@@ -971,6 +1033,8 @@ async fn boost(
     if request.session_id.is_empty() {
         return Err(Failure::bad_request("boost needs a session_id"));
     }
+    // The boost reorders the store that owns the session.
+    let state = stores::for_session(&state, &request.session_id).await;
     let Some(ledger) = state.boost.as_ref() else {
         // No backfill loop to reorder — nothing to do, honestly said.
         return Ok(Json(BoostResponse { queued: false }));
@@ -1088,6 +1152,7 @@ async fn timeline(
     UrlPath(id): UrlPath<String>,
     Query(query): Query<TimelineQuery>,
 ) -> Result<Json<TimelinePage>, Failure> {
+    let state = stores::for_session(&state, &id).await;
     let limit = clamp_limit(query.limit, DEFAULT_LIST_LIMIT);
     let hide_pending = !state.projection.is_published();
     let page = with_read(state.projection.clone(), move |conn| {
@@ -1154,6 +1219,7 @@ async fn collaboration_timeline(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<CollaborationTimeline>, Failure> {
+    let state = stores::for_session(&state, &id).await;
     let hide_pending = !state.projection.is_published();
     with_read(state.projection.clone(), move |conn| {
         let Some(state) = queries::session_stream_state(conn, &id).map_err(store_err)? else {
@@ -1179,6 +1245,7 @@ async fn timeline_entry(
     State(state): State<AppState>,
     UrlPath((session_id, timeline_id)): UrlPath<(String, String)>,
 ) -> Result<Json<TimelineEntryResponse>, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     with_read(state.projection.clone(), move |conn| {
         let Some(state) = queries::session_stream_state(conn, &session_id).map_err(store_err)?
@@ -1203,6 +1270,7 @@ async fn report_work(
     State(state): State<AppState>,
     UrlPath((session_id, timeline_id)): UrlPath<(String, String)>,
 ) -> Result<Json<Vec<rosetta_core::TimelineEntry>>, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     with_read(state.projection.clone(), move |conn| {
         queries::report_work(conn, &session_id, &timeline_id, hide_pending)
@@ -1221,6 +1289,7 @@ async fn command(
     State(state): State<AppState>,
     UrlPath((session_id, timeline_id)): UrlPath<(String, String)>,
 ) -> Result<Json<CommandResponse>, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     let source = with_read(state.projection.clone(), {
         let session_id = session_id.clone();
@@ -1280,13 +1349,13 @@ async fn search(
         SearchError::InvalidQuery(message) => Failure::bad_request(message),
         SearchError::Backend(_) => unreachable!("validation cannot produce a backend error"),
     })?;
-    if !state.projection.is_published() {
+    if !stores::any_published(&state) {
         return Ok(Json(SearchResponse {
             state: SearchState::building(),
             hits: Vec::new(),
         }));
     }
-    let backend = state.search.clone();
+    let backend = stores::search_backend(&state);
     let output = tokio::task::spawn_blocking(move || backend.search(query))
         .await
         .map_err(|error| Failure::internal(format!("search task failed: {error}")))?

@@ -105,6 +105,7 @@ pub(super) async fn content(
     State(state): State<AppState>,
     UrlPath((session_id, publication_id)): UrlPath<(String, String)>,
 ) -> Result<Response, Failure> {
+    let state = super::stores::for_session(&state, &session_id).await;
     let Captured { asset, .. } = captured(&state, session_id, publication_id).await?;
     let member = assets::html_member_path(&state.db, &asset.digest);
     let bytes = tokio::task::spawn_blocking(move || read_verified(&member, &asset))
@@ -208,6 +209,7 @@ pub(super) async fn export(
     UrlPath((session_id, publication_id)): UrlPath<(String, String)>,
     request: Result<Json<ArtifactExportRequest>, JsonRejection>,
 ) -> Result<Json<ArtifactExportResponse>, Failure> {
+    let state = super::stores::for_session(&state, &session_id).await;
     let Some(root) = state.export_root.clone() else {
         return Err(Failure::not_ready(
             "this daemon has no export root; start it with --export-root",

@@ -107,13 +107,25 @@ pub(crate) struct ImageCache {
     files: Mutex<BTreeMap<PathBuf, (Stamp, String)>>,
 }
 
+/// Rendition workers at once, across every store's cache: one daemon makes at
+/// most this many renditions together, however many stores it serves.
+const RENDITION_WORKERS: usize = 4;
+
+/// The one workers semaphore every [`ImageCache`] of this process shares.
+fn shared_workers() -> Arc<tokio::sync::Semaphore> {
+    static WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    WORKERS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(RENDITION_WORKERS)))
+        .clone()
+}
+
 impl ImageCache {
     pub(crate) fn new(db: &Path) -> Self {
         let root = rosetta_store::assets::asset_root(db);
         Self {
             live: root.join(format!(".live-images-v{IMAGE_RECIPE_VERSION}")),
             root,
-            workers: Arc::new(tokio::sync::Semaphore::new(4)),
+            workers: shared_workers(),
             locks: Mutex::default(),
             disk: Mutex::default(),
             files: Mutex::default(),

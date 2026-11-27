@@ -21,6 +21,7 @@ use rosetta_store::hot::{Mutation, Replay};
 use rosetta_store::{queries, timeline_meta};
 
 use crate::enrolled::EnrolledRuntimes;
+use crate::http::stores::for_session;
 use crate::http::{
     AppState, Failure, ProjectionReader, behind_admission, read_timeline_page, with_read,
 };
@@ -198,10 +199,11 @@ fn runtime_frame(row: &rosetta_core::TimelineEntry) -> Option<ServerFrame> {
 /// A light, complete conversation projection. No private row or timeline-meta
 /// body is serialized; the hub filters irrelevant tool updates before queuing.
 pub(crate) async fn run_collaboration_stream<S: FrameSink>(
-    state: AppState,
+    base: AppState,
     id: String,
     sink: &mut S,
 ) {
+    let mut state = for_session(&base, &id).await;
     let sub = state.hub.subscribe_collaboration(&id);
     if sink
         .send(ServerFrame::Hello {
@@ -227,6 +229,7 @@ pub(crate) async fn run_collaboration_stream<S: FrameSink>(
                     return;
                 }
                 state.hub.resync(&sub, now_ms());
+                state = for_session(&base, &id).await;
                 let Ok(frame) = collaboration_snapshot(&state, id.clone()).await else {
                     return;
                 };
@@ -331,11 +334,14 @@ async fn timeline_meta_snapshot(
 /// One session subscription: hello, snapshot-or-replay, then live items
 /// until the client disconnects.
 pub(crate) async fn run_session_stream<S: FrameSink>(
-    state: AppState,
+    base: AppState,
     session_id: String,
     resume: Option<Stamp>,
     sink: &mut S,
 ) {
+    // The store that owns the session answers; a resync asks again, since a
+    // move between stores raises one.
+    let mut state = for_session(&base, &session_id).await;
     let (sub, stamp, replay) = state.hub.subscribe_resuming(&session_id, resume, now_ms());
     let sub = Arc::new(sub);
     // A ring gap is payload too: before publication a Pending session's
@@ -446,6 +452,7 @@ pub(crate) async fn run_session_stream<S: FrameSink>(
                 let Some(stamp) = state.hub.resync(&sub, now_ms()) else {
                     return;
                 };
+                state = for_session(&base, &session_id).await;
                 match timeline_snapshot(state.projection.clone(), session_id.clone(), stamp).await {
                     Ok(frame) => {
                         if sink.send(frame).await.is_err() {

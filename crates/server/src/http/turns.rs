@@ -78,6 +78,7 @@ pub(super) async fn page(
     UrlPath(id): UrlPath<String>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<TurnPage>, Failure> {
+    let state = super::stores::for_session(&state, &id).await;
     let limit = bounded_limit(query.limit, DEFAULT_TURNS, MAX_TURNS)?;
     let hide_pending = !state.projection.is_published();
     with_read(state.projection.clone(), move |conn| {
@@ -117,6 +118,7 @@ pub(super) async fn outline(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<TurnOutline>, Failure> {
+    let state = super::stores::for_session(&state, &id).await;
     let hide_pending = !state.projection.is_published();
     with_read(state.projection.clone(), move |conn| {
         let (watermark, withheld) = session_gate(conn, &id, hide_pending)?;
@@ -144,6 +146,7 @@ pub(super) async fn rows(
     UrlPath((id, key)): UrlPath<(String, String)>,
     Query(query): Query<RowsQuery>,
 ) -> Result<Json<TimelinePage>, Failure> {
+    let state = super::stores::for_session(&state, &id).await;
     let limit = bounded_limit(query.limit, DEFAULT_TURN_ROWS, MAX_LIMIT)?;
     let hide_pending = !state.projection.is_published();
     with_read(state.projection.clone(), move |conn| {

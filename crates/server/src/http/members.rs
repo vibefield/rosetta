@@ -48,16 +48,38 @@ const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 /// What time it is, for the trust rule. A test gives its own.
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
-/// Where the member `name` lives on disk, as an absolute path: today the one
-/// projection's media folder. `name` is a member name the route admitted
-/// (`<64 hex>.<ext>`). This is the one lookup of a member's file, so it is
-/// the one function that changes when members are kept in more than one
-/// folder.
+/// Where the member `name` lives on disk, as an absolute path: the media
+/// folder of the first store, in store order, that holds a file of that name
+/// (a member is named by its content, so any store's copy is the right
+/// bytes), else where the first store would keep it. `name` is a member name
+/// the route admitted (`<64 hex>.<ext>`). This is the asset route's one lookup
+/// of a member's file.
 pub(crate) fn member_path(state: &AppState, name: &str) -> Option<PathBuf> {
+    member_at(state, name).map(|(path, _)| path)
+}
+
+/// [`member_path`], with the store whose folder holds the member (`None` when
+/// no store holds it, or the state serves no store).
+pub(crate) fn member_at(
+    state: &AppState,
+    name: &str,
+) -> Option<(PathBuf, Option<Arc<crate::stores::StoreHandle>>)> {
     if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
         return None;
     }
-    std::path::absolute(rosetta_store::assets::asset_root(&state.db).join(name)).ok()
+    let at = |db: &Path| std::path::absolute(rosetta_store::assets::asset_root(db).join(name)).ok();
+    let stores = state.stores.all();
+    for store in &stores {
+        if let Some(path) = at(&store.db)
+            && path.is_file()
+        {
+            return Some((path, Some(store.clone())));
+        }
+    }
+    let first = stores
+        .first()
+        .map_or(state.db.as_path(), |store| store.db.as_path());
+    at(first).map(|path| (path, None))
 }
 
 /// The answer to one member request: `name` is admitted and `media_type` is
