@@ -8,7 +8,8 @@
 //      last turns above a short tail, or only a tail taller than the view (a reply still being written). Earlier
 //      sessions are read as the reader reaches them.
 //   3. Bodies read in place of placeholders above the first visible row, and an older session's rows prepended
-//      above it, each move that row by at most 1 px.
+//      above it, each move that row by at most 1 px. The older session is read only once the reader reaches the
+//      top, and its own turns are what land above that row.
 //   4. A jump to the chain's first turn, and one by an ordinal, place the turn's row at the top.
 //   5. A narrower column measures every row again: no row overlaps the next.
 //   6. Every state draws its slot: reading, unavailable (unsupported, refused with the port's words), catching up
@@ -189,10 +190,18 @@ async function run() {
     // stands more than a page below its top, so nothing earlier is reached until the scroll to the top.
     await check(() => { window.convFixture.mount({ turns: 150, sessions: 3, gated: true }); window.convFixture.release(); return true; });
     await until(() => document.querySelector('.tr-conv[data-conv-state="ready"]') !== null, "ready");
-    await frames(10);
+    await until(() => {
+      const scroller = document.querySelector(".tr-conv__scroll");
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 4;
+    }, "at its foot");
+    await frames(30);
+    await pause(200);
+    // At the foot, before the scroll to the top: only the newest is open, and no outline was read.
+    const atStart = await check(() => ({ opened: [...window.convFixture.log.opened], outlined: [...window.convFixture.log.outlined] }));
+    assert.deepEqual(atStart, { opened: ["c3"], outlined: [] }, "at the foot only the newest session is open, and no outline was read");
     await check(() => { window.convFixture.hold(); return true; });
     await check(() => { document.querySelector(".tr-conv__scroll").scrollTop = 0; return true; });
-    await until(() => window.convFixture.log.outlines >= 1, "reaching the top asks for the session before");
+    await until(() => window.convFixture.log.outlined.includes("c2"), "reaching the top asks for the session before");
     await frames(20);
     const above = await check(view);
     assert.ok(!above.keys.some((key) => key.startsWith("t:c2:")), "the earlier session is not drawn yet");
@@ -202,7 +211,22 @@ async function run() {
     await frames(20);
     const prepended = await check(topOf, above.first.key);
     assert.ok(prepended !== null && Math.abs(prepended - above.first.top) <= 1, `an older session prepended moves the anchor ${above.first.top} → ${prepended}`);
-    console.log(`window: an older session's rows prepended above moved the first visible row ${(prepended - above.first.top).toFixed(2)} px`);
+    // What landed above the anchor is the session before's own rows, and nothing earlier was reached.
+    const reached = await check((key) => {
+      const rows = [...document.querySelectorAll("[data-conv-row]")];
+      const anchorTop = rows.find((each) => each.dataset.key === key).getBoundingClientRect().top;
+      return {
+        above: rows.filter((each) => each.dataset.key.startsWith("t:c2:") && each.getBoundingClientRect().bottom <= anchorTop + 0.5).length,
+        earliest: rows.filter((each) => each.dataset.key === "b:c1" || each.dataset.key.startsWith("t:c1:")).length,
+        opened: [...new Set(window.convFixture.log.opened)].sort(),
+        outlined: [...new Set(window.convFixture.log.outlined)],
+      };
+    }, above.first.key);
+    assert.ok(reached.above > 0, `the session before's turns are mounted above the anchor (${JSON.stringify(reached)})`);
+    assert.equal(reached.earliest, 0, "the chain's first session is not reached");
+    assert.deepEqual([reached.opened, reached.outlined], [["c2", "c3"], ["c2"]], "only the newest and the session before were opened and read");
+    console.log(`window: an older session's rows prepended above moved the first visible row ${(prepended - above.first.top).toFixed(2)} px; ` +
+      `only the session before was read, from the top (${reached.above} of its turns mounted above)`);
 
     // 4. Jumps.
     await check(() => { window.convFixture.mount({ turns: 600, sessions: 2 }); return true; });
