@@ -177,6 +177,16 @@ export class TurnsSubscription extends BaseSubscription {
     this.abandon();
   }
 
+  /** A snapshot whose socket closed before its outline was read is not held:
+   * the read is dropped, and with it the position, so the next connection
+   * asks for a fresh snapshot. A reset the reader was owed was said when the
+   * snapshot came. */
+  protected disconnected(): void {
+    if (this.pending === null) return;
+    this.abandon();
+    this.stamp = null;
+  }
+
   private abandon(): void {
     this.pending?.controller.abort();
     this.pending = null;

@@ -361,6 +361,102 @@ test("an outline that cannot be read is said, and the next connection asks for a
   assert.equal(opened[1].url, `${WS}/ws/sessions/s1?view=turns&limit=20`);
 });
 
+test("an outline read that outlives its socket is dropped: the next socket hears nothing of it and keeps its deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let release;
+  const { calls, fetchFn } = fakeFetch(
+    () => new Promise((resolve) => { release = () => resolve({ body: golden.turn_outline }); }),
+  );
+  const { opened, FakeSocket } = fakeSockets();
+  const client = new RosettaClient({ baseUrl: BASE, fetchFn, WebSocketImpl: FakeSocket });
+  const { heard, handlers, kinds } = recorder();
+  const sub = client.subscribeTurns("s1", handlers, { outline: true });
+  t.after(() => sub.close());
+  opened[0].greet();
+  opened[0].send(SNAPSHOT);
+  await settle();
+  assert.equal(calls.length, 1, "the outline is being read");
+
+  // The first socket's 15 s sync deadline passes while the outline is read,
+  // and the backoff opens a second socket, which has not greeted.
+  t.mock.timers.tick(15_000);
+  assert.equal(opened[0].closed, true);
+  await tick();
+  t.mock.timers.tick(500);
+  assert.equal(opened.length, 2);
+  assert.equal(opened[1].url, `${WS}/ws/sessions/s1?view=turns&limit=20`);
+  assert.equal(kinds().at(-1), "status:connecting");
+
+  // The first socket's outline answers now: nothing is handed over, and the
+  // reader is not told the subscription is live.
+  release();
+  await settle();
+  assert.equal(heard.some(([kind]) => kind === "snapshot" || kind === "error"), false);
+  assert.equal(kinds().at(-1), "status:connecting");
+  assert.deepEqual(sub.turns(), []);
+
+  // The second socket keeps its own deadline: never greeted, it is closed
+  // 15 s after it opened, and the backoff tries again.
+  t.mock.timers.tick(15_000);
+  assert.equal(opened[1].closed, true);
+  await tick();
+  t.mock.timers.tick(1_000);
+  assert.equal(opened.length, 3);
+  assert.equal(opened[2].url, `${WS}/ws/sessions/s1?view=turns&limit=20`);
+});
+
+test("a snapshot whose socket closed before its outline was read leaves no resume point: the next socket asks afresh", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let release;
+  let answer = () => ({ body: golden.turn_outline });
+  const { fetchFn } = fakeFetch((url, init) => answer(url, init));
+  const { opened, FakeSocket } = fakeSockets();
+  const client = new RosettaClient({ baseUrl: BASE, fetchFn, WebSocketImpl: FakeSocket });
+  const { heard, handlers, kinds } = recorder();
+  const sub = client.subscribeTurns("s1", handlers, { outline: true });
+  t.after(() => sub.close());
+  opened[0].greet();
+  opened[0].send(SNAPSHOT);
+  await settle();
+  assert.equal(kinds().at(-1), "status:live");
+
+  // The daemon goes away; the next socket resumes from the snapshot's stamp,
+  // and is answered with a fresh snapshot whose outline is still being read
+  // when that socket goes away too.
+  opened[0].close();
+  await tick();
+  t.mock.timers.tick(500);
+  assert.equal(opened[1].url, `${WS}/ws/sessions/s1?view=turns&limit=20&epoch=9&seq=3`);
+  answer = () => new Promise((resolve) => { release = () => resolve({ body: golden.turn_outline }); });
+  opened[1].greet();
+  opened[1].send({ ...SNAPSHOT, stamp: { epoch: 9, seq: 9 }, watermark: "3.9.130" });
+  await settle();
+  assert.equal(kinds().at(-1), "reset");
+  opened[1].close();
+  await tick();
+  t.mock.timers.tick(1_000);
+
+  // The reader was told the session is read again, so the old position is
+  // not resumed: the third socket asks for a snapshot.
+  assert.equal(opened[2].url, `${WS}/ws/sessions/s1?view=turns&limit=20`);
+  release();
+  await settle();
+  assert.equal(heard.filter(([kind]) => kind === "snapshot").length, 1);
+  assert.equal(kinds().at(-1), "status:connecting");
+  assert.deepEqual(sub.turns(), SNAPSHOT.turns, "the held turns stay until the next snapshot");
+
+  // That snapshot is read with its outline and handed over; one reset in all.
+  answer = () => ({ body: golden.turn_outline });
+  opened[2].greet();
+  opened[2].send({ ...SNAPSHOT, stamp: { epoch: 9, seq: 12 }, watermark: "3.9.140" });
+  await settle();
+  assert.equal(heard.filter(([kind]) => kind === "snapshot").length, 2);
+  assert.equal(heard.at(-2)[1].watermark, "3.9.140");
+  assert.equal(kinds().at(-1), "status:live");
+  assert.equal(heard.filter(([kind]) => kind === "reset").length, 1);
+  assert.equal(heard.some(([kind]) => kind === "error"), false);
+});
+
 test("the resume stamp is a snapshot's, a stamped change's or caught_up's, and a reconnect sends it", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { opened, FakeSocket } = fakeSockets();

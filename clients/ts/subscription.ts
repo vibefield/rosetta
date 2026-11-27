@@ -99,6 +99,7 @@ export abstract class BaseSubscription {
       if (this.socket !== socket) return;
       this.socket = null;
       this.clearDeadline();
+      this.disconnected();
       if (!this.closed) this.retry();
     };
     socket.onerror = () => {
@@ -195,4 +196,8 @@ export abstract class BaseSubscription {
   protected abstract onStatus(status: SubscriptionStatus): void;
   protected abstract onError(error: ApiError): void;
   protected dispose(): void {}
+  /** The current socket closed and the backoff will connect again. Work a
+   * subclass started for that socket ends here, so nothing it finishes later
+   * is said on, or acts on, the next connection. */
+  protected disconnected(): void {}
 }
