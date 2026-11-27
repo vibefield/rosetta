@@ -36,6 +36,31 @@ for rule.
   - A member's address must be http(s) on the client's own origin, so a row cannot send the credential elsewhere.
 - `command(_:timelineId:maxBytes:)`: a command body the timeline deliberately omitted, recovered when its
   disclosure is opened.
+- A stored member by byte range (the asset route's `Range` answers; `crates/server/tests/fixtures/ranges.json`
+  holds every case):
+  - `readMember(_:range:maxBytes:)` reads `range` of any member as `MemberBytes` (the bytes, where they start, the
+    member's whole length, the content type and the `ETag`). `range` is half-open and is sent as one
+    `Range: bytes=a-b`. The daemon clamps an end past the member's, so a slice may be shorter than its ask, never
+    longer. An ask wider than `maxBytes` (4 MiB unless the caller says) is refused before any request. A 206 whose
+    `Content-Range` is not the ask's is refused, a 416 is the daemon's `bad_request`, and a 200 is a daemon that
+    does not serve byte ranges: refused without its body.
+  - `ContentRange(_:)` parses a `Content-Range` value: `bytes a-b/total`, or `bytes */total` (no byte met: `last`
+    nil).
+  - `playableMember(_:renew:)` hands AVFoundation a stored video (`video/mp4` or `video/quicktime`) as an
+    `AVURLAsset` it can play and seek. Its address is of the loader's own scheme, `rosetta-member://<digest>.<ext>`,
+    so AVFoundation asks the loader for every byte, and the loader reads them through this client's `URLSession`,
+    credential header, protocol check and origin pin. Each of AVFoundation's asks is read as sequential ranged GETs:
+    the first 64 KiB, each next one twice as large, none over `mediaChunkBytes` (1 MiB). A transport that buffers a
+    whole answer never holds more than 1 MiB, and an ask AVFoundation cancels once it has what it needs has cost
+    little. Keep the `PlayableMember` alive while the asset is in use (AVFoundation holds its loader weakly);
+    `bytesRead` counts every byte received, and `cancel()` stops every read.
+  - `firstFrame(_:maximumSize:renew:)` draws a video's first frame on the device, from those ranged reads: the daemon
+    decodes no video. The first frame of a 64 MiB video costs a few small reads, under 1 MiB in all when its index
+    is at its front.
+  - Both refuse any member that is not a video before any request. A 401 `expired` calls `renew` once for that GET;
+    `renew` answers whether it set a fresh credential on this client, and the GET is then asked again with it.
+  - The credential is a header, never part of an address: AVFoundation is never given an address it could fetch
+    itself.
 - The three reads above are bounded: 32 MiB for an image, 4 MiB for text and a command, unless `maxBytes` says
   otherwise. The answer's headers are judged first, then its `Content-Length` when it states one, then its counted
   body when it does not; past the bound the transfer is cancelled and `RosettaError.tooLarge` carries the size the
@@ -74,6 +99,10 @@ refreshes the golden therefore reaches this client's tests in the same commit.
   with no `ETag`, and both kinds of address are immutable, so an image is cached by its asset's digest and variant.
 - `readTextAsset` is bounded and reads text members only. `readAsset` (any member's raw bytes, whole in memory),
   `readFileTarget` and `imageFileTargetUrl` (the recorded-file route, which needs the `files` scope) are not ported.
+- It feeds a video to the player itself. The TypeScript client hands a browser the member's address and the host
+  adds the credential header; a player on an in-process transport can reach no address, and a credential never
+  rides one, so this client reads the bytes by range for AVFoundation. Its first frame is drawn here for the same
+  reason.
 
 ## Tests
 
@@ -81,5 +110,8 @@ refreshes the golden therefore reaches this client's tests in the same commit.
 swift test
 ```
 
-Run from the repository root (`swift test --filter RosettaClientTests` to name it). The tests read the golden from
-the checkout, so they run where the repository is.
+Run from the repository root (`swift test --filter RosettaClientTests` to name it). The tests read the golden and
+the asset route's range cases from the checkout, so they run where the repository is. The member tests play a
+committed synthetic video, `clients/swift/Tests/RosettaClientTests/Fixtures/frames.mp4` (ten 16×16 frames of one
+colour each, H.264, its index at its front), through AVFoundation; `ROSETTA_WRITE_FIXTURES=1 swift test --filter
+FixtureVideoTests/write` writes it again with AVFoundation's own writer.

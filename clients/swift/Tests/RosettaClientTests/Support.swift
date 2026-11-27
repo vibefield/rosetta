@@ -1,5 +1,6 @@
 // The tests' instruments: the Rust crate's wire golden (`crates/protocol/tests/golden/wire.json`, the serialized JSON
-// of every wire type, pinned on the Rust side), a scripted socket, an HTTP stub and a wait.
+// of every wire type, pinned on the Rust side), the asset route's byte-range cases, a scripted socket, an HTTP stub
+// (which also answers a stored member by range, as the route does) and a wait.
 
 import Foundation
 import Synchronization
@@ -18,6 +19,23 @@ let wireGolden: JSONValue = {
     return try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: url))
   } catch {
     fatalError("the wire golden at \(url.path) does not read: \(error)")
+  }
+}()
+
+/// A file of the repository, found as the golden is: `relative` to the repository's root.
+func repositoryFile(_ relative: String) -> URL {
+  var root = URL(fileURLWithPath: #filePath)
+  for _ in 0..<5 { root.deleteLastPathComponent() }
+  return root.appendingPathComponent(relative)
+}
+
+/// The asset route's byte-range cases, read where the Rust route tests read them.
+let rangesFixture: JSONValue = {
+  let url = repositoryFile("crates/server/tests/fixtures/ranges.json")
+  do {
+    return try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: url))
+  } catch {
+    fatalError("the range cases at \(url.path) do not read: \(error)")
   }
 }()
 
@@ -135,9 +153,12 @@ final class StubHTTP: URLProtocol, @unchecked Sendable {
   }
   nonisolated(unsafe) static var answer: @Sendable (URLRequest) -> Answer = { _ in Answer(status: 500, headers: [:], body: Data()) }
   static let requests = Mutex<[URLRequest]>([])
+  /// Every body byte the stub has answered since the last `session()`: what the transport carried.
+  static let served = Mutex<Int64>(0)
 
   static func session() -> URLSession {
     requests.withLock { $0.removeAll() }
+    served.withLock { $0 = 0 }
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [StubHTTP.self]
     return URLSession(configuration: configuration)
@@ -160,10 +181,64 @@ final class StubHTTP: URLProtocol, @unchecked Sendable {
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
+  /// A stored member as the asset route answers it (`crates/server/tests/fixtures/ranges.json`, which the Rust route
+  /// tests read): one `bytes=` range is a 206 of its slice, a range past the end a 416, and several ranges, another
+  /// unit or a malformed range the whole member, 200.
+  static func ranged(
+    _ member: Data, _ request: URLRequest, contentType: String = "video/mp4", etag: String? = "\"member\""
+  ) -> Answer {
+    let total = Int64(member.count)
+    var headers = [
+      "content-type": contentType, "accept-ranges": "bytes", "cache-control": "private, max-age=31536000, immutable",
+      Rosetta.protocolVersionHeader: String(Rosetta.protocolVersion),
+    ]
+    if let etag { headers["etag"] = etag }
+    switch byteRange(request.value(forHTTPHeaderField: "range"), total: total) {
+    case .whole:
+      headers["content-length"] = String(total)
+      return Answer(status: 200, headers: headers, body: member)
+    case .unsatisfiable:
+      let error: JSONValue = .object(["code": .string("bad_request"), "message": .string("range not satisfiable")])
+      let body = try! JSONEncoder().encode(JSONValue.object(["error": error]))
+      headers["content-type"] = "application/json"
+      headers["content-range"] = "bytes */\(total)"
+      headers["content-length"] = String(body.count)
+      return Answer(status: 416, headers: headers, body: body)
+    case .part(let first, let last):
+      headers["content-range"] = "bytes \(first)-\(last)/\(total)"
+      headers["content-length"] = String(last - first + 1)
+      return Answer(status: 206, headers: headers, body: member.subdata(in: Int(first)..<Int(last + 1)))
+    }
+  }
+
+  enum ByteRange: Equatable {
+    case whole, unsatisfiable
+    case part(Int64, Int64)
+  }
+
+  /// RFC 9110 §14 as the route reads it: `a-b`, `a-` and the suffix `-n`, an end past the member clamped.
+  static func byteRange(_ header: String?, total: Int64) -> ByteRange {
+    guard let header, header.hasPrefix("bytes="), !header.contains(",") else { return .whole }
+    let ends = header.dropFirst("bytes=".count).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+    guard ends.count == 2 else { return .whole }
+    if ends[0].isEmpty {
+      guard let suffix = Int64(ends[1]) else { return .whole }
+      return suffix == 0 || total == 0 ? .unsatisfiable : .part(max(0, total - suffix), total - 1)
+    }
+    guard let first = Int64(ends[0]) else { return .whole }
+    var last = Int64.max
+    if !ends[1].isEmpty {
+      guard let end = Int64(ends[1]), end >= first else { return .whole }
+      last = end
+    }
+    return first >= total ? .unsatisfiable : .part(first, min(last, total - 1))
+  }
+
   override func startLoading() {
     Self.requests.withLock { $0.append(request) }
     let answer = Self.answer(request)
     if answer.stalls { return }
+    Self.served.withLock { $0 += Int64(answer.body.count) }
     let response = HTTPURLResponse(
       url: request.url!, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: answer.headers)!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

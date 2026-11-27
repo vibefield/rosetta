@@ -146,7 +146,7 @@ public final class RosettaClient: Sendable {
 
   /// A stored member's address, resolved against the base URL. Member addresses are the daemon's own, and may not
   /// send this client and its credential to another origin.
-  private func memberURL(_ address: String, of what: String) throws -> URL {
+  func memberURL(_ address: String, of what: String) throws -> URL {
     guard let base = URL(string: baseURL.absoluteString.trimmingSuffix("/") + "/"),
       let url = URL(string: address, relativeTo: base)?.absoluteURL,
       let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
@@ -176,11 +176,32 @@ public final class RosettaClient: Sendable {
   }
 
   /// A GET with the credential, as every request carries it.
-  private func request(_ url: URL) -> URLRequest {
+  func request(_ url: URL) -> URLRequest {
     var request = URLRequest(url: url)
     request.timeoutInterval = requestTimeout.seconds
     if let credential { request.setValue(credential.authorizationHeader, forHTTPHeaderField: "authorization") }
     return request
+  }
+
+  /// One GET under the request rules of `get` (the credential, `headers` beside it, no redirect, the answer
+  /// admitted), whose body is the caller's to read as it arrives. A refusal cancels the transfer before it throws;
+  /// once this returns, a caller that stops reading cancels `stream.task` itself.
+  func stream(
+    _ url: URL, said path: String, headers: [String: String] = [:]
+  ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+    var asked = request(url)
+    for (name, value) in headers { asked.setValue(value, forHTTPHeaderField: name) }
+    let (stream, answer) = try await session.bytes(for: asked, delegate: NoRedirects.shared)
+    do {
+      let http = try await admit(answer, path) {
+        let read = try? await RosettaClient.collect(stream, upTo: RosettaClient.errorBodyBytes)
+        return read ?? Data()
+      }
+      return (stream, http)
+    } catch {
+      stream.task.cancel()
+      throw error
+    }
   }
 
   /// One GET whose body is held only up to `maxBytes`, under the same request rules as `get`. The answer's headers
@@ -190,12 +211,8 @@ public final class RosettaClient: Sendable {
     _ url: URL, said path: String? = nil, maxBytes: Int, unwanted: (String) -> String? = { _ in nil }
   ) async throws -> (Data, HTTPURLResponse) {
     let path = path ?? said(url)
-    let (stream, answer) = try await session.bytes(for: request(url), delegate: NoRedirects.shared)
+    let (stream, http) = try await self.stream(url, said: path)
     do {
-      let http = try await admit(answer, path) {
-        let read = try? await RosettaClient.collect(stream, upTo: RosettaClient.errorBodyBytes)
-        return read ?? Data()
-      }
       if let expected = unwanted(http.value(forHTTPHeaderField: "content-type") ?? "") {
         throw RosettaError.request(
           status: http.statusCode, code: nil, message: "\(path) did not answer with \(expected)")
@@ -219,7 +236,7 @@ public final class RosettaClient: Sendable {
   private static let errorBodyBytes = 64 * 1024
 
   /// The body, or nil once it holds more than `limit` bytes.
-  private static func collect(_ stream: URLSession.AsyncBytes, upTo limit: Int) async throws -> Data? {
+  static func collect(_ stream: URLSession.AsyncBytes, upTo limit: Int) async throws -> Data? {
     var data = Data()
     for try await byte in stream {
       if data.count == limit { return nil }
@@ -228,14 +245,14 @@ public final class RosettaClient: Sendable {
     return data
   }
 
-  private func tooLarge(_ byteLen: Int64?, _ limit: Int, _ what: String) -> RosettaError {
+  func tooLarge(_ byteLen: Int64?, _ limit: Int, _ what: String) -> RosettaError {
     let size = byteLen.map { "\($0) bytes" } ?? "more than \(limit) bytes"
     return .tooLarge(byteLen: byteLen, limit: limit, message: "\(what) is \(size); the bound is \(limit)")
   }
 
   /// The request rules every answer is held to before its body is used: the protocol version, a 401's reason, a
   /// refusal's code and message (read from `body`). `path` is how the request is named in an error.
-  private func admit(
+  func admit(
     _ answer: URLResponse, _ path: String, body: () async -> Data
   ) async throws -> HTTPURLResponse {
     guard let http = answer as? HTTPURLResponse else {
@@ -306,7 +323,7 @@ private func origin(of url: URL) -> String {
 }
 
 /// How a request is named in an error: its path and query, as the TypeScript client names it.
-private func said(_ url: URL) -> String {
+func said(_ url: URL) -> String {
   url.path(percentEncoded: true) + (url.query(percentEncoded: true).map { "?\($0)" } ?? "")
 }
 
