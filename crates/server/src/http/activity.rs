@@ -1,19 +1,22 @@
 //! `GET /api/activity`: which top-level sessions were active in a time window,
 //! and the turns that made them so. The sessions come from the hub's mirror
 //! (their activity bounds), the turns from one bounded read per session tree
-//! ([`rosetta_store::turns::turn_spans`]): a monitor draws a day of lanes from
-//! one ask, never by paging every timeline.
+//! ([`rosetta_store::turns::turn_spans`]), made in the store that owns the
+//! session: a monitor draws a day of lanes from one ask, never by paging
+//! every timeline.
 //!
 //! Not a grant route: it spans sessions, so it needs the bearer.
 
 use axum::extract::{Query, State};
 use axum::response::Json;
-use rosetta_core::rows::{Ms, StreamState};
+use rosetta_core::rows::{Ms, SessionRow, StreamState};
 use rosetta_protocol::{ActivityResponse, ActivitySession};
 use rosetta_store::turns::turn_spans_visible;
 use serde::Deserialize;
 
-use super::{AppState, Failure, clamp_limit, now_ms, selector_list, store_err, with_read};
+use super::{
+    AppState, Failure, ProjectionReader, clamp_limit, now_ms, selector_list, store_err, with_read,
+};
 
 /// The widest window one ask may read.
 pub const MAX_ACTIVITY_WINDOW_MS: Ms = 7 * 24 * 60 * 60 * 1000;
@@ -90,32 +93,38 @@ pub(super) async fn activity(
     let truncated = roots.len() > limit;
     roots.truncate(limit);
 
-    // A fresh daemon's Pending rows are not public until their tree's
-    // readiness commit, exactly as the timeline route withholds them: a
-    // Pending root's turns are withheld, and no admitted root's tree walk
-    // counts a Pending member (the mirror's activity bounds hold the same
-    // barrier, so a Pending root is normally not selected at all).
-    let hide_pending = !state.projection.is_published();
-    let sessions = with_read(state.projection.clone(), move |conn| {
-        roots
-            .into_iter()
-            .map(|session| {
-                let withheld = hide_pending && session.stream_state == StreamState::Pending;
-                let turns = if withheld {
-                    Vec::new()
-                } else {
-                    turn_spans_visible(conn, &session.id, since_ms, until_ms, gap_ms, hide_pending)
-                        .map_err(store_err)?
-                };
-                Ok(ActivitySession {
-                    session,
-                    turns,
-                    turns_withheld: withheld,
-                })
-            })
-            .collect::<Result<Vec<_>, Failure>>()
-    })
-    .await?;
+    // Each root's turns are read from the store that owns it (the first
+    // store when the hub knows no owner), one read per store, and put back
+    // in the mirror's order.
+    let stores = state.stores.all();
+    let mut groups: Vec<(std::sync::Arc<ProjectionReader>, Vec<Placed>)> = if stores.len() <= 1 {
+        vec![(state.projection.clone(), Vec::new())]
+    } else {
+        stores
+            .iter()
+            .map(|store| (store.projection.clone(), Vec::new()))
+            .collect()
+    };
+    for (at, root) in roots.into_iter().enumerate() {
+        let group = if groups.len() == 1 {
+            0
+        } else {
+            state
+                .hub
+                .owner(&root.id)
+                .and_then(|owner| stores.iter().position(|store| store.name == owner))
+                .unwrap_or(0)
+        };
+        groups[group].1.push((at, root));
+    }
+    let mut sessions = Vec::new();
+    for (projection, roots) in groups {
+        if !roots.is_empty() {
+            sessions.extend(read_turns(projection, roots, since_ms, until_ms, gap_ms).await?);
+        }
+    }
+    sessions.sort_by_key(|(at, _)| *at);
+    let sessions = sessions.into_iter().map(|(_, session)| session).collect();
     Ok(Json(ActivityResponse {
         since_ms,
         until_ms,
@@ -123,4 +132,46 @@ pub(super) async fn activity(
         sessions,
         truncated,
     }))
+}
+
+/// A root beside its place in the answer.
+type Placed = (usize, SessionRow);
+
+/// The turns of `roots` (each beside its place in the answer) from one
+/// store's projection. A fresh daemon's Pending rows are not public until
+/// their tree's readiness commit, exactly as the timeline route withholds
+/// them: a Pending root's turns are withheld, and no admitted root's tree
+/// walk counts a Pending member (the mirror's activity bounds hold the same
+/// barrier, so a Pending root is normally not selected at all).
+async fn read_turns(
+    projection: std::sync::Arc<ProjectionReader>,
+    roots: Vec<Placed>,
+    since_ms: Ms,
+    until_ms: Ms,
+    gap_ms: Ms,
+) -> Result<Vec<(usize, ActivitySession)>, Failure> {
+    let hide_pending = !projection.is_published();
+    with_read(projection, move |conn| {
+        roots
+            .into_iter()
+            .map(|(at, session)| {
+                let withheld = hide_pending && session.stream_state == StreamState::Pending;
+                let turns = if withheld {
+                    Vec::new()
+                } else {
+                    turn_spans_visible(conn, &session.id, since_ms, until_ms, gap_ms, hide_pending)
+                        .map_err(store_err)?
+                };
+                Ok((
+                    at,
+                    ActivitySession {
+                        session,
+                        turns,
+                        turns_withheld: withheld,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, Failure>>()
+    })
+    .await
 }

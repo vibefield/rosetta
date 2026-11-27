@@ -24,10 +24,24 @@ use rosetta_protocol::{
 use rosetta_store::assets::{PlaceError, Placed, VerifiedMember};
 use rosetta_store::html_artifacts::{self, ArtifactEntry, ListError};
 
+/// `GET /api/artifacts`. Over several stores the library is merged
+/// (`library.rs`); one store answers it as it always did.
 pub(super) async fn list(
     State(state): State<AppState>,
     Query(request): Query<ArtifactListRequest>,
 ) -> Result<Json<ArtifactPage>, Failure> {
+    let stores = state.stores.all();
+    if stores.len() > 1 {
+        return super::library::list(state, stores, request).await.map(Json);
+    }
+    // A merged library's cursor, given after the set came down to one store.
+    if request
+        .cursor
+        .as_deref()
+        .is_some_and(super::library::is_merged_cursor)
+    {
+        return Err(Failure::cursor_expired());
+    }
     let hide_pending = !state.projection.is_published();
     let page = with_read(state.projection.clone(), move |conn| {
         html_artifacts::list(conn, &request, hide_pending).map_err(|error| match error {

@@ -4,7 +4,41 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rosetta_protocol::{ErrorCode, Ingestion, IngestionAction, IngestionControlRequest};
 
+use std::sync::Arc;
+
 use super::{AppState, Failure};
+use crate::ingestion::IngestionControl;
+
+/// The cold run control that answers for run `id`: of the store whose run it
+/// is. A daemon of one store has at most one; over several stores each
+/// store's engine may hold its own, and the one whose run carries `id`
+/// answers. When none does, the first control answers (its own refusal of
+/// an unknown id), and with no control at all the daemon has no cold run.
+fn control_for(state: &AppState, id: &str) -> Result<Arc<dyn IngestionControl>, Failure> {
+    let stores = state.stores.all();
+    let controls: Vec<Arc<dyn IngestionControl>> = if stores.len() <= 1 {
+        state
+            .health
+            .as_ref()
+            .and_then(|health| health.ingestion())
+            .cloned()
+            .into_iter()
+            .collect()
+    } else {
+        stores
+            .iter()
+            .filter_map(|store| store.health.as_ref())
+            .filter_map(|health| health.ingestion())
+            .cloned()
+            .collect()
+    };
+    let first = controls.first().cloned();
+    controls
+        .into_iter()
+        .find(|control| control.snapshot().id == id)
+        .or(first)
+        .ok_or_else(|| Failure::not_found("this daemon has no cold run"))
+}
 
 fn response(run: Ingestion, accepted: bool) -> Response {
     let location = format!("/api/ingestions/{}", run.id);
@@ -26,11 +60,7 @@ fn response(run: Ingestion, accepted: bool) -> Response {
 
 pub(super) async fn get(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let result = (|| {
-        let control = state
-            .health
-            .as_ref()
-            .and_then(|health| health.ingestion())
-            .ok_or_else(|| Failure::not_found("this daemon has no cold run"))?;
+        let control = control_for(&state, &id)?;
         let run = control.snapshot();
         if run.id != id {
             return Err(Failure::not_found("unknown ingestion"));
@@ -89,12 +119,7 @@ async fn command(
         {
             return Err(Failure::bad_request("Idempotency-Key must be a UUID"));
         }
-        let control = state
-            .health
-            .as_ref()
-            .and_then(|health| health.ingestion())
-            .cloned()
-            .ok_or_else(|| Failure::not_found("this daemon has no cold run"))?;
+        let control = control_for(&state, &id)?;
         let reply = tokio::task::spawn_blocking(move || {
             control.command(&id, &index, &key, action, request)
         })

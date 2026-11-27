@@ -24,11 +24,9 @@ use serde_json::json;
 use rosetta_core::rows::StreamState;
 use rosetta_protocol::{
     ApiError, BoostRequest, BoostResponse, CollaborationTimeline, CommandResponse,
-    ContributionResponse, DayUsageResponse, DiscoveriesResponse, EnableRequest, EnableResponse,
-    ErrorCode, HeatmapResponse, PROTOCOL_VERSION, PricingResponse, PricingSource, ProjectsResponse,
-    RuntimesResponse, SearchRequest, SearchResponse, SessionResponse, SessionsResponse,
-    StatusResponse, TimelineCursor, TimelineEntryResponse, TimelinePage, UnpricedModel,
-    UsageResponse,
+    DiscoveriesResponse, EnableRequest, EnableResponse, ErrorCode, PROTOCOL_VERSION,
+    ProjectsResponse, RuntimesResponse, SearchRequest, SearchResponse, SessionResponse,
+    SessionsResponse, StatusResponse, TimelineCursor, TimelineEntryResponse, TimelinePage,
 };
 use rosetta_search::{
     Fts5SidecarSearch, SearchBackend, SearchError, SearchQuery, SearchState, TextQuery,
@@ -39,9 +37,11 @@ use rosetta_store::{assets, queries, timeline_meta};
 use crate::hub::Hub;
 
 mod activity;
+mod aggregates;
 mod artifacts;
 pub(crate) mod images;
 mod ingestions;
+mod library;
 pub mod members;
 mod shared_reads;
 pub(crate) mod stores;
@@ -52,9 +52,6 @@ pub use artifacts::ExportRoot;
 const DEFAULT_LIST_LIMIT: i64 = 100;
 const DEFAULT_SEARCH_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 1_000;
-/// Reserved transport id for the client-only bucket of sessions whose source
-/// format exposes no workspace. It is a query scope, never a canonical row.
-const UNASSIGNED_PROJECT_ID: &str = "__rosetta_unassigned__";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -439,11 +436,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/runtimes", get(runtimes))
         .route("/api/projects", get(projects))
-        .route("/api/projects/{id}/heatmap", get(heatmap))
-        .route("/api/projects/{id}/usage", get(usage))
-        .route("/api/projects/{id}/usage/day", get(day_usage))
-        .route("/api/projects/{id}/contribution", get(contribution))
-        .route("/api/pricing", get(pricing))
+        .route("/api/projects/{id}/heatmap", get(aggregates::heatmap))
+        .route("/api/projects/{id}/usage", get(aggregates::usage))
+        .route("/api/projects/{id}/usage/day", get(aggregates::day_usage))
+        .route(
+            "/api/projects/{id}/contribution",
+            get(aggregates::contribution),
+        )
+        .route("/api/pricing", get(aggregates::pricing))
         .route("/api/activity", get(activity::activity))
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{id}", get(session))
@@ -662,21 +662,6 @@ where
 
 fn store_err(error: StoreError) -> Failure {
     Failure::internal(format!("{error}"))
-}
-
-/// Global aggregates are deliberately outside the progressive RAM surface.
-/// A project/session/timeline read is bounded and useful while cold ingest
-/// advances; a heatmap or contribution fold scans cross-session derived data
-/// and can starve the sole shared-cache writer. Canonical publication is the
-/// exact seam where these reads become both stable and safe.
-fn require_canonical_aggregates(projection: &ProjectionReader) -> Result<(), Failure> {
-    if projection.is_published() {
-        Ok(())
-    } else {
-        Err(Failure::not_ready(
-            "global aggregates are available after canonical publication",
-        ))
-    }
 }
 
 async fn asset(
@@ -1369,160 +1354,6 @@ async fn search(
         state: output.state,
         hits: output.hits,
     }))
-}
-
-#[derive(serde::Deserialize)]
-struct HeatmapQuery {
-    since_ms: Option<i64>,
-    offset_minutes: Option<i32>,
-}
-
-async fn heatmap(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-    Query(query): Query<HeatmapQuery>,
-) -> Result<Json<HeatmapResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let response = with_read(state.projection.clone(), move |conn| {
-        let project_id = (id != UNASSIGNED_PROJECT_ID).then_some(id.as_str());
-        let days = queries::heatmap_days_in_timezone_for_scope(
-            conn,
-            project_id,
-            query.since_ms.unwrap_or(0),
-            query.offset_minutes.unwrap_or(0),
-        )
-        .map_err(store_err)?;
-        Ok(HeatmapResponse { days })
-    })
-    .await?;
-    Ok(Json(response))
-}
-
-/// The heatmap figure's decomposition: per-model days plus an hour-of-day
-/// profile, both over the same `since_ms` window in the same offset — so
-/// every number here sums back to a `/heatmap` figure exactly.
-async fn usage(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-    Query(query): Query<HeatmapQuery>,
-) -> Result<Json<UsageResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let response = with_read(state.projection.clone(), move |conn| {
-        let since_ms = query.since_ms.unwrap_or(0);
-        let offset_minutes = query.offset_minutes.unwrap_or(0);
-        let project_id = (id != UNASSIGNED_PROJECT_ID).then_some(id.as_str());
-        let models =
-            queries::model_days_in_timezone_for_scope(conn, project_id, since_ms, offset_minutes)
-                .map_err(store_err)?;
-        let hours =
-            queries::hour_profile_in_timezone_for_scope(conn, project_id, since_ms, offset_minutes)
-                .map_err(store_err)?;
-        Ok(UsageResponse { models, hours })
-    })
-    .await?;
-    Ok(Json(response))
-}
-
-#[derive(serde::Deserialize)]
-struct DayUsageQuery {
-    day: String,
-    offset_minutes: Option<i32>,
-}
-
-async fn day_usage(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-    Query(query): Query<DayUsageQuery>,
-) -> Result<Json<DayUsageResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let response = with_read(state.projection.clone(), move |conn| {
-        let offset = query.offset_minutes.unwrap_or(0);
-        let normalized: Option<String> = conn
-            .query_row("SELECT date(?1, '+0 days')", [&query.day], |row| row.get(0))
-            .map_err(|error| store_err(error.into()))?;
-        if query.day.len() != 10
-            || normalized.as_deref() != Some(query.day.as_str())
-            || !(-840..=840).contains(&offset)
-        {
-            return Err(Failure::bad_request(
-                "Expected a YYYY-MM-DD date and an offset between -840 and 840 minutes",
-            ));
-        }
-        let project_id = (id != UNASSIGNED_PROJECT_ID).then_some(id.as_str());
-        let models = queries::model_hours_for_day_in_timezone_for_scope(
-            conn, project_id, &query.day, offset,
-        )
-        .map_err(store_err)?;
-        Ok(DayUsageResponse {
-            day: query.day,
-            models,
-        })
-    })
-    .await?;
-    Ok(Json(response))
-}
-
-/// The price catalog behind every cost figure, and the pricing version the
-/// open projection's rollup was priced with. Its coverage report reads the
-/// same `usage_bucket` rollup the other aggregates do, which an unpublished
-/// RAM build has not folded yet, so it shares their gate.
-async fn pricing(State(state): State<AppState>) -> Result<Json<PricingResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let (projection_version, unpriced) = with_read(state.projection.clone(), |conn| {
-        let version = rosetta_store::pricing::stored_version(conn).map_err(store_err)?;
-        // The coverage report: a model the catalog cannot price shows up here
-        // the day it is first used.
-        let unpriced = queries::unpriced_models(conn)
-            .map_err(store_err)?
-            .into_iter()
-            .map(
-                |(model, tokens, first_hour_ms, last_hour_ms)| UnpricedModel {
-                    reason: if rosetta_pricing::resolve(&model).is_none() {
-                        "unknown_model".to_owned()
-                    } else {
-                        "unpriced".to_owned()
-                    },
-                    model,
-                    tokens,
-                    first_hour_ms,
-                    last_hour_ms,
-                },
-            )
-            .collect();
-        Ok((version, unpriced))
-    })
-    .await?;
-    Ok(Json(PricingResponse {
-        basis: "list_price_equivalent".to_owned(),
-        catalog_version: rosetta_pricing::pricing_version().to_owned(),
-        projection_version,
-        models: u32::try_from(rosetta_pricing::models().len()).unwrap_or(u32::MAX),
-        unpriced,
-        sources: rosetta_pricing::sources()
-            .iter()
-            .map(|source| PricingSource {
-                name: source.name.to_owned(),
-                url: source.url.to_owned(),
-                revision: source.revision.to_owned(),
-                sha256: source.sha256.to_owned(),
-                license: source.license.to_owned(),
-            })
-            .collect(),
-    }))
-}
-
-async fn contribution(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-) -> Result<Json<ContributionResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let response = with_read(state.projection.clone(), move |conn| {
-        let project_id = (id != UNASSIGNED_PROJECT_ID).then_some(id.as_str());
-        let rows = queries::contribution_for_scope(conn, project_id).map_err(store_err)?;
-        Ok(ContributionResponse { rows })
-    })
-    .await?;
-    Ok(Json(response))
 }
 
 #[cfg(test)]
