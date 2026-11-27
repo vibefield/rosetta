@@ -41,7 +41,7 @@
     "@radix-ui/react-dialog": "^1.1.23",
     "@radix-ui/react-tooltip": "^1.2.16",
     "@vibefield/rosetta-protocol": "^0.1.11",
-    "@tanstack/react-virtual": "^3.14.10",
+    "@tanstack/react-virtual": "^3.14.17",
     "@vibecook/mille": "^0.3.4",
     "@vibecook/mille-ui": "^0.3.4"
   },
