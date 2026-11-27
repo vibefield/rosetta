@@ -25,6 +25,11 @@
 // - A client without the turn reads, or its "turns unsupported" error, is
 //   `unavailable` (unsupported); a refused open is `unavailable` (refused), with
 //   the port's own message.
+// - A credential the daemon refuses (a 401 on a read) closes the session and
+//   opens it again through the port, which a host answers with a fresh one;
+//   what is held stays, and the new client reads after the backoff. The
+//   subscription says such a refusal on its own outline read only as an
+//   `internal` error, so after one the session's own outline read asks.
 import type { ApiError, ConversationTurn, SubscriptionStatus, TurnMark, TurnOutline, TurnPage } from "@vibefield/rosetta-protocol";
 import type { SessionLease, SessionLeases } from "../lib/session-leases";
 import {
@@ -32,6 +37,7 @@ import {
   codeOf,
   hasTurnReads,
   isAbort,
+  isRefusedCredential,
   latestOf,
   markOfTurn,
   messageOf,
@@ -167,6 +173,8 @@ interface Session {
   inflight: Set<string>;
   reads: Set<AbortController>;
   outlineRead: AbortController | null;
+  /** The outline read that asks whether the credential is still honoured. */
+  probe: AbortController | null;
   /** The watermark of the newest snapshot the subscription sent. */
   watermark: string | null;
   needOutline: boolean;
@@ -191,7 +199,7 @@ interface Session {
 function newSession(id: string): Session {
   return {
     id, outline: null, marks: [], heard: new Map(), index: new Map(), bodies: new Map(), readUnder: new Map(),
-    bytes: new Map(), inflight: new Set(), reads: new Set(), outlineRead: null, watermark: null, needOutline: false,
+    bytes: new Map(), inflight: new Set(), reads: new Set(), outlineRead: null, probe: null, watermark: null, needOutline: false,
     catchingUp: false, connected: false, missing: false, withheld: false, unavailable: null, lastError: null, mismatches: 0,
     lease: null, client: null, subscription: null, token: null, retry: null,
     backoff: LIMITS.retryFirstMs, view: null,
@@ -347,6 +355,8 @@ export function createConversationFeed(options: ConversationFeedOptions): Conver
     rec.inflight.clear();
     rec.outlineRead?.abort();
     rec.outlineRead = null;
+    rec.probe?.abort();
+    rec.probe = null;
   }
 
   function closeSession(rec: Session): void {
@@ -366,6 +376,41 @@ export function createConversationFeed(options: ConversationFeedOptions): Conver
     rec.retry = null;
     release(rec);
     changed();
+  }
+
+  /** A credential the daemon refused: close the session, keep what is held,
+   * and open it again through the port (a host answers with a fresh one). Its
+   * reads wait for the backoff, so a port that keeps answering a refused one
+   * is asked again only that often. */
+  function reopen(rec: Session): void {
+    unsubscribe(rec);
+    abortReads(rec);
+    release(rec);
+    rec.connected = false;
+    if (rec.marks.length > 0 || rec.outline !== null) rec.catchingUp = true;
+    scheduleRetry(rec);
+    changed();
+  }
+
+  /** The subscription said an error it reads on after. A refused credential is
+   * one it says only by its words, so the session's own read asks. */
+  function probe(rec: Session): void {
+    const client = rec.client;
+    if (client === null || rec.probe !== null) return;
+    const controller = new AbortController();
+    rec.probe = controller;
+    attempt(() => client.turnOutline(rec.id, controller.signal)).then(
+      () => {
+        if (rec.probe === controller) rec.probe = null;
+      },
+      (error: unknown) => {
+        if (rec.probe !== controller || disposed) return;
+        rec.probe = null;
+        if (!isRefusedCredential(error)) return;
+        reopen(rec);
+        pump();
+      },
+    );
   }
 
   function scheduleRetry(rec: Session): void {
@@ -398,6 +443,11 @@ export function createConversationFeed(options: ConversationFeedOptions): Conver
     if (isAbort(error)) return;
     if (isTurnsUnsupported(error)) {
       makeUnavailable(rec, { kind: "unsupported" });
+      return;
+    }
+    if (isRefusedCredential(error)) {
+      rec.lastError = messageOf(error);
+      reopen(rec);
       return;
     }
     const code = codeOf(error);
@@ -480,7 +530,10 @@ export function createConversationFeed(options: ConversationFeedOptions): Conver
         if (!live()) return;
         if (isTurnsUnsupported(error)) makeUnavailable(rec, { kind: "unsupported" });
         else if (codeOf(error) === "not_found") failed(rec, error);
-        else rec.lastError = messageOf(error);
+        else {
+          rec.lastError = messageOf(error);
+          if (codeOf(error) === "internal") probe(rec);
+        }
         changed();
         pump();
       },

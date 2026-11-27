@@ -11,7 +11,8 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ApiRequestError } from "../../ts/client.ts";
+import { ApiRequestError, AUTH_REASON_HEADER, RosettaClient } from "../../ts/client.ts";
+import { PROTOCOL_VERSION } from "../../ts/protocol-version.mjs";
 import { CONVERSATION_FEED_LIMITS, createConversationFeed } from "../../room/src/conversation/feed.ts";
 import { markOfTurn, replyBytesOf, viewportOfRows } from "../../room/src/conversation/feed-reads.ts";
 import { READING_FEED_STATE, useConversationFeed } from "../../room/src/conversation/use-conversation-feed.ts";
@@ -619,6 +620,108 @@ test("a subscription the client closes on its own is unavailable as closed, with
   assert.deepEqual(feed.state().unavailable, { kind: "closed", message: "Daemon protocol 28 is incompatible" });
   assert.equal(feed.held().bodies, 20, "what it held stays");
   feed.dispose();
+});
+
+/** A RosettaClient whose daemon refuses its credential on every REST read, with the reason `expired`, while its turns
+ * socket greets and sends one empty snapshot: the client's own subscription reads the outline for that snapshot, is
+ * refused, and says so as an `internal` error with the reason in its words. */
+function expiredClient() {
+  const fetchFn = async () => new Response("", { status: 401,
+    headers: { "x-rosetta-protocol-version": String(PROTOCOL_VERSION), [AUTH_REASON_HEADER]: "expired" } });
+  class Socket {
+    constructor() {
+      this.closed = false;
+      queueMicrotask(() => {
+        if (this.closed) return;
+        this.onopen?.();
+        this.send({ frame: "hello", protocol_version: PROTOCOL_VERSION, stamp: null });
+        this.send({ frame: "turns_snapshot", stamp: { epoch: 1, seq: 1 }, session_id: "c1", turns: [], watermark: "1.1",
+          more_before: false, withheld: false });
+      });
+    }
+    send(frame) {
+      if (!this.closed) this.onmessage?.({ data: JSON.stringify(frame) });
+    }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      queueMicrotask(() => this.onclose?.());
+    }
+  }
+  return new RosettaClient({ baseUrl: "http://127.0.0.1:4641", fetchFn, WebSocketImpl: Socket,
+    credential: { kind: "grant", grant: "eyJ2IjoxfQ.ZXhwaXJlZA" } });
+}
+
+test("a credential refused on the subscription's outline read closes the session and opens it again through the port", async (t) => {
+  const demo = createConversationDemo({ turns: 30, seed: 6 });
+  const clock = fakeTimers();
+  const errors = [];
+  let opens = 0;
+  let closes = 0;
+  // The first open answers with a credential the daemon no longer honours; the next with a good one.
+  const feed = feedOver({
+    open(id) {
+      opens += 1;
+      if (opens > 1) return demo.sessionPort.open(id);
+      const client = expiredClient();
+      return { ...client, subscribeTurns: (sid, handlers, options) => client.subscribeTurns(sid, {
+        ...handlers,
+        onError(error) {
+          errors.push(error);
+          handlers.onError?.(error);
+        },
+      }, options), turnOutline: (...args) => client.turnOutline(...args), turns: (...args) => client.turns(...args),
+      turnRows: (...args) => client.turnRows(...args) };
+    },
+    close(id) {
+      closes += 1;
+      if (closes > 1) demo.sessionPort.close(id);
+    },
+  }, clock.timers);
+  // The refused client keeps its own socket's backoff going until the feed closes it: a failing case closes it too.
+  t.after(() => feed.dispose());
+  feed.setChain(demo.chain);
+  await settle(20);
+  assert.deepEqual(errors[0], { code: "internal", message: "The daemon refused /api/sessions/c1/turns/outline (expired)." },
+    "the client says the refusal as an internal error, the reason in its words");
+  assert.equal(closes, 1, "the refused session is closed");
+  assert.equal(opens, 2, "and opened again through the port");
+  assert.notEqual(feed.state().phase, "ready", "nothing is read before the backoff");
+  clock.advance(1_000);
+  await settle();
+  assert.equal(feed.state().phase, "ready");
+  assert.equal(feed.state().sessions[0].turns.length, 30, "the session opened again is read");
+  assert.equal(opens, 2);
+  feed.dispose();
+  assert.equal(closes, 2, "every open is closed once");
+});
+
+test("a session whose credential is refused again and again is opened again only on the backoff", async (t) => {
+  const clock = fakeTimers();
+  let opens = 0;
+  let closes = 0;
+  const feed = feedOver({
+    open() {
+      opens += 1;
+      return expiredClient();
+    },
+    close() {
+      closes += 1;
+    },
+  }, clock.timers);
+  t.after(() => feed.dispose());
+  feed.setChain(["c1"]);
+  await settle(20);
+  assert.deepEqual([opens, closes], [2, 1]);
+  assert.deepEqual(clock.delays(), [1_000]);
+  await settle(20);
+  assert.deepEqual([opens, closes], [2, 1], "no open without the backoff");
+  clock.advance(1_000);
+  await settle(20);
+  assert.deepEqual([opens, closes], [3, 2]);
+  assert.deepEqual(clock.delays(), [2_000], "the backoff doubles");
+  feed.dispose();
+  assert.equal(closes, 3);
 });
 
 /* ── locate ──────────────────────────────────────────────────────────── */

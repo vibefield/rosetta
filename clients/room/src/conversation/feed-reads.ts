@@ -54,6 +54,15 @@ export function messageOf(error: unknown): string {
   return typeof message === "string" ? message : String(error);
 }
 
+/** The client's refusal of a session's credential (a 401 it does not read as
+ * "no turn reads"): told by its name or its status, as the client's own error
+ * carries them, so no import of its class is needed. */
+export function isRefusedCredential(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { name, status } = error as { name?: unknown; status?: unknown };
+  return name === "UnauthorizedError" || status === 401;
+}
+
 export function isAbort(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "AbortError";
 }
