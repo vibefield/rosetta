@@ -281,6 +281,8 @@ interface ReadingScope {
   readonly index: ThreadIndex;
   readonly focus: ThreadFocus | null;
   readonly revealedChildId: string | null;
+  /** Which request revealed it: each request is a force of its own. */
+  readonly revealRequest: number;
   readonly duringBackfill: boolean;
   readonly homeDirectory: string | null;
   readonly workerLinks: WorkerThreadLinks;
@@ -295,6 +297,7 @@ const EMPTY_SCOPE: ReadingScope = {
   index: { byId: new Map(), childrenByParent: new Map() },
   focus: null,
   revealedChildId: null,
+  revealRequest: 0,
   duringBackfill: false,
   homeDirectory: null,
   workerLinks: { anchorRowByChild: new Map(), childrenByRow: new Map(), referencedChildIdsByRow: new Map() },
@@ -378,6 +381,18 @@ function childFocused(scope: ReadingScope, line: LedgerLine): boolean {
   return childrenOf(scope, line).some((child) =>
     (focus !== null && sessionContains(child.id, focus.sessionId, scope.index.byId))
     || child.id === scope.revealedChildId);
+}
+
+/** The same two forces, each named, so that a run can tell a new one from the
+ * one it was pressed under: a search hit inside a worker is named by its row,
+ * and a reveal by its request, so revealing a worker again is a new force. */
+function childForces(scope: ReadingScope, line: LedgerLine): string[] {
+  const focus = scope.focus;
+  return childrenOf(scope, line).flatMap((child) => [
+    ...(focus !== null && sessionContains(child.id, focus.sessionId, scope.index.byId)
+      ? [`focus:${focus.sessionId}:${focus.timelineId}`] : []),
+    ...(child.id === scope.revealedChildId ? [`worker:${child.id}:${scope.revealRequest}`] : []),
+  ]);
 }
 
 function reportWorkFor(d: BlockDrawing, row: TimelineEntry): TeamReportWorkPresentation | null {
@@ -601,7 +616,9 @@ interface ReadingBlockProps {
   readonly hit: string | null;
   /** The row a search lands on, when this block holds it. */
   readonly focusId: string | null;
-  readonly forceOpen: boolean;
+  /** The forces standing on a run, named (see `ActivityGroup`); null when none
+   * stands or the block is not a run. */
+  readonly force: string | null;
   /** The live watermark, when this block holds a row past it in a session
    * still active; a row past it draws as running. */
   readonly aliveAfter: number | null;
@@ -615,7 +632,7 @@ interface ReadingBlockProps {
 }
 
 const ReadingBlockView = memo(function ReadingBlockView({
-  block, hit, focusId, forceOpen, aliveAfter, headOpen, runtimeKind, earlier, teamLoading, teamError, scope, actions,
+  block, hit, focusId, force, aliveAfter, headOpen, runtimeKind, earlier, teamLoading, teamError, scope, actions,
 }: ReadingBlockProps) {
   const d: BlockDrawing = { hit, focusId, aliveAfter, scope: scope ?? EMPTY_SCOPE, actions };
   switch (block.kind) {
@@ -632,7 +649,7 @@ const ReadingBlockView = memo(function ReadingBlockView({
     </div>;
     case "request": return drawItem(d, block.item);
     case "activity":
-      return <ActivityGroup items={block.items} rows={block.rows} partial={block.partial} forceOpen={forceOpen}
+      return <ActivityGroup items={block.items} rows={block.rows} partial={block.partial} force={force}
         earlier={earlier} onLoadEarlier={actions.onLoadEarlier}
         teamLoading={teamLoading} teamError={teamError} onRetryTeam={actions.onRetryTeam}
         onOpenAttachment={actions.onOpenAttachment} onReceipt={actions.onReceipt}
@@ -650,14 +667,16 @@ function readingBlock(block: ReadingBlock, view: ReadingView, scope: ReadingScop
   const blockScope = scope !== null && rows.some((row) => drawsFromScope(row, scope)) ? scope : null;
   const focusId = holds(view.focusTimelineId) ? view.focusTimelineId : null;
   const activity = block.kind === "activity";
-  const forceOpen = activity && (focusId !== null || (blockScope !== null && block.items.some((item) =>
-    item.kind === "tool" && childFocused(blockScope, item.line))));
+  const forces = !activity ? [] : [
+    ...(focusId === null ? [] : [`focus:${focusId}`]),
+    ...(blockScope === null ? [] : block.items.flatMap((item) => item.kind === "tool" ? childForces(blockScope, item.line) : [])),
+  ];
   const watermark = view.watermark;
   const aliveAfter = (activity || block.kind === "request") && view.recentActivity && watermark !== null
     && rows.some((row) => row.session_id === view.sessionId && row.ordinal > watermark) ? watermark : null;
   const head = block.kind === "reply" ? block.head : null;
   return <ReadingBlockView block={block} hit={holds(view.highlightedTimelineId) ? view.highlightedTimelineId : null}
-    focusId={focusId} forceOpen={forceOpen} aliveAfter={aliveAfter}
+    focusId={focusId} force={forces.length === 0 ? null : forces.join(" ")} aliveAfter={aliveAfter}
     headOpen={head !== null && view.recentActivity && head.endedAt === null}
     runtimeKind={head !== null ? view.runtimeKind : ""}
     earlier={activity && block.partial ? view.earlier : "none"}
@@ -1103,11 +1122,12 @@ export function TranscriptDocument({
   }), [session.id, runtimeKind, recentActivity, feed.watermark, highlightedTimelineId, focusTimelineId,
     feed.earlier.kind, teamFeed.historyReady, teamFeed.historyError]);
   const revealedChildId = revealedWorker?.childId ?? null;
+  const revealedRequest = revealedWorker?.request ?? 0;
   const scope = useMemo<ReadingScope>(() => ({
-    index, focus, revealedChildId, duringBackfill, homeDirectory, workerLinks, workflowAttempts, teamMembers,
-    participants, teamIdSet, responseRuntimesBySession,
-  }), [index, focus, revealedChildId, duringBackfill, homeDirectory, workerLinks, workflowAttempts, teamMembers,
-    participants, teamIdSet, responseRuntimesBySession]);
+    index, focus, revealedChildId, revealRequest: revealedRequest, duringBackfill, homeDirectory, workerLinks,
+    workflowAttempts, teamMembers, participants, teamIdSet, responseRuntimesBySession,
+  }), [index, focus, revealedChildId, revealedRequest, duringBackfill, homeDirectory, workerLinks, workflowAttempts,
+    teamMembers, participants, teamIdSet, responseRuntimesBySession]);
   // Whether a sitting holds a block that draws from the scope, kept per
   // sitting entry for as long as the scope is the same object.
   const [drawsScope] = useState(() => new WeakMap<ReadingSitting, { readonly scope: ReadingScope; readonly draws: boolean }>());

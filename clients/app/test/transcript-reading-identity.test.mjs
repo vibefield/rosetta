@@ -320,11 +320,11 @@ function feedOf(rows) {
 
 /** The document as History's column draws it: the model derived from the
  * loaded rows, the document over it. */
-function Reader({ rows, focus = null }) {
+function Reader({ rows, focus = null, highlight = null, index = INDEX }) {
   const model = useMemo(() => transcriptModel(rows, SESSION, null, NOW), [rows]);
   const feed = useMemo(() => feedOf(rows), [rows]);
   return createElement(TranscriptDocument, {
-    session: SESSION, model, feed, duringBackfill: false, index: INDEX, focus, highlightedTimelineId: null,
+    session: SESSION, model, feed, duringBackfill: false, index, focus, highlightedTimelineId: highlight,
     onFocusConsumed: nothing, onReceipt: nothing, onOpenAttachment: nothing, onOpenPath: nothing,
     getRuntimeKind: runtimeKind, homeDirectory: null, onPillPress: null,
   });
@@ -556,6 +556,158 @@ describe("one run's disclosure", () => {
     }
     for (const { count, groups } of measured) {
       assert.equal(groups, 1, `${count} rows: one press rendered ${groups} run groups`);
+    }
+  });
+});
+
+/* ── a press on a forced run ──────────────────────────────────────────── */
+
+/** A peer's message, which keeps a row of its own in a run. */
+function peer(ordinal, at, group, text) {
+  return entry({ type: "collaboration", event: { kind: "message", channel: "peer", sender: "reviewer",
+    recipient: null, team: null, color: null, summary: null, body: inline(text), attachments: [], task_id: null,
+    delivery_id: null, status: null, authored_at: null, source_session_id: null, source_response_id: null,
+    work_start_timeline_id: null, work_end_timeline_id: null } }, { timeline_id: `r${ordinal}`, ordinal, at, group });
+}
+/** A delegate line: the first one to name a worker owns its thread, a later
+ * one is a link back to it. */
+function delegate(ordinal, at, group, childId) {
+  return entry({ type: "tool_use", tool: {
+    correlation: { key: `d${ordinal}`, derivation: "native_id" },
+    native: { id: `d${ordinal}`, namespace: null, name: "Agent", provider: null },
+    status: { value: "succeeded", basis: "native_terminal_record" },
+    action: { type: "delegate", agent_kind: "general-purpose", name: childId, model: null, mode: null, team: null,
+      color: null, objective: inline(`Work for ${childId}.`), child_session_id: childId, resume_id: null,
+      background: true, orphan_result_summary: null },
+    attachments: [], failure: null, timing: null,
+  } }, { timeline_id: `r${ordinal}`, ordinal, at, group });
+}
+const worker = (id, title, role = "subagent") => ({ ...SESSION, id, native_session_id: `${id}-native`,
+  parent_session_id: "s1", root_session_id: "s1", role, title });
+const opening = (ordinal, at, text) => entry({ type: "user", text: inline(text), attachments: [] },
+  { timeline_id: `r${ordinal}`, ordinal, at, group: { id: `u${ordinal}`, kind: "user_turn", derivation: "native" } });
+
+const runsIn = (container) => elementsUnder(container).filter((element) => hasClass(element, "tr-activity"));
+const markedIn = (element) => elementsUnder(element)
+  .filter((node) => node.hasAttribute("data-timeline-id")).map((node) => node.getAttribute("data-timeline-id"));
+/** The n-th run: whether its head says open, whether its list is hidden, and
+ * the rows mounted under it. */
+function runState(container, at = 0) {
+  const run = runsIn(container)[at];
+  const head = run.children.find((element) => hasClass(element, "tr-activity__head"));
+  const list = run.children.find((element) => hasClass(element, "tr-activity__list"));
+  return { open: head.getAttribute("aria-expanded") === "true", hidden: list.hasAttribute("hidden"), rows: markedIn(run) };
+}
+const CLOSED = { open: false, hidden: true, rows: [] };
+const runHead = (container, at = 0) => heads(container)[at];
+const lineOf = (container, id) => elementsUnder(container)
+  .find((element) => hasClass(element, "tr-line") && element.getAttribute("data-timeline-id") === id);
+/** What `read` finds in the first commit `step` makes. */
+async function firstCommit(step, read) {
+  let first = null;
+  onCommit = () => { if (first === null) first = read(); };
+  try {
+    await step();
+  } finally {
+    onCommit = null;
+  }
+  return first;
+}
+
+describe("a press on a forced run", () => {
+  /** A prompt, a reply, a run of a command and a peer's message (each keeps an
+   * element of its own), and a closing reply. */
+  function landingRun() {
+    const rows = conversation(2);
+    const group = rows[1].group;
+    const at = rows[1].at;
+    rows.push(command_(3, at + 1000, group, "make check"), peer(4, at + 2000, group, "Also check the lint."),
+      reply(5, at + 3000, group, "Done."));
+    return rows;
+  }
+
+  it("closes a run a landing opened; another landing opens it again; the ring's end leaves it as the reader left it", async () => {
+    const rows = landingRun();
+    const reader = await mount({ rows });
+    try {
+      assert.deepEqual(runState(reader.container), CLOSED, "the run starts closed");
+      const landed = await firstCommit(() => reader.render({ rows, focus: { sessionId: "s1", timelineId: "r3" } }),
+        () => runState(reader.container));
+      assert.deepEqual(landed, { open: true, hidden: false, rows: ["r3", "r4"] }, "the landing's own commit opens the run");
+      // The column consumes the focus and rings the row it landed on.
+      await reader.render({ rows, highlight: "r3" });
+      assert.equal(runState(reader.container).open, true);
+      await press(runHead(reader.container));
+      assert.deepEqual(runState(reader.container), CLOSED, "a press closes the run while the ring stands");
+      await reader.render({ rows, highlight: "r3" });
+      assert.deepEqual(runState(reader.container), CLOSED, "and it stays closed while the same ring stands");
+      const again = await firstCommit(
+        () => reader.render({ rows, focus: { sessionId: "s1", timelineId: "r4" }, highlight: "r3" }),
+        () => runState(reader.container));
+      assert.deepEqual(again, { open: true, hidden: false, rows: ["r3", "r4"] },
+        "a landing on another row of the run opens it again, in its own commit");
+      await reader.render({ rows, highlight: "r4" });
+      assert.equal(runState(reader.container).open, true);
+      await reader.render({ rows });
+      assert.deepEqual(runState(reader.container), CLOSED,
+        "once the ring clears, the run is as the reader left it before the first landing");
+    } finally {
+      await reader.unmount();
+    }
+  });
+
+  it("keeps a landing's run open after its ring clears when the reader did not press it", async () => {
+    const rows = landingRun();
+    const reader = await mount({ rows });
+    try {
+      await reader.render({ rows, focus: { sessionId: "s1", timelineId: "r4" } });
+      await reader.render({ rows, highlight: "r4" });
+      const cleared = await firstCommit(() => reader.render({ rows }), () => runState(reader.container));
+      assert.equal(cleared.open, true, "the run the landing opened stays open in the commit the ring clears");
+      assert.equal(runState(reader.container).open, true, "and after it");
+      await press(runHead(reader.container));
+      assert.deepEqual(runState(reader.container), CLOSED, "a press closes it, as any open run");
+    } finally {
+      await reader.unmount();
+    }
+  });
+
+  it("closes a run a revealed worker opened; another worker opens it again; the reveal moving away leaves it as the reader left it", async () => {
+    // Run 0 owns two workers' threads, run 1 a third's; run 2 links back to all three.
+    const group = { id: "g-w", kind: "agent_cycle", derivation: "native" };
+    const at = (n) => START + n * 1000;
+    const rows = [
+      opening(1, at(1), "Send the workers."), reply(2, at(2), group, "Two workers, then a third."),
+      delegate(3, at(3), group, "wa"), delegate(4, at(4), group, "wb"),
+      reply(5, at(5), group, "The third."), delegate(6, at(6), group, "wc"),
+      reply(7, at(7), group, "Checking back."),
+      delegate(8, at(8), group, "wa"), delegate(9, at(9), group, "wb"), delegate(10, at(10), group, "wc"),
+      reply(11, at(11), group, "All three answered."),
+    ];
+    const index = buildThreadIndex([SESSION, worker("wa", "Read the parser"), worker("wb", "Read the docs"),
+      worker("wc", "Run the checks")]);
+    const reader = await mount({ rows, index });
+    try {
+      assert.equal(runsIn(reader.container).length, 3, "three runs");
+      await press(runHead(reader.container, 2));
+      assert.deepEqual(runState(reader.container, 2).rows.filter((id) => ["r8", "r9", "r10"].includes(id)),
+        ["r8", "r9", "r10"], "the run of links is open");
+      assert.deepEqual(runState(reader.container, 0), CLOSED, "the run that owns two threads starts closed");
+      const revealed = await firstCommit(() => press(lineOf(reader.container, "r8")), () => runState(reader.container, 0));
+      assert.equal(revealed.open, true, "revealing a worker opens its run in that commit");
+      assert.ok(revealed.rows.includes("r3"), "with the worker's own line in it");
+      await press(runHead(reader.container, 0));
+      assert.deepEqual(runState(reader.container, 0), CLOSED, "a press closes the run while the worker stays revealed");
+      const other = await firstCommit(() => press(lineOf(reader.container, "r9")), () => runState(reader.container, 0));
+      assert.equal(other.open, true, "revealing another worker of the run opens it again, in that commit");
+      assert.ok(other.rows.includes("r4"));
+      await press(lineOf(reader.container, "r10"));
+      assert.equal(runState(reader.container, 1).open, true, "the third worker's run opens");
+      assert.deepEqual(runState(reader.container, 0), CLOSED,
+        "the first run, no longer revealed, is as the reader left it before the first reveal");
+      assert.equal(runState(reader.container, 2).open, true, "the run of links stays as the reader left it");
+    } finally {
+      await reader.unmount();
     }
   });
 });
