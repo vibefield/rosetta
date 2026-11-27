@@ -1204,6 +1204,32 @@ fn case_07_a_child_comes_with_its_root_and_only_with_it() {
 }
 
 #[test]
+fn a_named_child_of_a_root_not_taken_in_opens_nothing_of_its_tree() {
+    let world = World::new();
+    // `top` is not taken in. Its child `mid` is named, and `mid`'s own child
+    // `low` sits in a folder of `mid`'s name.
+    let top = world.session("top", "/w/app", "top body");
+    let mid = world.child("mid", "top", "/w/app", "mid body");
+    let low = world.child("low", "mid", "/w/app", "low body");
+    let locked = Locked::new(&world.root, &[&top, &mid, &low]);
+    a_whole_read_fails(&world, &BY_NAME, &locked);
+
+    let mut run = Run::new();
+    let opts = world.options(taking_in(&[], &["mid"]));
+    let (report, files) = run.ingest(&world, &BY_NAME, &opts).unwrap();
+    drop(locked);
+
+    // By the names, `mid`'s root is `top`: nothing of that tree is opened,
+    // and nothing of it is kept.
+    assert!(files.is_empty());
+    assert_eq!((report.files_matched, report.files_skimmed), (0, 0));
+    assert!(run.natives().is_empty());
+    assert!(report.selected.is_empty());
+    assert_eq!(report.sessions_not_found, 1);
+    assert!(!run.ledger_text().contains("low body"));
+}
+
+#[test]
 fn case_13_a_file_picked_by_project_must_report_a_folder_under_it() {
     let world = World::new();
     let at = |native: &str, cwd: Option<&str>, body: &str| {

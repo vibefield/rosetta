@@ -10,6 +10,10 @@
 //! asks for. A path whose name says nothing is not picked, and so an adapter
 //! that names no path reads nothing: there is no fall back to a whole read.
 //!
+//! A path is picked by session when the root of its tree, as the names teach
+//! it, is a taken-in id: a child goes where its root goes, so naming a child
+//! whose root is not taken in opens nothing of that tree.
+//!
 //! What the names said is then checked against what the files hold
 //! ([`super::verify`]).
 
@@ -98,7 +102,8 @@ enum Place {
 
 impl PickNames {
     /// Whether these names pick the file at `relative_path`: a path whose
-    /// owner, or its owner's learned root, was picked; a path whose folder,
+    /// tree's root (its owner, or its owner's learned root) was picked; a
+    /// path whose folder,
     /// by its name, is under a taken-in project; a folder index file; a
     /// database the pick keeps. Pure: nothing is opened.
     ///
@@ -159,25 +164,27 @@ impl PickNames {
         match self.place(adapter, relative_path) {
             Place::LeftOut => false,
             Place::TakenIn => !self.left_out.contains(&name.owner),
-            Place::Elsewhere => self.reaches_a_picked_id(&name.owner),
+            Place::Elsewhere => self.root_is_picked(&name.owner),
         }
     }
 
-    /// Whether `owner`, or the root its names lead to within
-    /// [`MAX_ROOT_LINKS`] links, was picked. A session whose folder the source
-    /// leaves out ends the walk: nothing is reached through it.
-    fn reaches_a_picked_id(&self, owner: &str) -> bool {
+    /// Whether the root of `owner`'s tree, as the names teach it, was picked:
+    /// `owner` itself where no name puts it under another session, else the
+    /// session its learned links lead to within [`MAX_ROOT_LINKS`] links. A
+    /// child goes where its root goes, so a picked id whose root is not
+    /// picked opens nothing of its tree. A longer chain, a cycle, two names
+    /// that disagree about a link, and a session whose folder the source
+    /// leaves out reach nothing.
+    fn root_is_picked(&self, owner: &str) -> bool {
         let mut current = owner;
         for _ in 0..=MAX_ROOT_LINKS {
             if self.left_out.contains(current) {
                 return false;
             }
-            if self.ids.contains(current) {
-                return true;
-            }
             match self.roots.get(current) {
+                None => return self.ids.contains(current),
                 Some(Some(root)) => current = root,
-                _ => return false,
+                Some(None) => return false,
             }
         }
         false
@@ -233,8 +240,9 @@ pub(super) fn names_of(
 ///    folder index files are read whole (at most 4 MiB each) and every
 ///    session whose folder is under a taken-in project becomes an id, except
 ///    under a folder the source leaves out, where nothing is picked at all;
-/// 4. a path is picked when its owner, or the root its owner's names lead to,
-///    is an id.
+/// 4. a path is picked when the root of its tree (its owner, or the root its
+///    owner's names lead to) is an id, or when its folder, by name, is under
+///    a taken-in project.
 ///
 /// A project clause that cannot be applied by name is skipped and said in
 /// [`Pick::project_clause_skipped`]; it never widens the pick.
@@ -312,7 +320,8 @@ pub(super) fn pick(
 
     let mut files = Vec::new();
     let mut picked_names = BTreeMap::new();
-    let mut owners = BTreeSet::new();
+    // The sessions the picked paths are, or lie in the tree of, by name.
+    let mut found = BTreeSet::new();
     for (file, name) in inventory.iter().zip(named) {
         if bound_db::keeps_database(adapter, &file.relative_path, &names.db) {
             files.push(file.clone());
@@ -325,13 +334,15 @@ pub(super) fn pick(
             continue;
         }
         files.push(file.clone());
-        owners.insert(name.owner.clone());
+        found.insert(name.owner.clone());
+        found.extend(name.session.clone());
         picked_names.insert(name_key(adapter, &file.relative_path), name);
     }
 
-    // A named id is found when a path was picked for it, when its folder is
-    // one the source leaves out, or when a database confirmed it.
-    let unseen = |id: &&String| !owners.contains(*id) && !names.left_out.contains(*id);
+    // A named id is found when a picked path is its own or lies in its tree,
+    // when its folder is one the source leaves out, or when a database
+    // confirmed it.
+    let unseen = |id: &&String| !found.contains(*id) && !names.left_out.contains(*id);
     let not_found = take_in
         .sessions
         .iter()
@@ -638,9 +649,22 @@ mod tests {
                 "s/+w/child/grandchild.jsonl"
             ]
         );
-        // Naming a child picks its own paths; its root's paths stay closed.
+        // Naming a child opens nothing: by the names its root is `root`, which
+        // is not taken in, and a child goes where its root goes. Not even the
+        // paths the names put in the child's own tree are opened.
         let child = picked(&BY_NAME, root.path(), &all, &take_in(&["child"], &[], &[]));
-        assert_eq!(paths(&child), ["s/+w/child/grandchild.jsonl"]);
+        assert!(paths(&child).is_empty());
+        assert_eq!(child.not_found, strings(&["child"]));
+        // A named child whose own transcript was picked, under its root, was
+        // found: it is not reported missing.
+        let both = picked(
+            &BY_NAME,
+            root.path(),
+            &all,
+            &take_in(&["root", "child", "grandchild"], &[], &[]),
+        );
+        assert_eq!(paths(&both), paths(&pick));
+        assert!(both.not_found.is_empty(), "{:?}", both.not_found);
     }
 
     #[test]
@@ -652,29 +676,26 @@ mod tests {
         for link in 0..40 {
             names.learn_root(&format!("n{}", link + 1), &format!("n{link}"));
         }
-        assert!(names.reaches_a_picked_id("n0"));
-        assert!(
-            names.reaches_a_picked_id("n16"),
-            "sixteen links are followed"
-        );
-        assert!(!names.reaches_a_picked_id("n17"), "the seventeenth is not");
-        assert!(!names.reaches_a_picked_id("n40"));
+        assert!(names.root_is_picked("n0"));
+        assert!(names.root_is_picked("n16"), "sixteen links are followed");
+        assert!(!names.root_is_picked("n17"), "the seventeenth is not");
+        assert!(!names.root_is_picked("n40"));
 
         names.learn_root("x", "y");
         names.learn_root("y", "x");
-        assert!(!names.reaches_a_picked_id("x"), "a cycle ends");
-        assert!(!names.reaches_a_picked_id("y"));
-        assert!(!names.reaches_a_picked_id("nobody"));
+        assert!(!names.root_is_picked("x"), "a cycle ends");
+        assert!(!names.root_is_picked("y"));
+        assert!(!names.root_is_picked("nobody"));
 
         // Two names that disagree about a session's root lead nowhere.
         names.learn_root("twice", "n0");
-        assert!(names.reaches_a_picked_id("twice"));
+        assert!(names.root_is_picked("twice"));
         names.learn_root("twice", "n0");
-        assert!(names.reaches_a_picked_id("twice"));
+        assert!(names.root_is_picked("twice"));
         names.learn_root("twice", "elsewhere");
-        assert!(!names.reaches_a_picked_id("twice"));
+        assert!(!names.root_is_picked("twice"));
         names.learn_root("twice", "n0");
-        assert!(!names.reaches_a_picked_id("twice"), "and stay so");
+        assert!(!names.root_is_picked("twice"), "and stay so");
     }
 
     #[test]
