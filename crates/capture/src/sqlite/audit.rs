@@ -4,8 +4,11 @@
 //! Behind the `statement-audit` feature. An adapter's test hands a declared
 //! statement to [`audit_statement`] and checks two things: that its plan
 //! reads no table of the database from end to end, and which columns it
-//! reads. The audit opens its own read-only connection (never created, never
-//! a URI) and prepares the statement; it never runs it.
+//! reads. The audit opens its own read-only connection and prepares the
+//! statement; it never runs it. The file is never created and never read as
+//! a URI: as the in-place reader does, it passes no `SQLITE_OPEN_URI` and
+//! refuses a path that is not absolute, since the bundled SQLite reads any
+//! name that begins `file:` as a URI.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -35,8 +38,15 @@ pub struct StatementAudit {
     pub read_columns: BTreeSet<(String, String)>,
 }
 
-/// Audit one statement against the database at `db`, without running it.
+/// Audit one statement against the database at `db` (an absolute path),
+/// without running it.
 pub fn audit_statement(db: &Path, sql: &str) -> Result<StatementAudit, CaptureError> {
+    if !db.is_absolute() {
+        return Err(CaptureError::InvalidConfig(format!(
+            "a database is audited by its absolute path, and {} is not absolute",
+            db.display()
+        )));
+    }
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -127,6 +137,22 @@ fn plan_scans(
     Ok(scanned)
 }
 
+/// `OPFLAG_P2ISREG` (0x10 in the bundled SQLite): P2 names a register that
+/// holds the root page, not the root page itself. SQLite sets it on
+/// `OpenWrite` alone, and asserts that `OpenRead` and `ReopenIdx` carry 0 or
+/// `OPFLAG_SEEKEQ` (0x02, a cursor for equality lookups) in P5; the check
+/// keeps a register from ever being read as a page all the same.
+const P2_IS_REGISTER: i64 = 0x10;
+
+/// One instruction of a statement's program, as `EXPLAIN` lists it.
+struct Op {
+    opcode: String,
+    p1: i64,
+    p2: i64,
+    p3: i64,
+    p5: i64,
+}
+
 /// The tables whose cursor (on the table, or on one of its indexes) the
 /// statement's program moves to the first or last row: `Rewind` or `Last` on
 /// a cursor `OpenRead` (or `ReopenIdx`) opened on a root page of the main
@@ -136,41 +162,44 @@ fn program_scans(
     sql: &str,
     pages: &BTreeMap<i64, String>,
 ) -> Result<BTreeSet<String>, CaptureError> {
-    /// `OPFLAG_P2ISREG`: P2 names a register, not a root page.
-    const P2_IS_REGISTER: i64 = 0x02;
-    let program = explained(
+    Ok(scans_of(&program(conn, sql)?, pages))
+}
+
+fn program(conn: &Connection, sql: &str) -> Result<Vec<Op>, CaptureError> {
+    explained(
         conn,
         &format!("EXPLAIN {sql}"),
         "compiling the audited statement",
         |row| {
-            Ok((
-                row.get::<_, String>("opcode")?,
-                row.get::<_, i64>("p1")?,
-                row.get::<_, i64>("p2")?,
-                row.get::<_, i64>("p3")?,
-                row.get::<_, i64>("p5")?,
-            ))
+            Ok(Op {
+                opcode: row.get("opcode")?,
+                p1: row.get("p1")?,
+                p2: row.get("p2")?,
+                p3: row.get("p3")?,
+                p5: row.get("p5")?,
+            })
         },
-    )?;
-    let mut cursors = BTreeMap::new();
-    let mut from_an_end = BTreeSet::new();
-    for (opcode, p1, p2, p3, p5) in &program {
-        match opcode.as_str() {
-            "OpenRead" | "ReopenIdx" if *p3 == 0 && (p5 & P2_IS_REGISTER) == 0 => {
-                if let Some(table) = pages.get(p2) {
-                    cursors.insert(*p1, table.clone());
-                }
-            }
-            "Rewind" | "Last" => {
-                from_an_end.insert(*p1);
-            }
-            _ => {}
-        }
-    }
-    Ok(from_an_end
+    )
+}
+
+/// Each read cursor the program opens on a root page of the main database,
+/// to the table that page belongs to.
+fn read_cursors(program: &[Op], pages: &BTreeMap<i64, String>) -> BTreeMap<i64, String> {
+    program
         .iter()
-        .filter_map(|cursor| cursors.get(cursor).cloned())
-        .collect())
+        .filter(|op| matches!(op.opcode.as_str(), "OpenRead" | "ReopenIdx"))
+        .filter(|op| op.p3 == 0 && (op.p5 & P2_IS_REGISTER) == 0)
+        .filter_map(|op| pages.get(&op.p2).map(|table| (op.p1, table.clone())))
+        .collect()
+}
+
+fn scans_of(program: &[Op], pages: &BTreeMap<i64, String>) -> BTreeSet<String> {
+    let cursors = read_cursors(program, pages);
+    program
+        .iter()
+        .filter(|op| matches!(op.opcode.as_str(), "Rewind" | "Last"))
+        .filter_map(|op| cursors.get(&op.p1).cloned())
+        .collect()
 }
 
 /// The rows of an `EXPLAIN` of the audited statement, read with every
@@ -280,6 +309,66 @@ mod tests {
                 .is_superset(&columns([("msg", "body"), ("msg", "id")])),
             "{bound:?}"
         );
+    }
+
+    /// `OPFLAG_SEEKEQ` in the bundled SQLite.
+    const SEEK_EQ: i64 = 0x02;
+
+    fn op(opcode: &str, p1: i64, p2: i64, p5: i64) -> Op {
+        Op {
+            opcode: opcode.to_string(),
+            p1,
+            p2,
+            p3: 0,
+            p5,
+        }
+    }
+
+    #[test]
+    fn an_equality_lookup_through_an_index_is_a_read_cursor_on_its_table() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("agent.db");
+        seed(&db);
+        let conn = Connection::open(&db).unwrap();
+        let pages = root_pages(&conn).unwrap();
+        let program = program(&conn, "SELECT id FROM msg WHERE session = ?1").unwrap();
+
+        // SQLite opens the index's cursor for equality lookups only.
+        let lookup = program
+            .iter()
+            .find(|op| op.opcode == "OpenRead" && op.p5 == SEEK_EQ)
+            .expect("an index cursor flagged for equality lookups");
+        assert_eq!(pages.get(&lookup.p2).map(String::as_str), Some("msg"));
+        // It is a cursor on the table like any other, and it seeks, so
+        // nothing is read from an end.
+        assert_eq!(
+            read_cursors(&program, &pages).get(&lookup.p1),
+            Some(&"msg".to_string())
+        );
+        assert_eq!(scans_of(&program, &pages), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_register_named_root_is_never_read_as_a_page() {
+        let pages = BTreeMap::from([(2, "msg".to_string()), (3, "msg".to_string())]);
+        // An equality cursor moved to an end reads its table from that end.
+        let rewound = [op("OpenRead", 1, 3, SEEK_EQ), op("Rewind", 1, 0, 0)];
+        assert_eq!(scans_of(&rewound, &pages), tables(["msg"]));
+        // A P2 that names a register says nothing of the page it holds.
+        let by_register = [op("OpenRead", 1, 2, P2_IS_REGISTER), op("Rewind", 1, 0, 0)];
+        assert_eq!(scans_of(&by_register, &pages), BTreeSet::new());
+        assert!(read_cursors(&by_register, &pages).is_empty());
+    }
+
+    #[test]
+    fn a_path_that_is_not_absolute_is_refused() {
+        for name in ["file:agent.db?immutable=1", "agent.db"] {
+            let Err(error) = audit_statement(Path::new(name), "SELECT 1") else {
+                panic!("{name} must be refused");
+            };
+            assert!(error.to_string().contains("absolute"), "{name}: {error}");
+            assert!(!Path::new(name).exists(), "{name}: nothing was created");
+        }
     }
 
     #[test]
