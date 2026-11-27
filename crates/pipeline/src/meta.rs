@@ -435,12 +435,15 @@ pub(crate) fn plan_inventory(
         &mut output,
     )?;
 
+    // A picked transcript may continue a base transcript nobody picked: that
+    // base is found by its name in the whole inventory.
     transcripts::resolve(
         adapter,
         runtime,
         root,
         store,
         reading,
+        picked.as_ref().map(|_| inventory.as_slice()),
         opts,
         &mut report,
         &mut output,

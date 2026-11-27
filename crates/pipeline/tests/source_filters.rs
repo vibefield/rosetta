@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use rosetta_adapter_codex::CodexAdapter;
 use rosetta_adapter_support::{
     AgentAdapter, FileStat, FolderIndex, GroundTruthDoc, LineOutcome, NamedPath, NormalizeCtx,
     ProjectTakeIn, SkimResult, SnapshotPlan, SnapshotQuery, StreamDriver,
@@ -1573,4 +1574,314 @@ fn a_withheld_session_leaves_no_placeholder_is_not_discovered_and_has_its_captur
             .unwrap()
             .is_some()
     );
+}
+
+/// Codex's agent, giving two answers Codex's own adapter does not give yet:
+/// whose a rollout is, from its name (`rollout-<time>-<thread>[_<source>]`),
+/// and, when `source_ids`, the source id that name carries.
+struct NamedRollouts {
+    source_ids: bool,
+}
+
+/// A rollout's thread and source id, from its name.
+fn rollout_ids(relative_path: &str) -> Option<(String, String)> {
+    let location = CodexAdapter.transcript_location(relative_path)?;
+    let name = location.logical_path.rsplit('/').next()?;
+    let ids = name
+        .strip_prefix("rollout-")?
+        .get(20..)?
+        .strip_suffix(".jsonl")?;
+    let (thread, source) = ids.split_once('_').unwrap_or((ids, ids));
+    Some((thread.to_owned(), source.to_owned()))
+}
+
+impl AgentAdapter for NamedRollouts {
+    fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+        let (thread, _) = rollout_ids(relative_path)?;
+        Some(NamedPath {
+            owner: thread.clone(),
+            session: Some(thread),
+            confirm: false,
+        })
+    }
+
+    fn transcript_source_id(&self, relative_path: &str) -> Option<String> {
+        self.source_ids
+            .then(|| rollout_ids(relative_path).map(|(_, source)| source))
+            .flatten()
+    }
+
+    // Everything else is Codex's own.
+    fn transcript_record_index(&self, record: &[u8]) -> Option<u64> {
+        CodexAdapter.transcript_record_index(record)
+    }
+
+    fn transcript_header(
+        &self,
+        path: &str,
+        first: &[u8],
+    ) -> Result<Option<rosetta_adapter_support::transcripts::TranscriptHeader>, String> {
+        CodexAdapter.transcript_header(path, first)
+    }
+
+    fn snapshot_is_metadata_only(&self, stream: &str) -> bool {
+        CodexAdapter.snapshot_is_metadata_only(stream)
+    }
+
+    fn transcript_selection(
+        &self,
+        stream: &str,
+        row: &Value,
+    ) -> Option<rosetta_adapter_support::transcripts::TranscriptSelection> {
+        CodexAdapter.transcript_selection(stream, row)
+    }
+
+    fn transcript_location(
+        &self,
+        path: &str,
+    ) -> Option<rosetta_adapter_support::adapter::TranscriptLocation> {
+        CodexAdapter.transcript_location(path)
+    }
+
+    fn kind(&self) -> &'static str {
+        CodexAdapter.kind()
+    }
+
+    fn layout(&self) -> &GroundTruthDoc {
+        CodexAdapter.layout()
+    }
+
+    fn stream_driver(&self, stream_id: &str) -> Option<StreamDriver> {
+        CodexAdapter.stream_driver(stream_id)
+    }
+
+    fn census_session_streams(&self) -> Option<&'static [&'static str]> {
+        CodexAdapter.census_session_streams()
+    }
+
+    fn cold_admission(&self) -> rosetta_adapter_support::ColdAdmission {
+        CodexAdapter.cold_admission()
+    }
+
+    fn normalizer_version(&self) -> u32 {
+        CodexAdapter.normalizer_version()
+    }
+
+    fn html_artifact_hints(
+        &self,
+        ctx: &NormalizeCtx,
+        publication: &rosetta_core::html_artifacts::HtmlArtifactPublication,
+        data_root: &str,
+    ) -> rosetta_adapter_support::html_artifacts::CaptureHints {
+        CodexAdapter.html_artifact_hints(ctx, publication, data_root)
+    }
+
+    fn html_artifact_record(&self, record: &[u8], path: &str) -> Option<Vec<u8>> {
+        CodexAdapter.html_artifact_record(record, path)
+    }
+
+    fn snapshot_plan(&self, stream_id: &str) -> Option<SnapshotPlan> {
+        CodexAdapter.snapshot_plan(stream_id)
+    }
+
+    fn snapshot_session(&self, stream_id: &str, row: &Value) -> SkimResult {
+        CodexAdapter.snapshot_session(stream_id, row)
+    }
+
+    fn init_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        CodexAdapter.init_state()
+    }
+
+    fn checkpoint_state(
+        &self,
+        state: Option<&(dyn std::any::Any + Send)>,
+    ) -> Result<Option<Value>, String> {
+        CodexAdapter.checkpoint_state(state)
+    }
+
+    fn restore_state(
+        &self,
+        checkpoint: Option<&Value>,
+    ) -> Result<Option<Box<dyn std::any::Any + Send>>, String> {
+        CodexAdapter.restore_state(checkpoint)
+    }
+
+    fn skim(&self, stream_id: &str, stat: &FileStat, head: &[u8], tail: &[u8]) -> SkimResult {
+        CodexAdapter.skim(stream_id, stat, head, tail)
+    }
+
+    fn wants_skim_fallback(&self, stream_id: &str, skim: &SkimResult) -> bool {
+        CodexAdapter.wants_skim_fallback(stream_id, skim)
+    }
+
+    fn absorb_skim_fallback_record(
+        &self,
+        stream_id: &str,
+        record: &[u8],
+        skim: &mut SkimResult,
+    ) -> bool {
+        CodexAdapter.absorb_skim_fallback_record(stream_id, record, skim)
+    }
+
+    fn ingest_line(&self, ctx: &mut NormalizeCtx, stream_id: &str, line: &[u8]) -> LineOutcome {
+        CodexAdapter.ingest_line(ctx, stream_id, line)
+    }
+}
+
+fn rollout_line(value: Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(&value).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// A rollout's opening record; with `base`, it continues that rollout's
+/// history up to (ordinal, byte offset).
+fn rollout_header(thread: &str, base: Option<(&str, u64, u64)>) -> Vec<u8> {
+    let mut payload = json!({"id": thread, "timestamp": "2026-11-01T12:00:00Z",
+        "cwd": "/w/app", "originator": "codex_cli", "cli_version": "0.167.2",
+        "source": "cli", "model_provider": "openai", "history_mode": "paginated"});
+    if let Some((source, end, offset)) = base {
+        payload["history_base"] =
+            json!({"thread_id": source, "end_ordinal_exclusive": end, "end_byte_offset": offset});
+    }
+    rollout_line(json!({"timestamp": "2026-11-01T12:00:00Z",
+        "ordinal": base.map_or(0, |base| base.1), "type": "session_meta", "payload": payload}))
+}
+
+fn rollout_message(ordinal: u64, text: &str) -> Vec<u8> {
+    rollout_line(
+        json!({"timestamp": "2026-11-01T12:00:01Z", "ordinal": ordinal,
+        "type": "response_item", "payload": {"type": "message", "role": "assistant",
+        "content": [{"type": "output_text", "text": text}]}}),
+    )
+}
+
+#[test]
+fn case_16_a_base_transcript_outside_the_pick_is_found_by_name_and_read_to_its_first_record() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".codex");
+    let runtime = RuntimeRow {
+        id: ids::runtime_id("codex", "~/.codex"),
+        kind: "codex".into(),
+        data_root: "~/.codex".into(),
+        enabled: true,
+        account: None,
+        config: None,
+        skills: None,
+        versions_seen: None,
+        discovered_at: 0,
+        label: None,
+        provenance: Default::default(),
+    };
+    let child_id = ids::session_id(&runtime.id, "child");
+    let indexed = |run: &Run| {
+        queries::session(run.store.conn(), &child_id)
+            .unwrap()
+            .is_some_and(|row| row.stream_state == StreamState::Indexed)
+    };
+    let rollout = |thread: &str, bytes: &[u8]| {
+        let relative = format!("sessions/2026/11/01/rollout-2026-11-01T12-00-00-{thread}.jsonl");
+        let path = root.join(&relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        relative
+    };
+    // `child` continues `base` after its first message. Nobody takes `base`
+    // in: its second message is past the cut, and no part of `child`.
+    let first_cut = (rollout_header("base", None).len() + rollout_message(1, "first").len()) as u64;
+    rollout(
+        "base",
+        &[
+            rollout_header("base", None),
+            rollout_message(1, "first"),
+            rollout_message(2, "past the cut"),
+        ]
+        .concat(),
+    );
+    rollout(
+        "child",
+        &[
+            rollout_header("child", Some(("base", 2, first_cut))),
+            rollout_message(3, "child own"),
+        ]
+        .concat(),
+    );
+    let other = rollout(
+        "other",
+        &[
+            rollout_header("other", None),
+            rollout_message(1, "other own"),
+        ]
+        .concat(),
+    );
+    let selections: Selections = [(runtime.id.clone(), Arc::new(taking_in(&[], &["child"])))]
+        .into_iter()
+        .collect();
+    let opts = IngestOptions {
+        audit_files_per_run: 0,
+        selections: Some(Arc::new(selections)),
+        ..IngestOptions::default()
+    };
+    let read = |adapter: &NamedRollouts| {
+        let locked = Locked::new(&root, &[&other]);
+        let mut run = Run::new();
+        let (report, files) = meta_ingest_into(
+            adapter,
+            &runtime,
+            &root,
+            &mut run.store,
+            &opts,
+            &run.instrument,
+            Some(&mut run.ledger),
+        )
+        .unwrap();
+        stream_backfill_into(
+            adapter,
+            &runtime,
+            &root,
+            &mut run.store,
+            &files,
+            &opts,
+            &run.instrument,
+            Some(&mut run.ledger),
+        )
+        .unwrap();
+        run.ledger.flush().unwrap();
+        drop(locked);
+        (run, report, files)
+    };
+    let texts = |run: &Run| -> Vec<String> {
+        run.store
+            .conn()
+            .prepare("SELECT content FROM message WHERE session_id = ?1 ORDER BY ordinal")
+            .unwrap()
+            .query_map([&child_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+
+    let (run, report, files) = read(&NamedRollouts { source_ids: true });
+    // The base was found by its name and joined the child's history; it is
+    // no session of its own, and nothing past its cut was read.
+    assert_eq!(texts(&run), ["first", "child own"]);
+    assert!(indexed(&run));
+    assert_eq!(run.natives(), natives(&["child"]));
+    assert_eq!(files.len(), 1);
+    assert_eq!(report.files_skimmed, 1);
+    assert_eq!(run.skimmed(), 1);
+    assert_eq!(selected(&report), ["child"]);
+    let text = run.ledger_text();
+    assert!(text.contains("child own") && text.contains("first"));
+    assert!(!text.contains("past the cut") && !text.contains("other own"));
+
+    // Without the name's source id, the base is not looked for: the child's
+    // history stays incomplete, as with a base that is missing, and nothing
+    // else is opened in its place.
+    let (run, report, _) = read(&NamedRollouts { source_ids: false });
+    assert!(texts(&run).is_empty());
+    assert!(!indexed(&run));
+    assert_eq!(run.natives(), natives(&["child"]));
+    assert_eq!(report.files_skimmed, 1);
+    assert!(!run.ledger_text().contains("first"));
 }
