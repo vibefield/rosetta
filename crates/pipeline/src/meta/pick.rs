@@ -37,6 +37,10 @@ const MAX_ROOT_LINKS: usize = 16;
 /// The most bytes of one folder index file that are read.
 const FOLDER_INDEX_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// The most bytes of folder index files one pass reads in all. What is read
+/// is kept with the pick's names for as long as they are asked.
+const FOLDER_INDEX_MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+
 /// What one pass picked.
 #[derive(Debug)]
 pub(super) struct Pick {
@@ -237,7 +241,8 @@ pub(super) fn names_of(
 ///    hold ([`bound_db::expand`]);
 /// 2. the ids are the named ones and the ones a database found;
 /// 3. where projects are taken in and the agent's folders carry names, the
-///    folder index files are read whole (at most 4 MiB each) and every
+///    folder index files are read whole (at most 4 MiB each, 32 MiB in all;
+///    over either the clause is skipped) and every
 ///    session whose folder is under a taken-in project becomes an id, except
 ///    under a folder the source leaves out, where nothing is picked at all;
 /// 4. a path is picked when the root of its tree (its owner, or the root its
@@ -372,8 +377,11 @@ pub(super) fn pick(
 ///
 /// That is the answer when the walk was truncated (an index file may be
 /// missing from it, and part of an index could name the wrong folder), when
-/// the adapter asks for a file the walk did not list, and when a file is over
-/// the bound or cannot be read.
+/// the adapter asks for a file the walk did not list, when a file is over
+/// its bound or cannot be read, and when the files together are over theirs
+/// ([`FOLDER_INDEX_MAX_TOTAL_BYTES`]). The sizes the walk listed are held to
+/// both bounds before the first file is opened, and the bytes read to both
+/// as they are read, so a file that grew after the walk changes nothing.
 fn read_folder_index(
     adapter: &dyn AgentAdapter,
     root: &Path,
@@ -393,21 +401,34 @@ fn read_folder_index(
         .iter()
         .map(|file| file.relative_path.as_str())
         .collect();
-    let mut index = FolderIndex::new();
-    for path in adapter.folder_index_paths(&listed) {
-        opts.check_cancelled()?;
+    let paths: BTreeSet<String> = adapter.folder_index_paths(&listed).into_iter().collect();
+    let mut listed_total = 0u64;
+    for path in &paths {
         let Some(size) = sizes.get(path.as_str()) else {
             return Ok(None);
         };
         if *size > FOLDER_INDEX_MAX_BYTES {
             return Ok(None);
         }
+        listed_total = listed_total.saturating_add(*size);
+    }
+    if listed_total > FOLDER_INDEX_MAX_TOTAL_BYTES {
+        return Ok(None);
+    }
+    let mut index = FolderIndex::new();
+    let mut read_total = 0u64;
+    for path in paths {
+        opts.check_cancelled()?;
         let Some(bytes) = instrument.time(Metric::SkimNanos, || {
             read_whole(&root.join(&path), FOLDER_INDEX_MAX_BYTES)
         }) else {
             return Ok(None);
         };
         instrument.add(Metric::BytesRead, bytes.len() as u64);
+        read_total += bytes.len() as u64;
+        if read_total > FOLDER_INDEX_MAX_TOTAL_BYTES {
+            return Ok(None);
+        }
         index.insert(path, bytes);
     }
     Ok(Some(index))
@@ -514,10 +535,11 @@ mod tests {
             self.folders
         }
 
+        /// `folders.json`, and any other `folders*.json` at the top.
         fn folder_index_paths(&self, names: &[&str]) -> Vec<String> {
             names
                 .iter()
-                .filter(|name| **name == "folders.json")
+                .filter(|name| name.starts_with("folders") && name.ends_with(".json"))
                 .map(|name| (*name).to_owned())
                 .collect()
         }
@@ -829,6 +851,54 @@ mod tests {
         std::fs::remove_file(&index).unwrap();
         let gone = run(&inventory);
         assert!(gone.files.is_empty() && gone.project_clause_skipped);
+    }
+
+    #[test]
+    fn folder_index_files_are_read_within_a_bound_in_all() {
+        let root = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..9).map(|n| format!("folders-{n}.json")).collect();
+        for name in &names {
+            std::fs::write(root.path().join(name), b"{}").unwrap();
+        }
+        let take = take_in(&[], &["/w/a"], &[]);
+        // The walk lists `count` index files, each at the bound of one file.
+        let run = |count: usize| {
+            let mut inventory = listed(&["s/+w+a/a.jsonl"]);
+            inventory.extend(names[..count].iter().map(|name| ScannedFile {
+                relative_path: name.clone(),
+                size: FOLDER_INDEX_MAX_BYTES,
+                modified_ms: 0,
+                class: None,
+            }));
+            let instrument = Instrument::new();
+            let pick = pick(
+                &BY_NAME,
+                &runtime(),
+                root.path(),
+                &inventory,
+                false,
+                &take,
+                &IngestOptions::default(),
+                &instrument,
+            )
+            .unwrap();
+            (pick, instrument.snapshot().get(Metric::BytesRead))
+        };
+
+        // Eight of them are 32 MiB in all, the bound in all: each is read.
+        let (within, read) = run(8);
+        assert!(!within.project_clause_skipped);
+        assert_eq!(paths(&within), ["s/+w+a/a.jsonl"]);
+        assert_eq!(within.names.index_paths().len(), 8);
+        assert_eq!(read, 16);
+
+        // A ninth passes it: no index file is read, and nothing is picked by
+        // project, as for one file over its own bound.
+        let (over, read) = run(9);
+        assert!(over.project_clause_skipped);
+        assert!(over.files.is_empty());
+        assert!(over.names.index_paths().is_empty());
+        assert_eq!(read, 0);
     }
 
     /// [`Named`] by folder name, which raises a stop while the pick asks it
