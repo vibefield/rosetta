@@ -478,6 +478,15 @@ fn roots_are_compared_as_spelled_and_one_root_is_walked_by_one_source() {
         format!("store {store:?} source #{number} (kind \"codex\", root {root:?})")
     };
 
+    // A root that holds a NUL names no directory: refused as a relative one.
+    assert_eq!(
+        refusal(&one_store(json!([at("claude-code", "/a\u{0}b")]))),
+        format!(
+            "--enroll {P}: {}: root must be an absolute path (`~` forms are refused)",
+            claude_place("alpha", 1, "/a\u{0}b")
+        )
+    );
+
     // Two spellings of one root, in two stores and in one.
     assert_eq!(
         refusal(&record_of(json!([
@@ -843,7 +852,11 @@ fn enrollment_format_decides_the_parser_and_other_commands_refuse_format_2() {
     assert_eq!(one.format, 1);
     assert_eq!(one.stores[0].name, "_home");
     assert!(one.stores[0].sources.is_empty());
-    assert!(Record::parse(r#"{"format":1}"#, path, &registry(), home).is_err());
+    // A format-1 text given to the format-2 parser is read as the dispatch
+    // reads it, never refused in words that contradict themselves.
+    let direct = Record::parse(r#"{"format":1}"#, path, &registry(), home).unwrap();
+    assert_eq!(direct.format, 1);
+    assert_eq!(direct.stores[0].name, "_home");
 
     // No format, or no JSON: the words of an unreadable file, whoever reads it.
     for text in [

@@ -133,9 +133,9 @@ impl SourceSpec {
 }
 
 impl Record {
-    /// Parse and check a format-2 record. Format 1 is read by
-    /// `stores::parse`, which hands it to [`Record::from_format1`]; this
-    /// refuses every format but 2.
+    /// Parse and check a format-2 record. A format-1 text is read as
+    /// `stores::parse` reads it, through [`Record::from_format1`]; every
+    /// other format is refused.
     pub fn parse(
         text: &str,
         path: &Path,
@@ -143,6 +143,9 @@ impl Record {
         home: &Path,
     ) -> Result<Self, String> {
         let format = enrollment_format(text, path)?;
+        if format == ENROLLMENT_FORMAT {
+            return super::parse(text, path, registry, home);
+        }
         if format != ENROLLMENT_FORMAT_2 {
             return Err(unsupported_format(path, format));
         }
@@ -365,8 +368,12 @@ impl Parse<'_> {
         let (Some(adapter), Some(data_root)) = (adapter, data_root) else {
             return Err(refuse("unknown agent kind"));
         };
+        // A NUL cannot name a directory: refused as a relative root is.
         if let Some(root) = &file.root
-            && (root.is_empty() || root.starts_with('~') || !Path::new(root).is_absolute())
+            && (root.is_empty()
+                || root.starts_with('~')
+                || root.contains('\0')
+                || !Path::new(root).is_absolute())
         {
             return Err(refuse(
                 "root must be an absolute path (`~` forms are refused)",
