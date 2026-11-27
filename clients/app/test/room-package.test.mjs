@@ -42,12 +42,13 @@ test("the entry loads and names the room, its helper and the parts a shell reuse
   assert.equal(typeof fixtures.createConversationDemo, "function");
 });
 
-test("the conversation entry loads and names the view, its placement and its words", async () => {
+test("the conversation entry loads and names the view, its placement, its words and the prose a reply is drawn with", async () => {
   // The entry's source, as a host's bundler reads the built one: the test
   // loader resolves the package's names to its sources, and this entry by path.
   const conversation = await import(new URL("../../room/src/conversation/index.ts", import.meta.url).href);
   for (const name of ["ConversationView", "conversationRowsOf", "conversationLeads", "defaultRunWords", "defaultOutcomeWords",
-    "defaultRequestWords", "defaultRunRowWords", "isTurnsUnsupported", "estimateRowHeight", "knownParts", "turnStateOf"]) {
+    "defaultRequestWords", "defaultRunRowWords", "isTurnsUnsupported", "estimateRowHeight", "knownParts", "turnStateOf",
+    "ConversationProse"]) {
     assert.ok(conversation[name], name);
   }
   assert.equal(conversation.CONVERSATION_WORDS.label, "Conversation");

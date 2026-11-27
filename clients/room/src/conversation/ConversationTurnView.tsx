@@ -20,11 +20,10 @@ import type {
   TurnRun,
 } from "@vibefield/rosetta-protocol";
 import { ReadingSessionProvider, useParts, useReadingSession } from "../parts-context";
-import { messageAttachments } from "../lib/transcript/images";
 import { SummaryBody } from "../components/transcript/Compaction";
-import { Prose } from "../components/transcript/Prose";
 import { LineChevron } from "../components/transcript/glyphs";
 import { ConversationMediaList, ConversationMediaRail } from "./ConversationMedia";
+import { ConversationProse } from "./ConversationProse";
 import type { ConversationMediaItem } from "./ConversationMedia";
 import { ConversationRunRows, defaultRunRowWords } from "./ConversationRunRows";
 import type { RunRowsRead, RunRowWords } from "./ConversationRunRows";
@@ -152,14 +151,9 @@ function useWholeText(text: CanonicalText | null): string {
 
 function Reply({ sessionId, row, slots }: { readonly sessionId: string; readonly row: TimelineEntry; readonly slots: ConversationTurnSlots }) {
   const text = useWholeText(row.body.type === "agent" ? row.body.text : null);
-  const facts = messageAttachments(row);
   return (
     <div className="tr-conv__reply" data-timeline-id={row.timeline_id}>
-      {text !== "" && (
-        <div className="tr-prose ah-syntax">
-          <Prose text={text} onReceipt={slots.onReceipt} links={slots.links} imageAttachments={facts} />
-        </div>
-      )}
+      {text !== "" && <ConversationProse text={text} links={slots.links} onReceipt={slots.onReceipt} />}
       <ConversationMediaList sessionId={sessionId} items={mediaOfRow(row)} onOpenMedia={slots.onOpenMedia} />
     </div>
   );

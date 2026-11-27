@@ -2,8 +2,9 @@
 // person's bubble (or the host's drawing of it), its parts in order, a run as
 // one line whose words are the host's, a request and a compaction as quiet
 // lines, how it ended, its pictures and videos, the host's lead and the node
-// after it. And the static import graph of a turn stays clear of the file
-// viewer: the room's gallery is loaded only on a press.
+// after it. The prose a reply is drawn with, as the entry gives it to a host.
+// And the static import graph of a turn stays clear of the file viewer: the
+// room's gallery is loaded only on a press.
 //
 // No DOM, no daemon: the demo's conversation, or rows written here.
 import assert from "node:assert/strict";
@@ -22,6 +23,7 @@ import {
 import { ConversationMediaList, lengthText, mediaFactOf } from "../../room/src/conversation/ConversationMedia.tsx";
 import { ConversationRunRows, defaultRunRowWords, RUN_ROWS_WORDS } from "../../room/src/conversation/ConversationRunRows.tsx";
 import { defaultRunWords } from "../../room/src/conversation/words.ts";
+import * as entry from "../../room/src/conversation/index.ts";
 import { createConversationDemo } from "../../room/src/fixtures/index.ts";
 import { createRoomStorage } from "../../room/src/lib/room-storage.ts";
 import { createSessionLeases } from "../../room/src/lib/session-leases.ts";
@@ -289,6 +291,28 @@ test("the turn is a memo over its record and its slots", () => {
   assert.equal(ConversationTurnView.type.name, "ConversationTurnView");
 });
 
+/* ── the prose a host draws a growing reply with ─────────────────────── */
+
+const MARKDOWN = [
+  "## Done", "", "The **parser** reads `CRLF` endings now; [the notes](https://example.com/notes) say how.", "",
+  "- one", "- two", "", "```ts", "const endings = 2;", "```", "", "> Nothing else moved.",
+].join("\n");
+
+test("the entry's prose draws a reply's words exactly as the view draws a landed reply's", () => {
+  const { ConversationProse } = entry;
+  assert.equal(typeof ConversationProse, "function", "the conversation entry exports it");
+  for (const links of ["open", "inert"]) {
+    const landed = drawWith({ turn: turnOf([{ kind: "reply", row: reply(2, MARKDOWN) }]), props: { links } });
+    const growing = inside("", createElement(ConversationProse, { text: MARKDOWN, links }));
+    order(growing, '<h2>Done</h2>', "<strong>parser</strong>", '<div class="tr-code">', "<blockquote>");
+    assert.ok(landed.includes(`<div class="tr-conv__reply" data-timeline-id="x-r2">${growing}</div>`),
+      `${links}: the reply's text is the prose's markup, whole\n${landed}\n${growing}`);
+  }
+  const plain = inside("", createElement(ConversationProse, { text: MARKDOWN }));
+  assert.equal(plain, inside("", createElement(ConversationProse, { text: MARKDOWN, links: "open" })), "links open by default, as the view's");
+  assert.ok(plain.includes('href="https://example.com/notes"'));
+});
+
 /* ── a run's rows ────────────────────────────────────────────────────── */
 
 test("a run's rows say the room's line words by default, and the host's when it gives its own", async () => {
@@ -333,4 +357,5 @@ test("a turn's static import graph reaches no file viewer dialog, view, registry
   const packages = [...graph.packages];
   assert.deepEqual(packages.filter((name) => name.startsWith("@vibecook/") || name.startsWith("@radix-ui/")), []);
   assert.ok(files.includes("components/transcript/Prose.tsx"), "the room's own prose draws a reply");
+  assert.ok(files.includes("conversation/ConversationProse.tsx"), "through the one module the entry gives a host");
 });

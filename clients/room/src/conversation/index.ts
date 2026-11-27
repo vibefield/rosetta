@@ -26,3 +26,5 @@ export { CONVERSATION_WORDS, defaultOutcomeWords, defaultRequestWords, defaultRu
 export type { ConversationWords } from "./words";
 export { defaultRunRowWords } from "./ConversationRunRows";
 export type { RunRowWords } from "./ConversationRunRows";
+export { ConversationProse } from "./ConversationProse";
+export type { ConversationProseProps } from "./ConversationProse";

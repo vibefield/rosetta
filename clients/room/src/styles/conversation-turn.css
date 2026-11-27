@@ -75,8 +75,10 @@
 }
 .tr-conv__compaction .tr-compaction__status { margin: 0; color: var(--vf-text-faint); }
 
-/* a reply: bare words on the measure, with its own media under them */
+/* a reply: bare words on the measure, with its own media under them. The words keep the turn's size and leading
+   themselves, so a host's reply still being written (drawn with the same prose, outside any turn) looks the same */
 .tr-conv__reply { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.tr-conv .tr-conv__prose { font-size: var(--tr-conv-text-size); line-height: 1.55; }
 .tr-conv .tr-prose { color: var(--vf-text-primary); overflow-wrap: anywhere; }
 .tr-conv .tr-prose p { margin: 0; }
 .tr-conv .tr-prose p + p, .tr-conv .tr-prose p + ul, .tr-conv .tr-prose p + ol,
