@@ -1901,8 +1901,13 @@ fn a_recheck_refuses_a_rewritten_transcript_alone_and_keeps_the_session_it_names
 /// Codex's agent, giving two answers Codex's own adapter does not give yet:
 /// whose a rollout is, from its name (`rollout-<time>-<thread>[_<source>]`),
 /// and, when `source_ids`, the source id that name carries.
+///
+/// Codex holds a rollout's header to its file's name. With `headers_named`
+/// false the agent does not: a header is read as Codex reads one named for
+/// the thread its record holds, and keeps the source id its own name carries.
 struct NamedRollouts {
     source_ids: bool,
+    headers_named: bool,
 }
 
 /// A rollout's thread and source id, from its name.
@@ -1943,7 +1948,33 @@ impl AgentAdapter for NamedRollouts {
         path: &str,
         first: &[u8],
     ) -> Result<Option<rosetta_adapter_support::transcripts::TranscriptHeader>, String> {
-        CodexAdapter.transcript_header(path, first)
+        if self.headers_named {
+            return CodexAdapter.transcript_header(path, first);
+        }
+        let (Some((_, source)), Some(location)) =
+            (rollout_ids(path), CodexAdapter.transcript_location(path))
+        else {
+            return CodexAdapter.transcript_header(path, first);
+        };
+        let record: Value = serde_json::from_slice(first).map_err(|error| error.to_string())?;
+        let Some(thread) = record["payload"]["id"].as_str() else {
+            return CodexAdapter.transcript_header(path, first);
+        };
+        // `rollout-<time>-` is 28 bytes: the name the record's own thread gives.
+        let (folder, name) = location
+            .logical_path
+            .rsplit_once('/')
+            .ok_or("a rollout without a folder")?;
+        let renamed = format!(
+            "{folder}/{}{thread}.jsonl",
+            name.get(..28).unwrap_or_default()
+        );
+        Ok(CodexAdapter
+            .transcript_header(&renamed, first)?
+            .map(|mut header| {
+                header.source_id = source;
+                header
+            }))
     }
 
     fn snapshot_is_metadata_only(&self, stream: &str) -> bool {
@@ -2183,7 +2214,10 @@ fn case_16_a_base_transcript_outside_the_pick_is_found_by_name_and_read_to_its_f
             .unwrap()
     };
 
-    let (run, report, files) = read(&NamedRollouts { source_ids: true });
+    let (run, report, files) = read(&NamedRollouts {
+        source_ids: true,
+        headers_named: true,
+    });
     // The base was found by its name and joined the child's history; it is
     // no session of its own, and nothing past its cut was read.
     assert_eq!(texts(&run), ["first", "child own"]);
@@ -2200,7 +2234,10 @@ fn case_16_a_base_transcript_outside_the_pick_is_found_by_name_and_read_to_its_f
     // Without the name's source id, the base is not looked for: the child's
     // history stays incomplete, as with a base that is missing, and nothing
     // else is opened in its place.
-    let (run, report, _) = read(&NamedRollouts { source_ids: false });
+    let (run, report, _) = read(&NamedRollouts {
+        source_ids: false,
+        headers_named: true,
+    });
     assert!(texts(&run).is_empty());
     assert!(!indexed(&run));
     assert_eq!(run.natives(), natives(&["child"]));
@@ -2238,7 +2275,10 @@ fn a_held_transcript_the_pass_did_not_pick_is_not_taken_up_from_its_cursor() {
     };
     rollout("keep", "keep own");
     let held = rollout("held", "held own");
-    let adapter = NamedRollouts { source_ids: true };
+    let adapter = NamedRollouts {
+        source_ids: true,
+        headers_named: true,
+    };
     let read = |run: &mut Run, opts: &IngestOptions| {
         let (report, files) = meta_ingest_into(
             &adapter,
@@ -2378,7 +2418,10 @@ fn a_refused_rollout_lends_its_location_to_no_other_source() {
     // thread, the other a thread nobody chose.
     rollout("kstray", "keep", "first stray body");
     rollout("stray", "third", "second stray body");
-    let adapter = NamedRollouts { source_ids: true };
+    let adapter = NamedRollouts {
+        source_ids: true,
+        headers_named: true,
+    };
     let selections: Selections = [(
         runtime.id.clone(),
         Arc::new(taking_in(&[], &["keep", "other", "kstray", "stray"])),
@@ -2443,6 +2486,68 @@ fn a_refused_rollout_lends_its_location_to_no_other_source() {
     assert!(!text.contains("-kstray.jsonl") && !text.contains("-stray.jsonl"));
     assert_eq!(selected(&report), ["keep", "other"]);
     assert_eq!(run.natives(), natives(&["keep", "other"]));
+
+    // Nor is a refused rollout the base of another. A chosen rollout, `cont`,
+    // continues the one its header names `kstray`. Codex's header check
+    // already keeps the stray out (its name and its record name different
+    // threads); an agent whose header is not held to its name would read the
+    // stray's first record as that base, and its words into `cont`.
+    let cut =
+        (rollout_header("keep", None).len() + rollout_message(1, "first stray body").len()) as u64;
+    let cont_path = "sessions/2026/11/01/rollout-2026-11-01T12-00-00-cont.jsonl";
+    std::fs::write(
+        root.join(cont_path),
+        [
+            rollout_header("cont", Some(("kstray", 2, cut))),
+            rollout_message(3, "cont own"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let unchecked = NamedRollouts {
+        source_ids: true,
+        headers_named: false,
+    };
+    let selections: Selections = [(
+        runtime.id.clone(),
+        Arc::new(taking_in(
+            &[],
+            &["keep", "other", "kstray", "stray", "cont"],
+        )),
+    )]
+    .into_iter()
+    .collect();
+    let opts = IngestOptions {
+        selections: Some(Arc::new(selections)),
+        ..opts
+    };
+    let mut run = Run::new();
+    let (report, files) = meta_ingest_into(
+        &unchecked,
+        &runtime,
+        &root,
+        &mut run.store,
+        &opts,
+        &run.instrument,
+        Some(&mut run.ledger),
+    )
+    .unwrap();
+    stream_backfill_into(
+        &unchecked,
+        &runtime,
+        &root,
+        &mut run.store,
+        &files,
+        &opts,
+        &run.instrument,
+        Some(&mut run.ledger),
+    )
+    .unwrap();
+    run.ledger.flush().unwrap();
+    assert_eq!(report.files_mismatched, 2);
+    // `cont`'s history stays incomplete, as with a base that is missing.
+    assert!(texts_of(&run, &ids::session_id(&runtime.id, "cont")).is_empty());
+    assert!(!run.ledger_text().contains("first stray body"));
 }
 
 #[test]
@@ -2456,7 +2561,10 @@ fn a_held_rollout_rewritten_for_another_thread_is_not_taken_back_up_from_its_cur
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     };
-    let adapter = NamedRollouts { source_ids: true };
+    let adapter = NamedRollouts {
+        source_ids: true,
+        headers_named: true,
+    };
     let read = |run: &mut Run, opts: &IngestOptions| {
         let (report, files) = meta_ingest_into(
             &adapter,

@@ -11,7 +11,7 @@ use rosetta_capture::input::{InputSegment, InputSource};
 use rosetta_core::rows::RuntimeRow;
 use rosetta_store::{Store, queries};
 
-use super::{MetaOutput, MetaReport, SessionFile};
+use super::{MetaOutput, MetaReport, SessionFile, pick};
 use crate::{IngestOptions, PipelineError};
 
 /// The most transcripts one composed view chains, its own included.
@@ -144,7 +144,12 @@ pub(super) fn resolve(
         }
     }
     if let Some(bases) = bases {
-        find_bases(adapter, runtime, root, bases, &mut nodes, opts)?;
+        let refused: BTreeSet<&str> = output
+            .refused
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        find_bases(adapter, runtime, root, bases, &refused, &mut nodes, opts)?;
     }
     // Reuse an older plain-path cursor, including after its native file was
     // archived or removed. This keeps upgrades and later reverts in one
@@ -277,6 +282,10 @@ pub(super) fn resolve(
 /// continuation. A base found this way joins `nodes` and nothing else, so it
 /// never becomes a source of its own.
 ///
+/// A transcript the pass `refused` (by the path it is rostered by) holds
+/// what its name does not give, so it is no base of another, whatever
+/// source id its name carries.
+///
 /// From each planned transcript the walk follows at most [`MAX_BASE_LINKS`]
 /// links, as a composed view does. It ends at a base no name gives, at a
 /// source id two files' names give, at a header that cannot be read, and at
@@ -287,6 +296,7 @@ fn find_bases(
     runtime: &RuntimeRow,
     root: &Path,
     inventory: &[rosetta_capture::ScannedFile],
+    refused: &BTreeSet<&str>,
     nodes: &mut BTreeMap<String, Node>,
     opts: &IngestOptions,
 ) -> Result<(), PipelineError> {
@@ -296,6 +306,11 @@ fn find_bases(
     // `None`: two files' names give the same source id, and neither is used.
     let mut by_name: BTreeMap<String, Option<&rosetta_capture::ScannedFile>> = BTreeMap::new();
     for file in inventory {
+        if !refused.is_empty()
+            && refused.contains(pick::name_key(adapter, &file.relative_path).as_str())
+        {
+            continue;
+        }
         if let Some(source_id) = adapter.transcript_source_id(&file.relative_path) {
             by_name
                 .entry(source_id)
