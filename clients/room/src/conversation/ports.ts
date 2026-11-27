@@ -3,18 +3,16 @@
 // host place its own items, words and drawings in named slots. Types only, but
 // for one helper that reads an error: nothing here dials, draws or keeps.
 import type {
-  ApiError,
   AssetRef,
   AttachmentRef,
-  ConversationTurn,
   McpCalls,
-  SubscriptionStatus,
   TimelineEntry,
   TimelinePage,
   TurnOutcome,
   TurnOutline,
   TurnPage,
   TurnRun,
+  TurnsSubscriptionHandlers,
 } from "@vibefield/rosetta-protocol";
 import type { ReactNode, Ref } from "react";
 import type { AssetSource } from "../ports";
@@ -23,23 +21,15 @@ import type { AssetSource } from "../ports";
  * What a turns subscription tells its reader: one snapshot of the newest turns
  * (with the session's outline when it was asked for), then each turn that
  * changed or arrived, a reset whenever the session must be read again, its
- * status, and its errors.
+ * status, and its errors. It is the client's own type, so a view and the client
+ * that serves it cannot drift apart: `rosetta-client.ts` holds the two together
+ * at compile time.
  *
- * The TypeScript client declares the same handlers beside its turn methods;
- * until a client that has them is in use this copy stands for them, and the
- * client's own type replaces it. Its one difference: `onError` takes any
- * `Error`, so the client's "turns unsupported" error, which this copy cannot
- * import, is told by its `name` (`isTurnsUnsupported`).
+ * A daemon with no turn reads is told by `onError` with the client's
+ * `TurnsUnsupportedError`. The view reads it by its `name`
+ * (`isTurnsUnsupported`), so that this module imports no class of the client.
  */
-export type TurnsSubscriptionHandlers = {
-  /** `withheld`: the session is not readable yet, so no turn is not an empty conversation. */
-  onSnapshot?(s: { turns: ConversationTurn[]; outline: TurnOutline | null; watermark: string; moreBefore: boolean; withheld: boolean }): void;
-  onTurn?(t: ConversationTurn): void;
-  /** Held turns stay until the next snapshot. */
-  onReset?(): void;
-  onStatus?(s: SubscriptionStatus): void;
-  onError?(e: ApiError | Error): void;
-};
+export type { TurnsSubscriptionHandlers };
 
 /** The `name` the client's error carries when a daemon has no turn reads: a
  * daemon before them answers a turn route as it answers any route it does not

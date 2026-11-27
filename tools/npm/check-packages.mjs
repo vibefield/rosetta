@@ -28,8 +28,11 @@ try {
     import { RosettaClient, PROTOCOL_VERSION } from "@vibefield/rosetta-protocol";
     import { PROTOCOL_VERSION as standalone } from "@vibefield/rosetta-protocol/protocol-version";
     import { mintGrant, verifyGrant } from "@vibefield/rosetta-protocol/grants";
-    import { createDemoPorts } from "@vibefield/rosetta-room/fixtures";
+    import { createDemoPorts, createConversationDemo } from "@vibefield/rosetta-room/fixtures";
+    import { ConversationView, conversationRowsOf, isTurnsUnsupported } from "@vibefield/rosetta-room/conversation";
     assert.equal(PROTOCOL_VERSION, standalone);
+    assert.ok(ConversationView && typeof conversationRowsOf === "function" && typeof isTurnsUnsupported === "function");
+    assert.deepEqual(createConversationDemo({ turns: 3 }).chain, ["c1"]);
     assert.ok(new RosettaClient());
     assert.equal(typeof createDemoPorts().sessions.open, "function");
     const vectors = JSON.parse(readFileSync("grants.json", "utf8"));
@@ -47,11 +50,18 @@ try {
     import { RosettaClient, type SessionRow } from "@vibefield/rosetta-protocol";
     import { HistoryRoom, type RoomPorts } from "@vibefield/rosetta-room";
     import { createDemoPorts } from "@vibefield/rosetta-room/fixtures";
+    import { ConversationView, type ConversationSessionPort } from "@vibefield/rosetta-room/conversation";
     import "@vibefield/rosetta-room/styles/room.css";
+    import "@vibefield/rosetta-room/styles/conversation.css";
     const ports: RoomPorts = createDemoPorts();
     const sessionId = (session: SessionRow): string => session.id;
-    console.log(new RosettaClient(), sessionId);
-    createRoot(document.getElementById("app")!).render(createElement(HistoryRoom, ports));
+    // The view binds to the client: a RosettaClient is the session client its port hands out.
+    const client = new RosettaClient();
+    const sessionPort: ConversationSessionPort = { open: () => client, close() {} };
+    console.log(client, sessionId);
+    createRoot(document.getElementById("app")!).render(createElement("div", null,
+      createElement(HistoryRoom, ports),
+      createElement(ConversationView, { sessionPort, assets: ports.assets, chain: ["s1"] })));
   `);
   write("tsconfig.json", JSON.stringify({ compilerOptions: {
     target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", jsx: "react-jsx",

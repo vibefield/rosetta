@@ -51,7 +51,7 @@ sockets stay the simulator's.
 |---|---|---|
 | `CatalogPort` | `subscribeMeta` (runtimes, projects, every session row, live: one snapshot then mutations) · `status` → `CatalogStatus` · `projectStats(projectId, window)` → `ProjectStats` (per-day heat and per-session facts) · `usage` · `dayUsage` · `search(CatalogSearch)` · optional `onConnectionChange`, `unavailable` (the host's own words for why the index cannot answer), `boost` and `projectStatsBatch` (every listed project's figures in one ask; present, the room asks it once per refresh instead of `projectStats` per project) | its client's REST and `/ws/meta` (`catalogOver`) |
 | `SessionPort` | `open(sessionId)` → a `SessionClient` bound to that session (its live subscription, child threads and team members each open their own; entries, report work, commands, plans, file targets, stored members), or a promise of one; `close(sessionId)` | the one client for every session; close is nothing |
-| `AssetSource` | `imageAssetUrl(asset, variant)` → a URL, null, or a promise of either · `attachmentAssetUrl(asset)` → the attachment's address, for identity and can-open only · optional `mediaAssetUrl(asset)` → an address a `<video src>` can load, null, or a promise of either | the daemon's own URLs |
+| `AssetSource` | `imageAssetUrl(asset, variant)` → a URL, null, or a promise of either · `attachmentAssetUrl(asset)` → the attachment's address, for identity and can-open only · optional `mediaAssetUrl(asset)` → an address a `<video src>` can load, null, or a promise of either · optional `mediaFirstFrame` (true: that address honours byte ranges and may be asked before play; the conversation view draws a video's first frame from it) | the daemon's own URLs |
 | `HostPort` (optional) | `homeDir` · `platform` · `openInBrowser(name, bytes, browserId?)` · optional `browsers()` · `favicon(site)` · optional `copyText(text)` (0.1.11: every copy the room makes, for a shell whose page may not write the clipboard) · optional `worktree: { open, gitFacts, fileAction, ports }`, with optional `worktreeSizes(root, generation, paths)` (0.1.11: what the worktrees on screen hold on disk, asked by name) | the Electron bridge (`hostPortOver`) |
 
 - **The room opens a session at most once at a time and follows every `open`
@@ -93,7 +93,8 @@ sockets stay the simulator's.
   address a `<video src>` can load. A host answers one only for an address
   that honours byte ranges: served whole, without ranges, a video plays but
   cannot seek, and no error tells the room to fall back. The daemon serves a
-  member whole, so rosetta's app leaves `mediaAssetUrl` out. A host without
+  member by byte range (a ranged ask answers 206), and rosetta's app answers
+  its own address for an mp4 or mov member. A host without
   it, one that answers null, or one whose address the element cannot load
   needs nothing more: the room reads the member's bytes through the reading
   session's `readAsset` and plays an object URL it makes and revokes itself,
@@ -356,6 +357,67 @@ address, and draws the room's own document with nothing around it.
   Unset, they are the room's own neutral match — the sheet's
   `--vf-fill-hover` wash at 500, a `--vf-text-tertiary` edge — and never the
   select hue the room's landing ring wears for a moment.
+
+## The conversation view (`@vibefield/rosetta-room/conversation`)
+
+One conversation read by turns, over an ordered chain of sessions: each
+prompt, the agent's replies, its runs of work as one line, its pictures and
+videos. It is an entry of its own, so a host that draws a conversation loads
+neither the room nor its file viewer, charts, worktree, git or search (the
+entry's static imports are React and `@tanstack/react-virtual`, and a test
+walks them).
+
+```tsx
+import { ConversationView } from "@vibefield/rosetta-room/conversation";
+import "@vibefield/rosetta-room/styles/conversation.css"; // after the host's --vf-* tokens
+
+<ConversationView sessionPort={sessionPort} assets={assets} chain={["s1", "s2"]} />;
+```
+
+- **It binds to rosetta's client.** `sessionPort.open(sessionId)` answers a
+  `ConversationSessionClient`, and a `RosettaClient` is one: the room's build
+  holds the two together at compile time (`src/conversation/rosetta-client.ts`),
+  and a test reads the daemon's own turn pages, outline and socket frames
+  through the real client into the view. A host with one client over every
+  session writes `{ open: () => client, close() {} }`; a host that needs a
+  credential per session answers a client that carries it, or a promise of one.
+  The view opens each session once for its turn reads and its parts together,
+  and follows every `open` with exactly one `close`.
+- **It needs the turn reads.** A client without them, or a daemon that has none
+  (`TurnsUnsupportedError`, told by its name through `isTurnsUnsupported`), is
+  drawn as unavailable, never as an empty conversation.
+- **It opens at the end** from the newest session's first snapshot, follows the
+  foot while the reader is there, holds the reader's place within a pixel when
+  older turns land above, and jumps to a turn (`handle.jumpTo`, `scrollToLatest`).
+  Only the chain's last session is subscribed; earlier ones are read as the
+  reader reaches them. It holds at most 400 turn bodies and 8 MiB of reply text
+  beyond what is in reach, and three open sessions.
+- **The host places its own things** among the turns by time (`items`,
+  `renderItem`), draws a prompt, an end-of-turn node or a chain boundary in its
+  own way (`renderPrompt`, `renderAfterTurn`, `renderBoundary`), leads the
+  agent's rows with its own mark (`agentLead`, `runLead`), and says every line
+  the view draws in its own words: `runWords`, `runRowWords`, `requestWords`,
+  `outcomeWords`, `dayWords`, `compactionWords` and `words` (the run's, the
+  parts' and the media's lines, each the whole line). Absent, they are
+  rosetta's plain words (`CONVERSATION_WORDS`). `conversationRowsOf` and
+  `conversationLeads` are the pure functions the view places its rows with, so
+  a host's tests and another client can take the same placement.
+- **Every state is drawn.** `data-conv-state` on the root is `reading`,
+  `ready`, `catching-up` (after a reset or a dropped socket it keeps what it
+  holds until the fresh outline lands) or `unavailable`, each with a slot
+  (`reading`, `catchingUp`, `empty`, `unavailable`).
+- **Pictures and videos.** One picture draws as wide as the reply, up to
+  `--tr-conv-media-max`; several draw as the shared rail. A video draws its
+  first frame, length and size and plays in place when the host's
+  `AssetSource` sets `mediaFirstFrame: true`, which says its `mediaAssetUrl`
+  honours byte ranges and may be asked before play; without it the video is
+  the rail's tile and its address is asked on play.
+- **The host's tokens** are `--tr-conv-*` (column, gap, pad, text and quiet
+  sizes, bubble, lead, media, run lead gap), each with a default; colours and
+  fonts are the `--vf-*` names the room already reads.
+- **`createConversationDemo`** (`@vibefield/rosetta-room/fixtures`) is a
+  synthetic, deterministic chain over a session port, with `append`, `reset`
+  and `unsupported`, for a host's tests and a bench.
 
 ## What the package never does
 
