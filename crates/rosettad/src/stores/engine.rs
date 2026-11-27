@@ -42,21 +42,25 @@ use crate::cold_stage::ServeColdStage;
 use crate::engine::{
     BackfillRuntime, ColdCx, ColdEngine, StreamMeter, absorb_effects, acknowledge_search, now_ms,
 };
-use crate::enroll::{Enrollment, RuntimeTarget, discovered_by_kind, resolve_targets};
+use crate::enroll::{Enrollment, RuntimeTarget, discovered_by_kind};
 use crate::ingestion_control::ColdControl;
 use crate::recovery::restart_incomplete_projection;
 use crate::runtime_ledger::{is_layout_root, open_runtime_ledger};
 use crate::serve::commands::LedgerCommandReader;
 use crate::serve::control;
+use crate::serve::named;
+use crate::serve::turn::{Turn, Turns};
+use crate::stores::sources::Census;
+use crate::stores::spec::SourceSpec;
 use crate::serve::{
     CONSENT_POLL, apply_file_consent, await_initial_search, consented_targets, counter_source,
     generation_consent, live_step, run_warm_live_serve, update_live_health,
 };
 use crate::{identity_name, ledger_root, open_progressive_backfill, projection_lock};
 
-/// The one store a daemon serves today, at the `--db` paths. It is never said
-/// on any surface: no line prints it and no route answers it.
-pub(crate) const HOME_STORE: &str = "_home";
+/// The home store: a daemon of one store serves it at the `--db` paths. It
+/// is never said on any surface: no line prints it and no route answers it.
+pub(crate) use rosetta_server::HOME_STORE;
 
 /// What one engine is given: its store's name and projection, and the
 /// daemon's settings it runs under.
@@ -77,6 +81,15 @@ pub(crate) struct EngineSpec<'a> {
     pub(crate) slice_budget: Option<SliceBudget>,
     /// The daemon's start, the base of every `milestone:` line.
     pub(crate) started: Instant,
+    /// A store of a record: its sources, which are its runtimes, each
+    /// consented by being there. `None` for the home store, whose runtimes
+    /// come from discovery and `enrollment`.
+    pub(crate) sources: Option<Vec<SourceSpec>>,
+    /// The daemon's one fresh build at a time, when it serves several stores.
+    pub(crate) turns: Option<Arc<Turns>>,
+    /// Whether this engine samples the process's memory itself. A daemon of
+    /// several stores samples once for all of them.
+    pub(crate) memory: bool,
 }
 
 /// What an engine hands its transport to serve: the store's own objects and
@@ -98,6 +111,8 @@ pub(crate) struct EngineParts {
     pub(crate) stop: Arc<AtomicBool>,
     /// Cold control's cancel flag, set with `stop`.
     pub(crate) cancel: Option<Arc<AtomicBool>>,
+    /// What the store keeps on disk, read when it is asked.
+    pub(crate) footprint: rosetta_server::FootprintSource,
 }
 
 /// The daemon's side of an engine.
@@ -160,10 +175,23 @@ pub(crate) fn run(
         instrument,
         slice_budget,
         started,
+        sources,
+        turns,
+        memory,
     } = spec;
-    // A store's name identifies it to whoever holds its parts. Format 1
-    // serves one store and says no store name, so nothing here prints it.
-    let _ = name;
+    // Every hub call on this thread is made in the store's name, and every
+    // `milestone:` line of a named store says it (`serve::named`). The home
+    // store's lines are a daemon of one store's, unchanged.
+    let _serving = named::serve_as(name);
+    let census = match &sources {
+        Some(sources) => Census::Sources(sources),
+        None => Census::Discover {
+            adapters: &adapters,
+            enrollment: enrollment.as_ref(),
+        },
+    };
+    // The record is the truth of what is consented, as an enrollment file is.
+    let file = enrollment.is_some() || sources.is_some();
     let _projection_lock = projection_lock(&db)?;
     let public_ledgers = ledger_root(flags, &db);
     // A named fresh-cold generation is the normal resume source. Inspect it
@@ -216,11 +244,20 @@ pub(crate) fn run(
     let fresh_fast = !db.exists() && !flags.stop_after_meta;
     let (mut store, cold_temp, projection_reader) = if fresh_fast {
         let temp = crate::publication::cold_copy(&db)?;
-        let uri = format!(
-            "file:rosetta-cold-{}-{}?mode=memory&cache=shared",
-            std::process::id(),
-            now_ms()
-        );
+        // A named store's RAM projection carries its name, so two engines
+        // never share one.
+        let uri = match &sources {
+            None => format!(
+                "file:rosetta-cold-{}-{}?mode=memory&cache=shared",
+                std::process::id(),
+                now_ms()
+            ),
+            Some(_) => format!(
+                "file:rosetta-cold-{}-{name}-{}?mode=memory&cache=shared",
+                std::process::id(),
+                now_ms()
+            ),
+        };
         let store = Store::open_shared_in_memory_for_rebuild_with_assets(&uri, &db)
             .map_err(|error| format!("opening canonical RAM projection: {error}"))?;
         let reader = Arc::new(ProjectionReader::shared_memory(&uri)?);
@@ -236,11 +273,15 @@ pub(crate) fn run(
     let warm_live = !fresh_fast && !progressive && !flags.stop_after_meta;
     // 1 s memory samples while a cold build runs (every sample under
     // --json --profile); the guard stops the thread on every return.
-    let _memory = crate::ingest_metrics::MemorySampler::start(
-        started,
-        !warm_live,
-        flags.json && flags.profile,
-    );
+    let _memory = memory
+        .then(|| {
+            crate::ingest_metrics::MemorySampler::start(
+                started,
+                !warm_live,
+                flags.json && flags.profile,
+            )
+        })
+        .flatten();
 
     // The transport comes up before any ingest work. A returning user's
     // mirror warms from the standing projection so the room is instantly
@@ -290,12 +331,12 @@ pub(crate) fn run(
             health.ingest_live();
         }
     }
-    hub.set_hide_pending(fresh_fast);
+    named::set_hide_pending(hub, fresh_fast);
     let consent = Arc::new(ConsentGate::new());
     // Only the disk ColdEngine drains boosts (and closes the ledger when its
     // loop ends). Every other mode attaches none, so the route says queued:false.
     let boost = (progressive && !flags.stop_after_meta).then(|| Arc::new(BoostLedger::new()));
-    let warmed = hub.warm(store.conn()).map_err(|error| error.to_string())?;
+    let warmed = named::warm(hub, store.conn()).map_err(|error| error.to_string())?;
     let search = Fts5SidecarSearch::new(db.clone());
     let search_worker = if fresh_fast {
         Fts5SearchWorker::start_paused(search.clone())
@@ -318,6 +359,7 @@ pub(crate) fn run(
         warmed,
         stop: stop.clone(),
         cancel: control.as_ref().map(|control| control.cancel()),
+        footprint: footprint.source(),
     };
     // Bound before any ingest work, and ready before control waits or
     // discovery runs. Closed when this returns, from wherever it returns.
@@ -334,6 +376,22 @@ pub(crate) fn run(
             return Ok(());
         }
     }
+    // A build waits for the daemon's one turn before it reads anything; a
+    // warm start never waits. It is given back once the build is published.
+    let turn = Turn::default();
+    if !warm_live && let Some(turns) = &turns {
+        let Some(taken) = turns.take(&stop) else {
+            let _ = transport.stop();
+            search_worker.stop();
+            return Ok(());
+        };
+        turn.hold(taken);
+        println!(
+            "milestone: build-started elapsed_s={:.2}{}",
+            started.elapsed().as_secs_f64(),
+            named::milestone_tail(),
+        );
+    }
 
     // Mid-backfill readers ride the metadata effects seam: every committed
     // batch names exactly the identity rows it may have moved, and the
@@ -349,13 +407,7 @@ pub(crate) fn run(
     // Enrolled roots (`enroll.rs`). Consent is a set of runtime IDS.
     let discovery_started = Instant::now();
     let discovery_before = instrument.snapshot();
-    let targets = resolve_targets(
-        &adapters,
-        &flags.home,
-        enrollment.as_ref(),
-        &opts,
-        &instrument,
-    )?;
+    let targets = census.targets(&flags.home, &opts, &instrument)?;
     if flags.json && flags.profile {
         crate::bench::emit_command_stage_profile(
             "serve",
@@ -390,13 +442,29 @@ pub(crate) fn run(
         .map_err(|error| format!("reading enrolled runtimes: {error:?}"))?;
     let persisted: BTreeSet<String> = persisted_rows
         .iter()
-        .filter(|runtime| {
-            enrollment.is_none() && runtime.enabled && is_layout_root(&runtime.data_root)
-        })
+        .filter(|runtime| !file && runtime.enabled && is_layout_root(&runtime.data_root))
         .map(|runtime| runtime.kind.clone())
         .collect();
+    if sources.is_some() {
+        // A runtime this store holds that no source of the record names
+        // this start is read no further; what it holds stays public.
+        for unnamed in persisted_rows
+            .iter()
+            .filter(|runtime| named::unselected(&opts, &runtime.id))
+        {
+            eprintln!(
+                "{}",
+                rosetta_pipeline::MetaReport::no_selection_note(&crate::enroll::runtime_name(
+                    &unnamed.kind,
+                    None,
+                    (!is_layout_root(&unnamed.data_root)).then_some(&unnamed.data_root),
+                ))
+            );
+        }
+    }
     for retired in persisted_rows.iter().filter(|runtime| {
-        runtime.enabled
+        sources.is_none()
+            && runtime.enabled
             && !is_layout_root(&runtime.data_root)
             && !targets.iter().any(|target| target.id() == runtime.id)
     }) {
@@ -425,7 +493,7 @@ pub(crate) fn run(
     };
     // Consent carried over from an ARCHIVED projection is persisted consent
     // too, so the file overrides it on the same grounds.
-    if enrollment.is_none() {
+    if !file {
         consented.extend(
             recovered_enrollment
                 .iter()
@@ -453,6 +521,11 @@ pub(crate) fn run(
         // the roll call, never part of the one-shot gate, always ingested.
         consented.extend(enrollment.enrolled_ids());
     }
+    // A store's sources are consented by being in the record: a store never
+    // waits for a roll call.
+    if sources.is_some() {
+        consented.extend(targets.iter().map(|target| target.id().to_string()));
+    }
     // The generation is read AFTER this start's consent is settled, because
     // with a file present it may no longer name something the generation
     // holds — and then the generation, not the consent, is what gives way.
@@ -463,7 +536,7 @@ pub(crate) fn run(
         // dropping a still-consented runtime from the generation.
         Some(generation) => {
             let (ids, dropped) =
-                generation_consent(generation, &targets, enrollment.as_ref(), &consented)?;
+                generation_consent(generation, &targets, file, &consented)?;
             for notice in dropped {
                 println!("{notice}");
             }
@@ -472,18 +545,21 @@ pub(crate) fn run(
         None => BTreeSet::new(),
     };
     consented.extend(generation_consented.iter().cloned());
-    if enrollment.is_some() {
-        apply_file_consent(&mut store, hub, &persisted_rows, &consented)?;
+    if file {
+        apply_file_consent(&mut store, hub, &persisted_rows, &consented, &opts)?;
     }
-    // The roll call lists native layout roots only.
-    consent.publish(
+    // The roll call lists native layout roots only. A daemon of several
+    // stores keeps one roll call of its own (`serve::stores`).
+    if sources.is_none() {
+        consent.publish(
         targets
             .iter()
             .filter(|target| !target.is_enrolled())
             .map(|target| target.discovery_row(consented.contains(target.id())))
             .collect(),
-    );
-    if consented.is_empty() && !warm_live {
+        );
+    }
+    if consented.is_empty() && !warm_live && sources.is_none() {
         // Nothing enrolled and nobody said yes: the board is published and
         // NOTHING has been read. Wait for the roll call. (With at least one
         // enrolled runtime there is work, so this never arms.)
@@ -518,7 +594,7 @@ pub(crate) fn run(
         // A grant is consent arriving after the re-derivation above, so a row
         // an earlier start retired has to be re-enabled here too.
         if enrollment.is_some() {
-            apply_file_consent(&mut store, hub, &persisted_rows, &consented)?;
+            apply_file_consent(&mut store, hub, &persisted_rows, &consented, &opts)?;
         }
         if grant_arrived {
             crate::ingest_metrics::consent_granted(started, flags.json);
@@ -554,8 +630,7 @@ pub(crate) fn run(
         let outcome = control::run_fresh(
             flags,
             &db,
-            &adapters,
-            enrollment.as_ref(),
+            census,
             &targets,
             &consented,
             &generation_consented,
@@ -574,6 +649,7 @@ pub(crate) fn run(
             started,
             control.as_ref().expect("cold serve owns a controller"),
             &commands,
+            &turn,
         );
         let (mut store, absorbed) = match outcome {
             Ok(done) => done,
@@ -654,7 +730,7 @@ pub(crate) fn run(
             break;
         }
         let adapter = target.adapter;
-        let runtime = target.enabled_runtime(); // consent, persisted for the next start
+        let runtime = named::persisted_runtime(target, &opts); // consent, persisted for the next start
 
         let events = NotifyEvents::watch_with_wake(&target.root, &wake)
             .map_err(|error| error.to_string())?;
@@ -673,6 +749,9 @@ pub(crate) fn run(
             Some(&mut ledger),
         )
         .map_err(|error| error.to_string())?;
+        for note in meta.selection_notes(&target.name()) {
+            eprintln!("{note}");
+        }
         let stream_meter = StreamMeter::new(&instrument);
         health.ingest_skim_done(&runtime.id, meta.sessions as u64, meta.files_skimmed as u64);
         // Every skim's lists fan out the moment its batch commits.
@@ -701,7 +780,7 @@ pub(crate) fn run(
         health.ingest_metadata_ready(now_ms());
     }
     if flags.stop_after_meta {
-        if backfills.is_empty() {
+        if backfills.is_empty() && sources.is_none() {
             return Err("nothing to serve: no enrolled runtimes".to_string());
         }
         for entry in &mut backfills {
@@ -802,7 +881,7 @@ pub(crate) fn run(
     let mut runners = Vec::new();
     let mut absorbed = 0_u64;
     if !interrupted {
-        if backfills.is_empty() {
+        if backfills.is_empty() && sources.is_none() {
             return Err("nothing to serve: no enrolled runtimes".to_string());
         }
         for entry in &mut backfills {
@@ -822,9 +901,11 @@ pub(crate) fn run(
             control.succeeded()?;
         }
         println!(
-            "milestone: canonical-ready elapsed_s={:.2}",
+            "milestone: canonical-ready elapsed_s={:.2}{}",
             started.elapsed().as_secs_f64(),
+            named::milestone_tail(),
         );
+        turn.release();
         crate::ingest_metrics::after_canonical_ready(started, &instrument);
 
         // Canonical reads are public now. Let the initial detached generation
@@ -835,12 +916,14 @@ pub(crate) fn run(
         // interrupted build must not masquerade as a fast search-ready.
         match search.state().readiness {
             SearchReadiness::Ready => println!(
-                "milestone: search-ready elapsed_s={:.2}",
+                "milestone: search-ready elapsed_s={:.2}{}",
                 started.elapsed().as_secs_f64(),
+                named::milestone_tail(),
             ),
             SearchReadiness::Failed => println!(
-                "milestone: search-failed elapsed_s={:.2}",
+                "milestone: search-failed elapsed_s={:.2}{}",
                 started.elapsed().as_secs_f64(),
+                named::milestone_tail(),
             ),
             _ => {}
         }

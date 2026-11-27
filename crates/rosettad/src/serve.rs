@@ -39,9 +39,12 @@ use rosetta_capture::{NotifyEvents, SourceWake};
 mod command_stage_tests;
 pub(crate) mod commands;
 pub(crate) mod control;
+mod daemon;
 #[cfg(test)]
 mod inprocess;
+pub(crate) mod named;
 mod resume;
+pub(crate) mod turn;
 #[cfg(test)]
 mod resume_kill_tests;
 use rosetta_pipeline::{
@@ -58,11 +61,11 @@ use rosetta_store::{Store, queries};
 
 use crate::cold_stage::{ColdEnrollment, ColdGeneration, ServeColdStage};
 use crate::engine::{BackfillRuntime, absorb_effects, acknowledge_search, now_ms};
-use crate::enroll::{Enrollment, RuntimeTarget, discovered_by_kind, resolve_targets, runtime_name};
+use crate::enroll::{Enrollment, RuntimeTarget, discovered_by_kind, runtime_name};
 use crate::runtime_ledger::{ledger_dir, open_runtime_ledger};
 use crate::{
     AppliedColdRuntime, ColdCaptureRequest, Flags, identity_name, install_rebuilt_projection,
-    ledger_root, load_enrollment, make_single_file, parse_flags, record_fresh_failures, selected,
+    ledger_root, make_single_file, parse_flags, record_fresh_failures, registry, selected,
 };
 
 const DEFAULT_ADDR: &str = "127.0.0.1:4640";
@@ -96,12 +99,15 @@ pub(crate) fn consented_targets<'a>(
 /// The staged evidence itself is never touched: it publishes with the ledger
 /// and `rosettad rebuild` still recovers it, so the drop costs rows, not bytes.
 ///
+/// `file` says whether this start has a record (an `--enroll` file, or a
+/// record of stores): the record, not the generation, is then what consents.
+///
 /// Returns the generation's ids that this start resumes, and one printable
 /// notice per dropped runtime.
 pub(crate) fn generation_consent(
     generation: &ColdGeneration,
     targets: &[RuntimeTarget],
-    enrollment: Option<&Enrollment>,
+    file: bool,
     consented: &BTreeSet<String>,
 ) -> Result<(BTreeSet<String>, Vec<String>), String> {
     let by_kind = discovered_by_kind(targets);
@@ -114,7 +120,7 @@ pub(crate) fn generation_consent(
     };
     for kind in &generation.enabled_agents {
         let target = by_kind.get(kind.as_str());
-        if enrollment.is_some() && !target.is_some_and(|target| consented.contains(target.id())) {
+        if file && !target.is_some_and(|target| consented.contains(target.id())) {
             dropped.push(dropped_notice(
                 runtime_name(kind, None, None),
                 "this start's --enroll file no longer consents it",
@@ -161,11 +167,16 @@ pub(crate) fn apply_file_consent(
     hub: &Hub,
     persisted_rows: &[rosetta_core::rows::RuntimeRow],
     consented: &BTreeSet<String>,
+    opts: &IngestOptions,
 ) -> Result<(), String> {
     let mut changed = 0_usize;
     for runtime in persisted_rows {
+        // A runtime whose source takes in only chosen sessions is read, but
+        // its flag never says the whole root was consented (`named`).
+        let enabled =
+            consented.contains(&runtime.id) && named::persists_enabled(opts, &runtime.id);
         if store
-            .set_runtime_enabled(&runtime.id, consented.contains(&runtime.id))
+            .set_runtime_enabled(&runtime.id, enabled)
             .map_err(|error| format!("re-deriving consent for {}: {error:?}", runtime.id))?
         {
             changed += 1;
@@ -261,9 +272,16 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
     let instrument = Arc::new(Instrument::new());
     let adapters = selected(&flags)?;
     // The supervisor's file is validated before anything binds or reads: a
-    // bad entry is a startup refusal the supervisor sees at once.
-    let enrollment = load_enrollment(&flags)?;
-    let opts = Enrollment::ingest_options(enrollment.as_ref());
+    // bad entry is a startup refusal the supervisor sees at once. Either
+    // format: a format-1 file is one store, the home store.
+    let record = flags
+        .enroll
+        .as_deref()
+        .map(|path| crate::stores::load(path, &registry(), &flags.home))
+        .transpose()?;
+    for warning in record.iter().flat_map(|record| &record.warnings) {
+        eprintln!("{warning}");
+    }
     // So are the access policy's secret files (docs/AUTH.md). Read once:
     // the supervisor may delete them after the ready event.
     let auth = Arc::new(crate::auth_files::load_policy(&flags)?);
@@ -274,6 +292,26 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
         .as_deref()
         .map(rosetta_server::ExportRoot::new)
         .transpose()?;
+    let (enrollment, record) = match record {
+        Some(record) if record.format1.is_none() => (None, Some(record)),
+        Some(record) => (record.format1, None),
+        None => (None, None),
+    };
+    if let Some(record) = record {
+        // A record of stores: one engine per store behind one transport.
+        return daemon::serve_stores(daemon::Daemon {
+            flags,
+            started,
+            db,
+            record,
+            addr,
+            live,
+            slice_budget,
+            auth,
+            export_root,
+        });
+    }
+    let opts = Enrollment::ingest_options(enrollment.as_ref());
     let enrolled_presentation = Arc::new(EnrolledRuntimes::new(
         enrollment
             .iter()
@@ -304,6 +342,9 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
             instrument,
             slice_budget,
             started,
+            sources: None,
+            turns: None,
+            memory: true,
         },
         &hub,
         &mut transport,
@@ -400,56 +441,7 @@ impl engine::Transport for ServeTransport<'_> {
         // Announce before the ready line, so a parent that relays the origin can
         // also point siblings at the file. The guard lives until the engine
         // closes the transport: every return and unwind removes the file.
-        let announcement = if self.flags.announce {
-            let dir = self
-                .flags
-                .announce_dir
-                .clone()
-                .or_else(crate::announce::default_dir)
-                .ok_or("--announce needs --announce-dir DIR: no home directory to derive one")?;
-            let db =
-                std::path::absolute(self.db).map_err(|error| format!("resolving --db: {error}"))?;
-            Some(crate::announce::announce(
-                &dir,
-                &crate::announce::Announcement {
-                    schema: crate::announce::ANNOUNCEMENT_SCHEMA.into(),
-                    origin: format!("http://{local}"),
-                    pid: std::process::id(),
-                    protocol_version: rosetta_server::PROTOCOL_VERSION,
-                    db,
-                    started_at: now_ms(),
-                },
-            )?)
-        } else {
-            None
-        };
-        let auth = &self.auth;
-        if self.flags.json {
-            let mut ready = serde_json::json!({
-                "event": "ready", "origin": format!("http://{local}"),
-                "protocol_version": rosetta_server::PROTOCOL_VERSION,
-                // Which access modes are on — never the secrets themselves.
-                "auth": {
-                    "bearer": auth.bearer_required(),
-                    "grants": auth.grants_enabled(),
-                    "origins": auth.extra_origins(),
-                },
-            });
-            if let Some(guard) = &announcement {
-                ready["announce"] = serde_json::Value::from(guard.path().display().to_string());
-            }
-            println!("{ready}");
-        } else {
-            let access = match (auth.bearer_required(), auth.grants_enabled()) {
-                (false, _) => "open on its listener",
-                (true, false) => "bearer required",
-                (true, true) => "bearer required, grants accepted",
-            };
-            let warmed = parts.warmed;
-            println!(
-                "serving http://{local} — {warmed} mirror rows warm, {access} (ctrl-c to stop)"
-            );
-        }
+        let announcement = announce_ready(self.flags, self.db, local, &self.auth, parts.warmed)?;
         self.running = Some(Running {
             _announcement: announcement,
             server: Some(server),
@@ -479,6 +471,66 @@ impl engine::Transport for ServeTransport<'_> {
     }
 }
 
+/// Announce the daemon (with `--announce`) and print its ONE ready line: the
+/// JSON event, or the human line with the mirror rows `warmed`. The guard
+/// removes the announcement when it drops.
+fn announce_ready(
+    flags: &Flags,
+    db: &Path,
+    local: SocketAddr,
+    auth: &rosetta_server::AuthPolicy,
+    warmed: usize,
+) -> Result<Option<crate::announce::AnnounceGuard>, String> {
+    let announcement = if flags.announce {
+        let dir = flags
+            .announce_dir
+            .clone()
+            .or_else(crate::announce::default_dir)
+            .ok_or("--announce needs --announce-dir DIR: no home directory to derive one")?;
+        let db =
+            std::path::absolute(db).map_err(|error| format!("resolving --db: {error}"))?;
+        Some(crate::announce::announce(
+            &dir,
+            &crate::announce::Announcement {
+                schema: crate::announce::ANNOUNCEMENT_SCHEMA.into(),
+                origin: format!("http://{local}"),
+                pid: std::process::id(),
+                protocol_version: rosetta_server::PROTOCOL_VERSION,
+                db,
+                started_at: now_ms(),
+            },
+        )?)
+    } else {
+        None
+    };
+    if flags.json {
+        let mut ready = serde_json::json!({
+            "event": "ready", "origin": format!("http://{local}"),
+            "protocol_version": rosetta_server::PROTOCOL_VERSION,
+            // Which access modes are on — never the secrets themselves.
+            "auth": {
+                "bearer": auth.bearer_required(),
+                "grants": auth.grants_enabled(),
+                "origins": auth.extra_origins(),
+            },
+        });
+        if let Some(guard) = &announcement {
+            ready["announce"] = serde_json::Value::from(guard.path().display().to_string());
+        }
+        println!("{ready}");
+    } else {
+        let access = match (auth.bearer_required(), auth.grants_enabled()) {
+            (false, _) => "open on its listener",
+            (true, false) => "bearer required",
+            (true, true) => "bearer required, grants accepted",
+        };
+        println!(
+            "serving http://{local} — {warmed} mirror rows warm, {access} (ctrl-c to stop)"
+        );
+    }
+    Ok(announcement)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_resumed_fresh_serve(
     flags: &Flags,
@@ -501,6 +553,7 @@ fn run_resumed_fresh_serve(
     started: Instant,
     control: &ColdControl,
     retain_view: bool,
+    turn: &turn::Turn,
 ) -> Result<(Store, u64), String> {
     let cold_cancel = control.cancel();
     let restoring_hub = Hub::new(HubConfig::default(), now_ms() as u64);
@@ -560,7 +613,7 @@ fn run_resumed_fresh_serve(
         // Hints queue while sealed generations rebuild into the fresh RAM view.
         let watcher = NotifyEvents::watch_with_wake(&target.root, &wake)
             .map_err(|error| error.to_string())?;
-        let runtime = target.enabled_runtime();
+        let runtime = named::persisted_runtime(target, opts);
         let ledger_dir = ledger_dir(&stage_root, &runtime);
         let baseline = instrument.snapshot();
         health.ingest_stream(&runtime.id, counter_source(instrument, baseline));
@@ -708,7 +761,7 @@ fn run_resumed_fresh_serve(
             .filter(|session| session.runtime_id == runtime.id)
             .map(|session| session.id)
             .collect::<Vec<_>>();
-        hub.invalidate_sessions(session_ids.iter().map(String::as_str), now_ms());
+        named::invalidate(hub, session_ids.iter().map(String::as_str), now_ms());
         // Done on the board only once public, which is at publication here.
         done.extend(
             session_ids
@@ -776,19 +829,20 @@ fn run_resumed_fresh_serve(
     let hub = public_hub;
     // Lift the barrier as the fresh path does: re-read what it shaped and
     // announce a library it withheld (RO-35), then re-read the rest.
-    hub.reveal_pending(store.conn())
-        .map_err(|error| error.to_string())?;
-    hub.rewarm(store.conn())
-        .map_err(|error| error.to_string())?;
+    named::reveal_pending(hub, store.conn()).map_err(|error| error.to_string())?;
+    named::rewarm(hub, store.conn()).map_err(|error| error.to_string())?;
     health.ingest_metadata_ready(now_ms());
     let sessions =
         queries::session_list(store.conn(), None, i64::MAX).map_err(|error| error.to_string())?;
-    hub.invalidate_sessions(sessions.iter().map(|row| row.id.as_str()), now_ms());
+    named::invalidate(hub, sessions.iter().map(|row| row.id.as_str()), now_ms());
     control.succeeded()?;
     println!(
-        "milestone: canonical-ready elapsed_s={:.2}",
-        started.elapsed().as_secs_f64()
+        "milestone: canonical-ready elapsed_s={:.2}{}",
+        started.elapsed().as_secs_f64(),
+        named::milestone_tail(),
     );
+    // Published: the next store's build may read.
+    turn.release();
     crate::ingest_metrics::after_canonical_ready(started, instrument);
     // The detached build's first outcome prints without anything waiting.
     crate::ingest_metrics::observe_first_search(started, search_worker.first_sync());
@@ -872,6 +926,7 @@ fn run_fresh_fast_serve(
     stop: &Arc<AtomicBool>,
     started: Instant,
     control: &ColdControl,
+    turn: &turn::Turn,
 ) -> Result<(Store, u64), String> {
     let cold_cancel = control.cancel();
     store
@@ -917,7 +972,10 @@ fn run_fresh_fast_serve(
             },
         });
     }
-    if requests.is_empty() {
+    // A store of a record may hold no source, or none that is there: it
+    // publishes an empty projection and serves it. A daemon of one store
+    // with nothing to read stays an error, as it always was.
+    if requests.is_empty() && opts.selections.is_none() {
         return Err("nothing to serve: no enrolled runtimes".to_string());
     }
 
@@ -933,7 +991,10 @@ fn run_fresh_fast_serve(
     let status_board = board.clone();
     health.ingest_project_source(Arc::new(move || status_board.snapshot()));
     let mut failures = Vec::new();
-    let mut applied = crate::cold_stream::build_streamed(
+    let mut applied = if requests.is_empty() {
+        Vec::new()
+    } else {
+        crate::cold_stream::build_streamed(
         requests,
         crate::cold_stream::StreamedCold {
             flags,
@@ -946,7 +1007,8 @@ fn run_fresh_fast_serve(
             started,
         },
         &mut failures,
-    )?;
+    )?
+    };
     if !failures.is_empty() {
         return Err(failures.join("; "));
     }
@@ -982,13 +1044,15 @@ fn run_fresh_fast_serve(
         stop,
         None,
     )?;
-    hub.reveal_pending(store.conn())
-        .map_err(|error| error.to_string())?;
+    named::reveal_pending(hub, store.conn()).map_err(|error| error.to_string())?;
     control.succeeded()?;
     println!(
-        "milestone: canonical-ready elapsed_s={:.2}",
-        started.elapsed().as_secs_f64()
+        "milestone: canonical-ready elapsed_s={:.2}{}",
+        started.elapsed().as_secs_f64(),
+        named::milestone_tail(),
     );
+    // Published: the next store's build may read.
+    turn.release();
     crate::ingest_metrics::after_canonical_ready(started, instrument);
     // The detached build's first outcome prints without anything waiting.
     crate::ingest_metrics::observe_first_search(started, search_worker.first_sync());
@@ -1111,6 +1175,8 @@ pub(crate) fn run_warm_live_serve(
             );
         }
         tailing.push((target, runner));
+        #[cfg(test)]
+        tests::after_first_tail(stop);
     }
 
     // THE INVENTORY, per runtime as before, into the runner that tailed it.
@@ -1123,7 +1189,7 @@ pub(crate) fn run_warm_live_serve(
         }
         let started = Instant::now();
         let before = instrument.snapshot();
-        let runtime = target.enabled_runtime();
+        let runtime = named::persisted_runtime(target, opts);
         let (meta, roster) = match meta_ingest_inventory_into(
             adapter,
             &runtime,
@@ -1144,6 +1210,9 @@ pub(crate) fn run_warm_live_serve(
         // least of all the mirror's refresh of what it just applied.
         if stop.load(Ordering::SeqCst) {
             return Ok((store, 0));
+        }
+        for note in meta.selection_notes(&name) {
+            eprintln!("{note}");
         }
         if meta.walk_truncated
             || meta.files_unidentified > 0
@@ -1304,7 +1373,7 @@ fn warm_tail(
     // scan/watch races for whatever the first tail leaves.
     let watcher =
         NotifyEvents::watch_with_wake(&target.root, wake).map_err(|error| error.to_string())?;
-    let runtime = target.enabled_runtime();
+    let runtime = named::persisted_runtime(target, opts);
     let ledger = open_runtime_ledger(public_ledgers, &runtime)?;
     let newest = LiveRunner::first_tail_paths(
         target.adapter,

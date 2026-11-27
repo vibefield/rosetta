@@ -8,13 +8,17 @@
 //! names whose folders are removed. [`load`] reads either into one
 //! [`Record`]; `paths.rs` says where each store lives.
 
-// Nothing outside this module's tests reads it yet: `serve` still loads its
-// record through `Enrollment`. This allowance goes once `serve` reads format 2.
-#![allow(dead_code)]
-
+pub(crate) mod delete;
 pub(crate) mod engine;
+// The delete and the split, both stubs yet, read the rest of these paths.
+#[allow(dead_code)]
 pub(crate) mod paths;
+pub(crate) mod reload;
+pub(crate) mod selection_impl;
+pub(crate) mod set;
+pub(crate) mod sources;
 pub(crate) mod spec;
+pub(crate) mod split;
 
 use std::path::Path;
 

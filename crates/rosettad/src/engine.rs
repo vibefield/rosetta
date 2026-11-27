@@ -135,19 +135,23 @@ pub(crate) fn now_ms() -> i64 {
 /// the row seam carries only watched sessions (the scope armed from
 /// [`Hub::watched_sessions`] between passes); on the live path it carries
 /// everything. Returns items fanned out to subscribers.
+///
+/// Both drains go to the partition of the store this writer thread serves
+/// (`serve::named`): the home store's unless an engine marked the thread.
 pub(crate) fn absorb_effects(store: &mut Store, hub: &Hub) -> Result<usize, String> {
+    let name = crate::serve::named::serving();
     let mut fanned = 0_usize;
     let rows = store.drain_effects();
     if !rows.is_empty() {
         let report = hub
-            .absorb(store.conn(), rows, now_ms())
+            .absorb_store(&name, store.conn(), rows, now_ms())
             .map_err(|error| format!("absorbing row effects: {error}"))?;
         fanned += usize::try_from(report.session_mutations + report.meta_events).unwrap_or(0);
     }
     let effects = store.drain_meta_effects();
     if !effects.is_empty() {
         fanned += hub
-            .absorb_meta(store.conn(), effects)
+            .absorb_meta_store(&name, store.conn(), effects)
             .map_err(|error| format!("absorbing metadata effects: {error}"))?;
     }
     Ok(fanned)
@@ -170,6 +174,9 @@ pub(crate) trait Fanout {
     ) -> Result<usize, String>;
 }
 
+/// The hub in the name of the store this writer thread serves
+/// (`serve::named`): its partition takes the effects, and only the sessions
+/// no other store owns are invalidated.
 impl Fanout for Hub {
     fn absorb_rows(
         &self,
@@ -178,13 +185,13 @@ impl Fanout for Hub {
         now: i64,
     ) -> Result<usize, String> {
         let report = self
-            .absorb(conn, effects, now)
+            .absorb_store(&crate::serve::named::serving(), conn, effects, now)
             .map_err(|error| format!("absorbing row effects: {error}"))?;
         Ok(usize::try_from(report.session_mutations + report.meta_events).unwrap_or(0))
     }
 
     fn invalidate(&self, sessions: &[String], now: i64) -> u64 {
-        self.invalidate_sessions(sessions.iter().map(String::as_str), now)
+        crate::serve::named::invalidate(self, sessions.iter().map(String::as_str), now)
     }
 
     fn absorb_meta(
@@ -192,7 +199,7 @@ impl Fanout for Hub {
         conn: &rusqlite::Connection,
         effects: rosetta_store::MetaEffects,
     ) -> Result<usize, String> {
-        self.absorb_meta(conn, effects)
+        self.absorb_meta_store(&crate::serve::named::serving(), conn, effects)
             .map_err(|error| format!("absorbing metadata effects: {error}"))
     }
 }

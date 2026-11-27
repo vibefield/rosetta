@@ -1158,7 +1158,9 @@ pub(crate) fn plan_parallel_cold_runtime(
         ledger_codec,
         instrument,
     } = request;
-    runtime.enabled = true;
+    // Consent, persisted for the next start; never for a runtime whose
+    // source takes in only chosen sessions or projects.
+    runtime.enabled = crate::serve::named::persists_enabled(&opts, &runtime.id);
     let capture_started = Instant::now();
     let mut planner = Store::open_in_memory_for_cold_planning()
         .map_err(|error| format!("opening {} cold planner: {error}", adapter.kind()))?;
@@ -1188,6 +1190,10 @@ pub(crate) fn plan_parallel_cold_runtime(
         ledger.as_mut(),
     )
     .map_err(|error| error.to_string())?;
+    // A pass under a selection says once what it could not do.
+    for note in meta.selection_notes(&identity_name(&identity)) {
+        eprintln!("{note}");
+    }
     let meta_wall_ms = meta_started.elapsed().as_secs_f64() * 1_000.0;
     let meta_profile = instrument.snapshot().delta_since(&meta_before);
 

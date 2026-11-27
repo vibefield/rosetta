@@ -1,0 +1,496 @@
+//! A daemon of several stores: a record of stores (format 2) served by one
+//! engine per store, each in its own folder (`<db>.stores/<name>/`) on its own
+//! writer thread, all behind ONE transport, ONE hub and ONE ready line.
+//!
+//! The order of a start:
+//! 1. `--ledger` is refused (each store keeps its ledger beside its
+//!    projection), then the daemon takes its home lock (`<db>.lock`) for its
+//!    whole life, so two daemons never serve one data root;
+//! 2. the record's deletions are swept and a single-store index is looked at,
+//!    before any engine starts (`stores::delete`, `stores::split`);
+//! 3. the hub learns every store it serves, in order (the record's stores,
+//!    then the folders it no longer names, which are served read-only);
+//! 4. each named store's engine starts on its own thread, opens its store and
+//!    hands the transport its parts, then waits;
+//! 5. once every engine has handed its parts the transport binds, ONCE, and
+//!    says ready; an engine that fails before that fails the daemon with its
+//!    own error; then every engine goes on, and a fresh build waits for the
+//!    daemon's one turn (`serve::turn`);
+//! 6. the roll call (`/api/discoveries`) is the census of every registered
+//!    kind's own root, published once, and never armed: a record of stores
+//!    never waits for consent, so the enable route answers 400;
+//! 7. one stop signal stops every engine; the daemon joins every writer
+//!    thread, then stops the transport, removes its announcement and lets the
+//!    home lock go.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use rosetta_pipeline::{Instrument, LiveOptions, SliceBudget};
+use rosetta_search::{Fts5SidecarSearch, SearchBackend};
+use rosetta_server::{
+    AppState, ConsentGate, ExportRoot, Hub, HubConfig, ProjectionReader, StoreHandle, StoreSet,
+    router,
+};
+
+use crate::Flags;
+use crate::engine::now_ms;
+use crate::enroll::Enrollment;
+use crate::stores::engine::{self, EngineParts, EngineSpec, Transport};
+use crate::stores::paths::{StorePaths, stores_root};
+use crate::stores::set::{Life, Served, Stores};
+use crate::stores::{Record, delete, split};
+
+use super::turn::Turns;
+
+/// What the daemon of a record of stores is given by `serve`.
+pub(crate) struct Daemon {
+    pub(crate) flags: Flags,
+    pub(crate) started: Instant,
+    pub(crate) db: PathBuf,
+    pub(crate) record: Record,
+    pub(crate) addr: SocketAddr,
+    pub(crate) live: LiveOptions,
+    pub(crate) slice_budget: Option<SliceBudget>,
+    pub(crate) auth: Arc<rosetta_server::AuthPolicy>,
+    pub(crate) export_root: Option<ExportRoot>,
+}
+
+/// What an engine hands the daemon, once its store is open.
+struct Handed {
+    name: String,
+    parts: EngineParts,
+    /// The daemon's answer: `Ok` once the transport serves, or why it will
+    /// not.
+    go: mpsc::Sender<Result<(), String>>,
+}
+
+enum Word {
+    Ready(Box<Handed>),
+    Ended(String, Result<(), String>),
+}
+
+/// One engine's side of the shared transport: `start` hands its parts to the
+/// daemon and waits until the daemon serves them all; `stop` and `close`
+/// leave the transport to the daemon, which stops it once every engine has
+/// ended.
+struct StoreTransport {
+    name: String,
+    daemon: mpsc::Sender<Word>,
+}
+
+impl Transport for StoreTransport {
+    fn start(&mut self, parts: &EngineParts) -> Result<(), String> {
+        let (go, answer) = mpsc::channel();
+        let handed = Handed {
+            name: self.name.clone(),
+            parts: EngineParts {
+                db: parts.db.clone(),
+                projection: parts.projection.clone(),
+                search: parts.search.clone(),
+                health: parts.health.clone(),
+                consent: parts.consent.clone(),
+                boost: parts.boost.clone(),
+                commands: parts.commands.clone(),
+                warmed: parts.warmed,
+                stop: parts.stop.clone(),
+                cancel: parts.cancel.clone(),
+                footprint: parts.footprint.clone(),
+            },
+            go,
+        };
+        self.daemon
+            .send(Word::Ready(Box::new(handed)))
+            .map_err(|_| "the daemon stopped before it served".to_string())?;
+        answer
+            .recv()
+            .unwrap_or_else(|_| Err("the daemon stopped before it served".to_string()))
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn close(&mut self) {}
+}
+
+/// Serve a record of stores until a stop signal, or until every engine ends.
+pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
+    let Daemon {
+        flags,
+        started,
+        db,
+        record,
+        addr,
+        live,
+        slice_budget,
+        auth,
+        export_root,
+    } = daemon;
+    if flags.ledger.is_some() {
+        return Err(
+            "serve: --ledger names one ledger; a record of stores keeps each store's ledger beside its projection"
+                .to_string(),
+        );
+    }
+    let _home_lock = crate::projection_lock(&db)?;
+    let root = stores_root(&db);
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("creating {}: {error}", root.display()))?;
+    delete::sweep_at_start(&root, &record)?;
+    split::run_if_needed(&db, &record)?;
+
+    let hub = Arc::new(Hub::new(HubConfig::default(), now_ms() as u64));
+    let retired = Stores::retired(&root, &record);
+    let mut served_names: Vec<String> = record
+        .stores
+        .iter()
+        .map(|store| store.name.clone())
+        .collect();
+    served_names.extend(retired.iter().cloned());
+    hub.set_stores(served_names);
+    let stores = Arc::new(Stores::new(&db, record.clone(), hub.clone()));
+    let mut retired_handles = Vec::new();
+    for name in &retired {
+        if let Some(handle) = serve_retired(&db, name, &hub, &stores)? {
+            retired_handles.push(Arc::new(handle));
+        }
+    }
+
+    // One sampler for every engine's build.
+    let _memory =
+        crate::ingest_metrics::MemorySampler::start(started, true, flags.json && flags.profile);
+    let turns = Arc::new(Turns::default());
+    let opts = Enrollment::ingest_options(None);
+    let (daemon_tx, words) = mpsc::channel();
+    std::thread::scope(|scope| -> Result<(), String> {
+        let mut threads = Vec::new();
+        for store in &record.stores {
+            let name = store.name.clone();
+            let paths = StorePaths::of(&db, &name);
+            if let Some(folder) = &paths.folder {
+                std::fs::create_dir_all(folder)
+                    .map_err(|error| format!("creating {}: {error}", folder.display()))?;
+            }
+            let spec = EngineSpec {
+                name: &store.name,
+                flags: &flags,
+                db: paths.db,
+                adapters: crate::stores::sources::Census::Sources(&store.sources).adapters(),
+                enrollment: None,
+                opts: rosetta_pipeline::IngestOptions {
+                    selections: Some(Arc::new(record.selections(&name))),
+                    ..opts.clone()
+                },
+                live: live.clone(),
+                instrument: Arc::new(Instrument::new()),
+                slice_budget,
+                started,
+                sources: Some(store.sources.clone()),
+                turns: Some(turns.clone()),
+                memory: false,
+            };
+            let hub = hub.clone();
+            let mut transport = StoreTransport {
+                name: name.clone(),
+                daemon: daemon_tx.clone(),
+            };
+            let ended = daemon_tx.clone();
+            let thread = std::thread::Builder::new()
+                .name(format!("rosettad-store-{name}"))
+                .spawn_scoped(scope, move || {
+                    // A panic ends this store's engine as an error does, so
+                    // the daemon never waits for a word that will not come.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        engine::run(spec, &hub, &mut transport)
+                    }))
+                    .unwrap_or_else(|_| Err("its engine panicked".to_string()));
+                    let _ = ended.send(Word::Ended(name, outcome));
+                })
+                .map_err(|error| format!("starting store {:?}: {error}", store.name))?;
+            threads.push(thread);
+        }
+        drop(daemon_tx);
+        let result = run_transport(
+            &flags,
+            &db,
+            addr,
+            &hub,
+            &stores,
+            retired_handles,
+            auth,
+            export_root,
+            &record,
+            &words,
+            record.stores.len(),
+        );
+        // Every engine ends before the transport and the lock go.
+        for thread in threads.drain(..) {
+            let _ = thread.join();
+        }
+        result
+    })
+}
+
+/// Open a folder the record no longer names, read-only: its projection is
+/// warmed into its partition and served as it is, with no engine and no
+/// write. A folder with no projection is listed and serves nothing.
+fn serve_retired(
+    db: &Path,
+    name: &str,
+    hub: &Hub,
+    stores: &Stores,
+) -> Result<Option<StoreHandle>, String> {
+    let paths = StorePaths::of(db, name);
+    if !paths.db.is_file() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &paths.db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("opening retired store {name:?}: {error}"))?;
+    hub.warm_store(name, &conn)
+        .map_err(|error| format!("reading retired store {name:?}: {error}"))?;
+    let projection = Arc::new(ProjectionReader::file(paths.db.clone()));
+    let search: Arc<dyn SearchBackend> = Arc::new(Fts5SidecarSearch::new(paths.db.clone()));
+    stores.serve(
+        name,
+        Served {
+            projection: projection.clone(),
+            search: search.clone(),
+            health: None,
+            footprint: None,
+        },
+    );
+    Ok(Some(StoreHandle::new(name, paths.db, projection, search)))
+}
+
+/// Wait for every engine's parts, bind once, serve until every engine ends.
+#[allow(clippy::too_many_arguments)]
+fn run_transport(
+    flags: &Flags,
+    db: &Path,
+    addr: SocketAddr,
+    hub: &Arc<Hub>,
+    stores: &Arc<Stores>,
+    retired: Vec<Arc<StoreHandle>>,
+    auth: Arc<rosetta_server::AuthPolicy>,
+    export_root: Option<ExportRoot>,
+    record: &Record,
+    words: &mpsc::Receiver<Word>,
+    engines: usize,
+) -> Result<(), String> {
+    // The barrier: every engine hands its parts, or ends.
+    let mut handed: Vec<Handed> = Vec::new();
+    let mut ended = 0_usize;
+    let mut failure: Option<String> = None;
+    while handed.len() + ended < engines {
+        match words.recv() {
+            Ok(Word::Ready(store)) => handed.push(*store),
+            Ok(Word::Ended(name, outcome)) => {
+                ended += 1;
+                if let Err(error) = outcome {
+                    stores.set_life(&name, Life::Failed(error.clone()));
+                    failure.get_or_insert(error);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let refuse = |handed: Vec<Handed>, why: &str| {
+        for store in handed {
+            store.parts.stop.store(true, Ordering::SeqCst);
+            let _ = store.go.send(Err(why.to_string()));
+        }
+    };
+    if let Some(error) = failure {
+        refuse(handed, "another store failed to start");
+        return Err(error);
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("starting async runtime: {error}"));
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            refuse(handed, &error);
+            return Err(error);
+        }
+    };
+    let listener = match runtime.block_on(tokio::net::TcpListener::bind(addr)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            let error = format!("binding {addr}: {error}");
+            refuse(handed, &error);
+            return Err(error);
+        }
+    };
+    let local = listener
+        .local_addr()
+        .map_err(|error| format!("reading bound address: {error}"))?;
+
+    // One stop signal for every engine: the first ctrl-c lets each writer
+    // finish its current commit.
+    let flags_to_stop: Vec<(Arc<AtomicBool>, Option<Arc<AtomicBool>>)> = handed
+        .iter()
+        .map(|store| (store.parts.stop.clone(), store.parts.cancel.clone()))
+        .collect();
+    runtime.spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            for (stop, cancel) in &flags_to_stop {
+                stop.store(true, Ordering::SeqCst);
+                if let Some(cancel) = cancel {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            eprintln!("stopping — finishing the current commit; ctrl-c again to force quit");
+        }
+        if tokio::signal::ctrl_c().await.is_ok() {
+            std::process::exit(130);
+        }
+    });
+
+    // The stores in the hub's order: the record's, then the retired folders.
+    let mut handles = Vec::new();
+    for name in record.stores.iter().map(|store| &store.name) {
+        let Some(store) = handed.iter().find(|store| &store.name == name) else {
+            continue;
+        };
+        let parts = &store.parts;
+        let search: Arc<dyn SearchBackend> = Arc::new(parts.search.clone());
+        stores.serve(
+            name,
+            Served {
+                projection: parts.projection.clone(),
+                search: search.clone(),
+                health: Some(parts.health.clone()),
+                footprint: Some(parts.footprint.clone()),
+            },
+        );
+        let mut handle =
+            StoreHandle::new(name.clone(), parts.db.clone(), parts.projection.clone(), search)
+                .with_raw_commands(parts.commands.clone())
+                .with_health(parts.health.clone());
+        if let Some(boost) = &parts.boost {
+            handle = handle.with_boost(boost.clone());
+        }
+        handles.push(Arc::new(handle));
+    }
+    handles.extend(retired);
+    let (first_db, first_search): (PathBuf, Arc<dyn SearchBackend>) = match handles.first() {
+        Some(first) => ((*first.db).clone(), first.search.clone()),
+        None => (db.to_path_buf(), Arc::new(Fts5SidecarSearch::new(db.to_path_buf()))),
+    };
+    let warmed: usize = handed.iter().map(|store| store.parts.warmed).sum();
+    let roll_call = Arc::new(ConsentGate::new());
+    let control: Arc<dyn rosetta_server::StoreControl> = stores.clone();
+    let mut state = AppState::with_stores(
+        hub.clone(),
+        Arc::new(StoreSet::new(handles)),
+        Some(control),
+        first_db,
+        first_search,
+    )
+    .with_consent(roll_call.clone())
+    .with_auth(auth.clone());
+    if let Some(root) = export_root {
+        state = state.with_export_root(root);
+    }
+    let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = runtime.spawn({
+        let router = router(state);
+        async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.wait_for(|stopped| *stopped).await;
+                })
+                .await
+        }
+    });
+    let announcement = match super::announce_ready(flags, db, local, &auth, warmed) {
+        Ok(announcement) => announcement,
+        Err(error) => {
+            refuse(handed, &error);
+            let _ = shutdown.send(true);
+            let _ = runtime.block_on(server);
+            return Err(error);
+        }
+    };
+    let engines_left = Mutex::new(handed.len());
+    for store in handed {
+        let _ = store.go.send(Ok(()));
+    }
+
+    // The roll call: counts of every registered kind's own root, never armed.
+    publish_roll_call(flags, record, &roll_call);
+
+    // Serve until every engine has ended.
+    let mut failure = None;
+    while *engines_left.lock().unwrap_or_else(PoisonError::into_inner) > 0 {
+        match words.recv() {
+            Ok(Word::Ended(name, outcome)) => {
+                *engines_left.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+                if let Err(error) = outcome {
+                    eprintln!("store {name:?}: {error}");
+                    stores.set_life(&name, Life::Failed(error.clone()));
+                    failure.get_or_insert(error);
+                }
+            }
+            Ok(Word::Ready(late)) => {
+                let _ = late.go.send(Err("the daemon already serves".to_string()));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = shutdown.send(true);
+    let stopped = match runtime.block_on(server) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("server: {error}")),
+        Err(error) => Err(format!("server task: {error}")),
+    };
+    drop(announcement);
+    drop(runtime);
+    match failure {
+        Some(error) => Err(error),
+        None => stopped,
+    }
+}
+
+/// `/api/discoveries`: the census of every registered kind's own root, as a
+/// daemon of one store counts it for its roll call. A row is enabled when a
+/// store of the record reads that kind's own root. The gate is never armed, so
+/// nothing waits on it and the enable route refuses.
+fn publish_roll_call(flags: &Flags, record: &Record, gate: &ConsentGate) {
+    let registry = crate::registry();
+    let opts = Enrollment::ingest_options(None);
+    let targets =
+        match crate::enroll::resolve_targets(&registry, &flags.home, None, &opts, &Instrument::new())
+        {
+            Ok(targets) => targets,
+            Err(error) => {
+                eprintln!("roll call: the agents' own roots could not be counted ({error})");
+                return;
+            }
+        };
+    gate.publish(
+        targets
+            .iter()
+            .map(|target| {
+                let read = record.stores.iter().any(|store| {
+                    store
+                        .sources
+                        .iter()
+                        .any(|source| source.root.is_none() && source.kind() == target.kind())
+                });
+                target.discovery_row(read)
+            })
+            .collect(),
+    );
+}

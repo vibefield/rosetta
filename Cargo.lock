@@ -1657,6 +1657,7 @@ dependencies = [
  "rosetta-core",
  "rosetta-media",
  "rosetta-pipeline",
+ "rosetta-protocol",
  "rosetta-search",
  "rosetta-server",
  "rosetta-store",
