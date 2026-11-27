@@ -24,7 +24,7 @@ use crate::checkpoint::PipeCheckpoint;
 use crate::instrument::{Instrument, Metric};
 use crate::meta::{AdmissionSources, SessionFile, meta_ingest_into};
 use crate::stream::{Readiness, StreamReport, stream_backfill_inner};
-use crate::{IngestOptions, PipelineError};
+use crate::{IngestOptions, PipelineError, SelectionFor};
 
 #[derive(Debug, Clone)]
 pub struct LiveOptions {
@@ -454,8 +454,8 @@ impl<'a> LiveRunner<'a> {
         }
         // Older callers can hand over only the admitted roster. Bootstrap
         // its withheld dependencies once before any policy-protected capture.
-        let mut needs_admission =
-            !self.opts.exclude_cwds.is_empty() && !self.admission_sources.is_complete();
+        let mut needs_admission = !self.opts.folder_policy_is_empty(&self.runtime.id)
+            && !self.admission_sources.is_complete();
         let mut poll_due = force_poll || self.last_poll.elapsed() >= self.live.poll_interval;
 
         let mut budget = self.live.max_coalesced;
@@ -470,13 +470,24 @@ impl<'a> LiveRunner<'a> {
             self.report.events += 1;
             match event {
                 SourceEvent::Changed(path) => {
-                    let mapping = instrument.time(Metric::LiveHintNanos, || {
-                        if self.opts.exclude_cwds.is_empty() {
+                    let mut mapping = instrument.time(Metric::LiveHintNanos, || {
+                        if self.opts.folder_policy_is_empty(&self.runtime.id) {
                             map_hint(self.adapter, &self.files, &path)
                         } else {
                             map_changed_hint(self.adapter, &self.files, &self.root, &path)
                         }
                     });
+                    // A path no roster entry covers asks for an admission
+                    // only where the runner's names admit it: under a
+                    // selection that opens only chosen sessions, anything
+                    // else opens nothing. What a hint nominates is the
+                    // roster's, which was picked already.
+                    if mapping.nominated.is_empty()
+                        && mapping.needs_admission
+                        && !self.names_admit(&path)
+                    {
+                        mapping.needs_admission = false;
+                    }
                     if mapping.nominated.is_empty() && !mapping.needs_admission {
                         self.report.hints_ignored += 1;
                     }
@@ -615,7 +626,7 @@ impl<'a> LiveRunner<'a> {
         files: Vec<SessionFile>,
         instrument: &Instrument,
     ) -> Result<Vec<SessionFile>, PipelineError> {
-        if self.opts.exclude_cwds.is_empty() || files.is_empty() {
+        if self.opts.folder_policy_is_empty(&self.runtime.id) || files.is_empty() {
             return Ok(files);
         }
         let check = self.admission_sources.recheck(
@@ -712,6 +723,30 @@ impl<'a> LiveRunner<'a> {
         Ok(evidence)
     }
 
+    /// Whether this runner may open a path no roster entry covers, as it did
+    /// before selections existed: with no selection, or under one read whole.
+    fn reads_every_path(&self) -> bool {
+        matches!(
+            self.opts.selection(&self.runtime.id),
+            SelectionFor::Plain | SelectionFor::Whole(_)
+        )
+    }
+
+    /// Whether a sighting or a hint of a path no roster entry covers is kept.
+    /// Under a selection that opens only chosen sessions, or under none, only
+    /// when the names the last inventory picked by admit the path: before an
+    /// inventory has picked there are no names, and nothing is kept, so the
+    /// selection fails closed here as it does at the metadata phase.
+    fn names_admit(&self, relative_path: &str) -> bool {
+        match self.opts.selection(&self.runtime.id) {
+            SelectionFor::Plain | SelectionFor::Whole(_) => true,
+            SelectionFor::Selected(_) | SelectionFor::Nothing => self
+                .admission_sources
+                .pick_names()
+                .is_some_and(|names| names.admits(self.adapter, relative_path)),
+        }
+    }
+
     /// Stat scan: the fallback signal, and it must be self-healing — it
     /// compares each file against its CURSOR's observed length, not against
     /// whatever this process last saw. Any growth the watcher missed (before
@@ -743,15 +778,6 @@ impl<'a> LiveRunner<'a> {
                 |path| layout.matching_stream(path).is_some_and(driven),
             )
         })?;
-        let mut walk = walk;
-        let mut seen = BTreeSet::new();
-        walk.files.retain_mut(|file| {
-            if let Some(location) = self.adapter.transcript_location(&file.relative_path) {
-                file.relative_path = location.logical_path;
-            }
-            seen.insert(file.relative_path.clone())
-        });
-        instrument.add(Metric::LivePollFiles, walk.files.len() as u64);
         // Index once per poll instead of scanning the whole admitted roster
         // for every physical file. Preserve the old first-match behavior if
         // a roster ever contains duplicate paths.
@@ -759,6 +785,22 @@ impl<'a> LiveRunner<'a> {
         for (index, file) in self.files.iter().enumerate() {
             by_path.entry(file.relative_path.clone()).or_insert(index);
         }
+        let mut walk = walk;
+        let mut seen = BTreeSet::new();
+        let every_path = self.reads_every_path();
+        walk.files.retain_mut(|file| {
+            // Under a selection that opens only chosen sessions a walked path
+            // is looked at only when the roster holds it or the runner's
+            // names admit it: the rest is neither counted, nor compared with
+            // a cursor, nor admitted.
+            let named = every_path || self.names_admit(&file.relative_path);
+            if let Some(location) = self.adapter.transcript_location(&file.relative_path) {
+                file.relative_path = location.logical_path;
+            }
+            (named || by_path.contains_key(&file.relative_path))
+                && seen.insert(file.relative_path.clone())
+        });
+        instrument.add(Metric::LivePollFiles, walk.files.len() as u64);
         let normalizer_version = self.adapter.normalizer_version();
         for walked in &walk.files {
             self.opts.check_cancelled()?;
