@@ -1858,6 +1858,46 @@ fn case_08_a_recheck_under_a_selection_rereads_only_its_own_source() {
     assert_eq!(whole.skimmed() - before, 1);
 }
 
+#[test]
+fn a_recheck_refuses_a_rewritten_transcript_alone_and_keeps_the_session_it_names() {
+    let world = World::new();
+    let a = world.session("a", "/w/app", "alpha body");
+    let s = world.session("s", "/w/app", "sigma body");
+    let mut run = Run::new();
+    let opts = world.options(taking_in(&[], &["a", "s"]));
+    let (mut report, files) = run.meta(&world, &BY_NAME, &opts).unwrap();
+    assert_eq!(paths(&files), BTreeSet::from([a.as_str(), s.as_str()]));
+
+    // `s`'s transcript is written over with a copy of `a`'s. One recheck
+    // re-reads both: `a`'s own source, and the file named for `s` that now
+    // holds `a`.
+    std::fs::copy(world.root.join(&a), world.root.join(&s)).unwrap();
+    let before = run.skimmed();
+    let check = report
+        .admission_sources
+        .recheck(
+            &BY_NAME,
+            &world.runtime,
+            &world.root,
+            &mut run.store,
+            &files,
+            &opts,
+            &run.instrument,
+        )
+        .unwrap();
+    assert_eq!(run.skimmed() - before, 2);
+    // The copy is refused alone, and its source changed identity: it is not
+    // among the check's files, and a full admission must settle it. `a`,
+    // whose own source verified, is withheld from nothing and stays.
+    assert_eq!(paths(&check.files), BTreeSet::from([a.as_str()]));
+    assert!(check.requires_admission);
+    assert!(
+        check.excluded_sessions.is_empty(),
+        "{:?}",
+        check.excluded_sessions
+    );
+}
+
 /// Codex's agent, giving two answers Codex's own adapter does not give yet:
 /// whose a rollout is, from its name (`rollout-<time>-<thread>[_<source>]`),
 /// and, when `source_ids`, the source id that name carries.
