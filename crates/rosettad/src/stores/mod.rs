@@ -12,6 +12,7 @@
 // record through `Enrollment`. This allowance goes once `serve` reads format 2.
 #![allow(dead_code)]
 
+pub(crate) mod engine;
 pub(crate) mod paths;
 pub(crate) mod spec;
 

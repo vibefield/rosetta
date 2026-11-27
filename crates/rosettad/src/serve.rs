@@ -32,13 +32,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ingestion_control::ColdControl;
+use crate::stores::engine;
 use rosetta_capture::{NotifyEvents, SourceWake};
 
 #[cfg(test)]
 mod command_stage_tests;
 pub(crate) mod commands;
 pub(crate) mod control;
-pub(crate) mod engine;
 #[cfg(test)]
 mod inprocess;
 mod resume;
