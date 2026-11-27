@@ -207,6 +207,8 @@ const PERFORMED_WORK = 1;
 const WATCHED = new Set(["ReadingBlockView", "ReadingSittingView", "ActivityGroup", "Prompt", "AuthoredMessage"]);
 const previousByRoot = new WeakMap();
 let tally = null;
+/** The keys of the reading blocks that rendered, while a step is counted. */
+let blockKeys = null;
 let onCommit = null;
 globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
   supportsFiber: true,
@@ -225,9 +227,9 @@ globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
       const name = typeof fiber.type === "function" ? fiber.type.name : null;
       if (name !== null && WATCHED.has(name)) {
         current.add(fiber);
-        if (tally !== null && !previous.has(fiber) && (fiber.flags & PERFORMED_WORK) !== 0) {
-          tally.set(name, (tally.get(name) ?? 0) + 1);
-        }
+        const rendered = !previous.has(fiber) && (fiber.flags & PERFORMED_WORK) !== 0;
+        if (rendered && tally !== null) tally.set(name, (tally.get(name) ?? 0) + 1);
+        if (rendered && blockKeys !== null && name === "ReadingBlockView") blockKeys.push(fiber.memoizedProps.block.key);
       }
       if (fiber.sibling !== null) stack.push(fiber.sibling);
       if (fiber.child !== null) stack.push(fiber.child);
@@ -248,7 +250,7 @@ const { renderToStaticMarkup } = fromRoom("react-dom/server");
 const { TranscriptDocument } = await import("../../room/src/components/transcript/Document.tsx");
 const { transcriptModel } = await import("../../room/src/components/transcript/document-model.ts");
 const { activityCuts, activityPlan } = await import("../../room/src/components/transcript/activity-plan.ts");
-const { retainReadingIdentity, sameValue } = await import("../../room/src/components/transcript/reading-identity.ts");
+const { readingBlockRows, retainReadingIdentity, sameValue } = await import("../../room/src/components/transcript/reading-identity.ts");
 const { buildThreadIndex, messageDomId } = await import("../../room/src/components/transcript/thread-index.ts");
 const { RoomProvider } = await import("../../room/src/room-context.tsx");
 const { ports } = await import("./support/room-ports.mjs");
@@ -730,5 +732,59 @@ describe("reading identity's equality", () => {
     assert.equal(sameValue(Object.assign(Object.create(null), { a: 1 }), Object.assign(Object.create(null), { a: 1 })),
       true, "two objects with no prototype and equal keys");
     assert.equal(sameValue({ at: new Date(1) }, { at: new Date(1) }), false, "a plain object holding two dates");
+  });
+});
+
+/* ── a block that draws a worker's thread ─────────────────────────────── */
+
+describe("a block that draws a worker's thread", () => {
+  it("renders again when the index, the focus or the roster changes, and a plain block beside it does not", async () => {
+    const group = { id: "g-s", kind: "agent_cycle", derivation: "native" };
+    const at = (n) => START + n * 1000;
+    const rows = [
+      opening(1, at(1), "Send a worker."), reply(2, at(2), group, "Sending one."),
+      delegate(3, at(3), group, "wa"),
+      reply(4, at(4), group, "While it reads, a check."), command_(5, at(5), group, "make check"),
+      reply(6, at(6), group, "Both are done."),
+    ];
+    const blocks = blocksOf(readingOf(rows));
+    const keyOf = (id) => blocks.find((block) => readingBlockRows(block).some((row) => row.timeline_id === id)).key;
+    const owner = keyOf("r3");
+    const plain = [keyOf("r1"), keyOf("r2"), keyOf("r4"), keyOf("r6")];
+    const run = keyOf("r5");
+    const first = buildThreadIndex([SESSION, worker("wa", "Read the parser")]);
+    const renamed = buildThreadIndex([SESSION, worker("wa", "Read the docs")]);
+    const joined = buildThreadIndex([SESSION, worker("wa", "Read the docs"), worker("tm", "Reviewer", "team")]);
+    const focus = { sessionId: "wa", timelineId: "wa-r1" };
+    const title = (container) => elementsUnder(container)
+      .find((element) => hasClass(element, "tr-sub__name"))?.getAttribute("title") ?? null;
+    const reader = await mount({ rows, index: first });
+    try {
+      await press(runHead(reader.container, 0));
+      await press(lineOf(reader.container, "r3"));
+      assert.equal(title(reader.container), "Read the parser", "the worker's thread is drawn in its run");
+      const steps = [
+        ["the index", { rows, index: renamed }],
+        ["the focus", { rows, index: renamed, focus }],
+        ["the roster", { rows, index: joined, focus }],
+      ];
+      for (const [name, props] of steps) {
+        blockKeys = [];
+        try {
+          await reader.render(props);
+          const rendered = [...new Set(blockKeys)];
+          console.log(`scope: ${name} changed · reading blocks rendered: ${rendered.map((key) =>
+            key === owner ? "the worker's run" : key === run ? "the plain run" : plain.includes(key) ? "a plain block" : key).join(", ")}`);
+          assert.ok(rendered.includes(owner), `${name}: the block that draws the worker's thread renders`);
+          assert.deepEqual(rendered.filter((key) => plain.includes(key)), [], `${name}: no plain block beside it renders`);
+          if (name !== "the roster") assert.deepEqual(rendered, [owner], `${name}: it alone renders`);
+        } finally {
+          blockKeys = null;
+        }
+        if (name === "the index") assert.equal(title(reader.container), "Read the docs", "the thread's title follows the index");
+      }
+    } finally {
+      await reader.unmount();
+    }
   });
 });
