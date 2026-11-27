@@ -118,6 +118,12 @@ class FakeElement extends FakeNode {
   hasAttribute(name) { return this.attributes.has(name); }
   removeAttribute(name) { this.attributes.delete(name); }
   removeAttributeNS(_namespace, name) { this.removeAttribute(name); }
+  toggleAttribute(name, force) {
+    const on = force ?? !this.hasAttribute(name);
+    if (on) this.setAttribute(name, "");
+    else this.removeAttribute(name);
+    return on;
+  }
   get id() { return this.getAttribute("id") ?? ""; }
   get className() { return this.getAttribute("class") ?? ""; }
   get classList() {
@@ -252,6 +258,7 @@ const { transcriptModel } = await import("../../room/src/components/transcript/d
 const { activityCuts, activityPlan } = await import("../../room/src/components/transcript/activity-plan.ts");
 const { readingBlockRows, retainReadingIdentity, sameValue } = await import("../../room/src/components/transcript/reading-identity.ts");
 const { buildThreadIndex, messageDomId } = await import("../../room/src/components/transcript/thread-index.ts");
+const { useTranscriptTail } = await import("../../room/src/lib/transcript/use-transcript-tail.ts");
 const { RoomProvider } = await import("../../room/src/room-context.tsx");
 const { ports } = await import("./support/room-ports.mjs");
 const { entry, inline, read, shell } = await import("./support/ledger-fixtures.mjs");
@@ -525,6 +532,79 @@ describe("an ended session whose last turn finished after missing rows", () => {
       .replaceAll("<!-- -->", "");
     assert.equal((markup.match(/class="tr-mark tr-mark--gap"/g) ?? []).length, 1, "one gap is drawn");
     assert.match(markup, /gap · 3 messages not indexed/);
+  });
+});
+
+/* ── the tail's count of new messages ─────────────────────────────────── */
+
+/** The column's tail hook over a scroller of the in-memory document, told
+ * each layout the document draws, as the column tells it. */
+async function mountTail() {
+  const scroller = document.createElement("div");
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const ref = { current: scroller };
+  let tail = null;
+  function Tail() {
+    tail = useTranscriptTail(ref, "s1", true, false);
+    return null;
+  }
+  const root = createRoot(container);
+  await act(async () => root.render(createElement(Tail)));
+  return {
+    get unseen() { return tail.unseen; },
+    async layout(rows) {
+      await act(async () => tail.onLayout({ sessionId: "s1", rows, ready: true, readySessionIds: ["s1"],
+        elementForRow: () => null }));
+    },
+    async pause() { await act(async () => tail.pause()); },
+    async unmount() {
+      await act(async () => root.unmount());
+      document.body.removeChild(container);
+    },
+  };
+}
+
+describe("the tail's count of new messages", () => {
+  const ending = (rows, outcome) => {
+    const last = rows.at(-1);
+    return [...rows, entry({ type: "notice", notice: { type: "turn_ended", outcome, reason: null } },
+      { timeline_id: `r${last.ordinal + 1}`, ordinal: last.ordinal + 1, at: last.at + 1000, group: last.group })];
+  };
+  const prompting = (rows) => {
+    const last = rows.at(-1);
+    return [...rows, entry({ type: "user", text: inline("And the next step."), attachments: [] },
+      { timeline_id: `r${last.ordinal + 1}`, ordinal: last.ordinal + 1, at: last.at + 1000,
+        group: { id: "u-next", kind: "user_turn", derivation: "native" } })];
+  };
+
+  it("counts no turn that finished while the reader is away, and counts what is drawn after it", async () => {
+    const tail = await mountTail();
+    try {
+      const opened = conversation(2);
+      await tail.layout(opened);
+      await tail.pause();
+      const ended = ending(opened, "finished");
+      await tail.layout(ended);
+      assert.equal(tail.unseen, 0, "a turn that finished is not a new message");
+      await tail.layout(prompting(ended));
+      assert.equal(tail.unseen, 1, "the prompt after it is one");
+    } finally {
+      await tail.unmount();
+    }
+  });
+
+  it("counts a turn that failed, which is drawn", async () => {
+    const tail = await mountTail();
+    try {
+      const opened = conversation(2);
+      await tail.layout(opened);
+      await tail.pause();
+      await tail.layout(ending(opened, "failed"));
+      assert.equal(tail.unseen, 1);
+    } finally {
+      await tail.unmount();
+    }
   });
 });
 
