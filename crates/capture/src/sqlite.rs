@@ -27,7 +27,9 @@ mod rows;
 
 #[cfg(feature = "statement-audit")]
 pub use audit::{StatementAudit, audit_statement};
-pub use in_place::{DbReader, InPlaceOutcome, ReadStats, ReadTxn, open_in_place};
+pub use in_place::{
+    Bounds, DbReader, InPlaceOutcome, ReadStats, ReadTxn, open_in_place, open_in_place_bounded,
+};
 
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 

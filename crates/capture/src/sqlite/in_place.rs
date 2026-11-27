@@ -8,9 +8,13 @@
 //!
 //! - The file is opened `READ_ONLY | NO_MUTEX` and never created: a missing
 //!   database answers [`InPlaceOutcome::Missing`] and leaves no file behind.
-//!   The path is never read as a URI, so neither `immutable=1` nor `nolock=1`
+//! - The path is never read as a URI, so neither `immutable=1` nor `nolock=1`
 //!   can apply: both skip the locks (and `immutable` the `-wal`), which beside
-//!   a live writer gives torn or stale pages.
+//!   a live writer gives torn or stale pages. The open passes no
+//!   `SQLITE_OPEN_URI`, and that alone is not enough: the bundled SQLite is
+//!   built to read any name that begins `file:` as a URI. So a path that is
+//!   not absolute is refused; an absolute one begins at its root, never with
+//!   `file:`.
 //! - The connection runs `PRAGMA query_only = ON` and the copy's busy timeout.
 //! - [`DbReader::read`] runs its closure inside ONE deferred read transaction:
 //!   the first statement takes the snapshot, every statement the closure runs
@@ -19,8 +23,13 @@
 //!   at most one read: in WAL mode not at all, and in rollback-journal mode a
 //!   commit waits for the read to end.
 //! - A busy or locked step rolls the transaction back and runs the closure
-//!   again, up to the copy's own bound. Past it the read answers `Ok(None)`,
-//!   as the copy answers [`SnapshotOutcome::Unstable`](super::SnapshotOutcome).
+//!   again, up to the copy's own bound ([`Bounds::COPY`]). Past it the read
+//!   answers `Ok(None)`, as the copy answers
+//!   [`SnapshotOutcome::Unstable`](super::SnapshotOutcome). Each busy answer
+//!   comes only after the busy timeout has run out, so under a lock another
+//!   connection holds throughout, that end comes after some 13 minutes, as
+//!   the copy's does. [`open_in_place_bounded`] reads with a bound of its
+//!   caller's.
 //!
 //! Opening may create `-wal`/`-shm` beside the database when they are absent,
 //! as the copy's own source connection does; a `-shm` is never a watch hint.
@@ -72,34 +81,57 @@ pub struct ReadTxn<'r> {
 
 /// How long a statement waits on another connection's lock, how many busy
 /// answers a read tolerates, and the pause between two tries.
-#[derive(Debug, Clone, Copy)]
-struct Bounds {
-    busy_timeout: Duration,
-    stalls: u32,
-    pause: Duration,
+///
+/// A read runs its closure at most `stalls + 1` times, and each busy answer
+/// comes once `busy_timeout` has run out. So under a lock that another
+/// connection holds throughout, a read answers `Ok(None)` after about
+/// `(stalls + 1) × busy_timeout + stalls × pause`: some 13.4 minutes with
+/// [`Bounds::COPY`]. A caller that must reach that answer sooner, a test of
+/// what follows an unstable read for one, opens with a bound of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    pub busy_timeout: Duration,
+    pub stalls: u32,
+    pub pause: Duration,
 }
 
 impl Bounds {
-    /// The copy's own bound: a read gives up where a copy would.
-    const COPY: Self = Self {
+    /// The copy's own bound: a read gives up where a copy would. It is the
+    /// bound [`open_in_place`] reads with.
+    pub const COPY: Self = Self {
         busy_timeout: BUSY_TIMEOUT,
         stalls: BUSY_STALLS,
         pause: BUSY_PAUSE,
     };
 }
 
-/// Open `db_path` for reading in place. `Missing` when there is no database
-/// file; nothing is created, ever.
+/// Open `db_path` for reading in place, with the copy's own bound.
+/// `Missing` when there is no database file; nothing is created, ever. A
+/// path that is not absolute is refused (see the module's rules).
 pub fn open_in_place(db_path: &Path) -> Result<InPlaceOutcome, CaptureError> {
-    open_bounded(db_path, Bounds::COPY)
+    open_in_place_bounded(db_path, Bounds::COPY)
 }
 
-fn open_bounded(db_path: &Path, bounds: Bounds) -> Result<InPlaceOutcome, CaptureError> {
+/// [`open_in_place`], reading with `bounds` instead of the copy's own.
+pub fn open_in_place_bounded(
+    db_path: &Path,
+    bounds: Bounds,
+) -> Result<InPlaceOutcome, CaptureError> {
+    // The bundled SQLite reads a name that begins `file:` as a URI whatever
+    // the open's flags say, so `file:x.db?immutable=1` would skip the locks.
+    // An absolute path cannot begin that way.
+    if !db_path.is_absolute() {
+        return Err(CaptureError::InvalidConfig(format!(
+            "a database is read in place by its absolute path, and {} is not absolute",
+            db_path.display()
+        )));
+    }
     let Some(stamp) = db_stamp(db_path)? else {
         return Ok(InPlaceOutcome::Missing);
     };
     // No SQLITE_OPEN_CREATE (a missing file stays missing) and no
-    // SQLITE_OPEN_URI (no query parameter of the path is ever honoured).
+    // SQLITE_OPEN_URI; with the absolute path above, no query parameter of
+    // the path is ever honoured.
     let conn = match Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -850,7 +882,7 @@ mod tests {
             stalls: 3,
             pause: Duration::from_millis(1),
         };
-        let InPlaceOutcome::Ready(reader) = open_bounded(&db, bounds).unwrap() else {
+        let InPlaceOutcome::Ready(reader) = open_in_place_bounded(&db, bounds).unwrap() else {
             panic!("expected a reader");
         };
         let mut calls = 0;
@@ -868,6 +900,46 @@ mod tests {
 
         holder.execute_batch("COMMIT").unwrap();
         assert_eq!(reader.read(count).unwrap().unwrap(), [r#"{"n":2}"#]);
+    }
+
+    #[test]
+    fn the_default_open_reads_with_the_copys_own_bound() {
+        assert_eq!(
+            Bounds::COPY,
+            Bounds {
+                busy_timeout: Duration::from_secs(2),
+                stalls: 400,
+                pause: Duration::from_millis(5),
+            }
+        );
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("agent.db");
+        drop(seed(&db, Journal::Rollback));
+        assert_eq!(ready(&db).bounds, Bounds::COPY);
+    }
+
+    #[test]
+    fn a_path_that_is_not_absolute_is_refused_before_anything_is_opened() {
+        // The bundled SQLite reads a name that begins `file:` as a URI, and
+        // `immutable=1` would skip the locks and the `-wal`.
+        let short = Bounds {
+            busy_timeout: Duration::from_millis(1),
+            stalls: 0,
+            pause: Duration::from_millis(1),
+        };
+        for name in ["file:agent.db?immutable=1", "agent.db", "./agent.db"] {
+            let relative = Path::new(name);
+            for outcome in [
+                open_in_place(relative),
+                open_in_place_bounded(relative, short),
+            ] {
+                let Err(error) = outcome else {
+                    panic!("{name} must be refused");
+                };
+                assert!(error.to_string().contains("absolute"), "{name}: {error}");
+            }
+            assert!(!relative.exists(), "{name}: nothing was created");
+        }
     }
 
     #[test]
