@@ -4,6 +4,7 @@ import type { TimelineEntry } from "@vibefield/rosetta-protocol";
 import type { LedgerLine } from "../../lib/transcript/ledger";
 import { runSummary } from "../../lib/transcript/ledger";
 import type { Prompt, ResponseHead, Segment } from "../../lib/transcript/turns";
+import { drawsNoMarker } from "../../lib/transcript/turns";
 import { collaborationStamp } from "../../lib/transcript/collaboration";
 import { noticeText } from "../../lib/transcript/vocabulary";
 import type { PlannedSitting } from "./document-plan";
@@ -55,23 +56,23 @@ export function activityCuts(rows: readonly TimelineEntry[], watermark: number |
     previous.set(row.session_id, row.ordinal);
     if (watermarkId === null && watermark !== null && row.ordinal > watermark) watermarkId = row.timeline_id;
   }
-  // A delivery copy may be removed by ownership reconciliation. Keep its
-  // paging boundary before the next surviving source event, never discard it.
-  if (displayedRows !== rows) {
-    const displayed = new Set(displayedRows.map(row => row.timeline_id));
-    let next: string | null = null;
-    // i walks rows from its last index down to 0.
-    const rowAt = (index: number): TimelineEntry => rows[index]!;
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      const id = rowAt(i).timeline_id;
-      if (displayed.has(id)) { next = id; continue; }
-      const gap = gaps.get(id);
-      if (gap !== undefined) {
-        gaps.delete(id);
-        if (next !== null) gaps.set(next, (gaps.get(next) ?? 0) + gap);
-      }
-      if (watermarkId === id) watermarkId = next;
+  // A delivery copy may be removed by ownership reconciliation, and a turn that
+  // finished is drawn as nothing (`drawsNoMarker`). Keep the paging boundary and
+  // the live line of either before the next drawn source event, never discard them.
+  const displayed = displayedRows === rows ? null : new Set(displayedRows.map(row => row.timeline_id));
+  let next: string | null = null;
+  // i walks rows from its last index down to 0.
+  const rowAt = (index: number): TimelineEntry => rows[index]!;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rowAt(i);
+    const id = row.timeline_id;
+    if ((displayed === null || displayed.has(id)) && !drawsNoMarker(row)) { next = id; continue; }
+    const gap = gaps.get(id);
+    if (gap !== undefined) {
+      gaps.delete(id);
+      if (next !== null) gaps.set(next, (gaps.get(next) ?? 0) + gap);
     }
+    if (watermarkId === id) watermarkId = next;
   }
   return { gaps, watermarkId, cutBefore: new Set([...gaps.keys(), ...(watermarkId === null ? [] : [watermarkId])]) };
 }

@@ -486,15 +486,22 @@ function thinkingSegment(
   };
 }
 
+/** A row the fold draws nothing for: a turn's end whose outcome is finished.
+ * Whoever anchors a line or a count on a row asks this first (`activityCuts`,
+ * the tail's arrivals), so nothing is anchored on a row that is never drawn. */
+export function drawsNoMarker(row: TimelineEntry): boolean {
+  return row.body.type === "notice" && row.body.notice.type === "turn_ended" &&
+    row.body.notice.outcome === "finished";
+}
+
 /** A notice row's hairline marker. A turn that finished draws none: its reply is
  * there, so the end says nothing more. The fold skips a null segment before it
  * cuts a run, so such a row adds nothing to a run and counts nothing; a cut its
  * caller places on the row (`cutBefore`) still closes the run there. A failed
  * end, a stopped end and an outcome this reader does not know are drawn as ever. */
 function markerSegment(row: TimelineEntry): Extract<Segment, { kind: "marker" }> | null {
-  if (row.body.type !== "notice") return null;
+  if (row.body.type !== "notice" || drawsNoMarker(row)) return null;
   const notice = row.body.notice;
-  if (notice.type === "turn_ended" && notice.outcome === "finished") return null;
   return {
     kind: "marker",
     key: row.timeline_id,
