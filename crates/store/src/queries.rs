@@ -1139,6 +1139,40 @@ pub fn timeline_page_visible(
     Ok(out)
 }
 
+/// One page of the rows in `[first, last]` (a turn's range, or one run's
+/// inside it), oldest first within the page: the newest `limit` of them below
+/// `before` when given. Pass the lowest ordinal already loaded as `before` to
+/// page backwards. Workflow runs hydrate, and `hide_pending` keeps a Pending
+/// child's profile out of them, as in [`timeline_page_visible`]; the caller
+/// still gates the session and bounds the range.
+pub fn timeline_range_visible(
+    conn: &Connection,
+    session_id: &str,
+    first: i64,
+    last: i64,
+    before: Option<i64>,
+    limit: i64,
+    hide_pending: bool,
+) -> Result<Vec<TimelineEntry>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT * FROM (
+           SELECT * FROM message
+           WHERE session_id = ?1 AND ordinal >= ?2 AND ordinal <= ?3 AND ordinal < ?4
+           ORDER BY ordinal DESC LIMIT ?5
+         ) ORDER BY ordinal ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![session_id, first, last, before.unwrap_or(i64::MAX), limit],
+        message_codec::decode_priced,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    hydrate_workflows(conn, session_id, &mut out, hide_pending)?;
+    Ok(out)
+}
+
 /// Complete shared-boundary history for one team member plus content-free
 /// runtime observations. Unlike the live tail this is deliberately unpaged:
 /// it selects only collaboration rows, never private worker prose/tools.
