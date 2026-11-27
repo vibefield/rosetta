@@ -109,10 +109,10 @@ extension ClientTests {
         #expect(try await reader.timeline("s1").entries.count == 2)
       }
       do {
-        _ = try await client().turns("s1")
+        _ = try await client().turns("s1", limit: 5)
         Issue.record("an older daemon answered a page of turns")
       } catch let error as TurnsUnsupportedError {
-        #expect(error.message.contains("wrong-route"), "\(error.message)")
+        #expect(error.message == "The daemon does not know /api/sessions/s1/turns: it predates reading sessions by turns.")
       }
     }
 
@@ -250,6 +250,23 @@ struct TurnsSubscriptionTests {
     socket.deliver(turnFrame(0))
     try await waitUntil("live again") { sub.status == .live }
     #expect(recorder.snapshots.count == 2)
+  }
+
+  @Test("a snapshot over held turns, with no resync between, says reset once before it")
+  func snapshotOverHeld() async throws {
+    let sockets = ScriptedSockets()
+    let (sub, recorder) = subscribed(sockets)
+    defer { sub.close() }
+    let socket = try #require(sockets.latest)
+    try await greetAndSnapshot(socket, sub)
+    #expect(recorder.resets == 0)
+    var moved = golden("turn_frames").arrayValue![0].objectValue!
+    moved["watermark"] = .string("3.9.121")
+    socket.deliver(text(.object(moved)))
+    try await waitUntil("the second snapshot") { recorder.snapshots.count == 2 }
+    #expect(recorder.resets == 1)
+    #expect(recorder.snapshots.last?.watermark == "3.9.121")
+    #expect(sub.status == .live)
   }
 
   @Test("a daemon without the turns view sends today's timeline: unsupported, said once, closed, never redialled")

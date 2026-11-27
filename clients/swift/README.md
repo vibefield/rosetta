@@ -46,7 +46,8 @@ half (`clients/ts/client.ts`), ported rule for rule.
   replaces what the consumer holds; a `turn_changed` (`onTurn`) replaces the held turn with its key, and a key newer
   than every held turn is appended. It reconnects, backs off and resumes from the stamp as `subscribeSession` does
   (a resume replays its changes unstamped, then `caught_up`); `onReset` says what is held is stale and a snapshot
-  follows, and the held turns stay shown until it comes. A daemon without the view answers the socket with today's
+  follows (at a `resync`, and once before a snapshot that replaces held turns), and the held turns stay shown until
+  it comes. A daemon without the view answers the socket with today's
   `timeline_snapshot`: `onUnsupported` is called once, and the subscription closes and never redials.
 - A row's stored members (`/api/assets/{name}`, which any live read grant opens: docs/AUTH.md §5.4). A consumer
   reads one out of a row's JSON with `AssetRef(_:)`.

@@ -295,7 +295,8 @@ extension RosettaClient {
     do {
       return try await get(path)
     } catch let refusal as RosettaError where TurnsUnsupportedError.says(refusal) {
-      throw TurnsUnsupportedError(message: "The daemon does not read a conversation by turns (\(refusal.message))")
+      let route = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+      throw TurnsUnsupportedError(message: "The daemon does not know \(route): it predates reading sessions by turns.")
     }
   }
 }

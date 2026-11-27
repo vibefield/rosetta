@@ -16,7 +16,8 @@ public struct TurnsSubscriptionHandlers {
   public var onSnapshot: (@MainActor ((turns: [ConversationTurn], watermark: String, moreBefore: Bool)) -> Void)?
   /// One turn, new or changed: it replaces the held turn with its key; a key newer than every held turn is appended.
   public var onTurn: (@MainActor (ConversationTurn) -> Void)?
-  /// What is held is stale and a snapshot follows: the held turns stay shown until it comes.
+  /// What is held is stale and a snapshot follows: the held turns stay shown until it comes. Said once per snapshot
+  /// that replaces held turns, before it.
   public var onReset: (@MainActor () -> Void)?
   public var onStatus: (@MainActor (SubscriptionStatus) -> Void)?
   public var onError: (@MainActor (ApiError) -> Void)?
@@ -149,6 +150,8 @@ public final class TurnsSubscription {
   private func handle(_ frame: ServerFrame) {
     switch frame {
     case .turnsSnapshot(let stamp, _, let turns, let watermark, let moreBefore, _):
+      // A snapshot over held turns (a changed watermark) is a reset, said once, as a resync's.
+      reset()
       self.stamp = stamp
       holding = true
       handlers.onSnapshot?((turns: turns, watermark: watermark, moreBefore: moreBefore))
