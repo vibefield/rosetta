@@ -336,7 +336,8 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
         const atEnd = element.scrollHeight - element.scrollTop - element.clientHeight <= 1;
         if (Math.abs(delta) <= 1 || (atEnd && delta > 0)) return true;
       }
-      return element.querySelector(`[data-key="${CSS.escape(key)}"]`) !== null;
+      // Never placed in time: a row merely mounted is not at the top.
+      return false;
     } finally {
       // The place the jump reached is the reader's from now on.
       jumping.current = false;

@@ -157,7 +157,8 @@ export interface ConversationViewProps<I extends ConversationHostItem = Conversa
 }
 
 /** What a host may ask of a mounted view. `jumpTo` answers true once the
- * turn's row is placed, false when it is not in the chain. */
+ * turn's row is placed, false when it is not in the chain or its row could not
+ * be placed (a row merely drawn is not placed). */
 export interface ConversationViewHandle {
   scrollToLatest(): void;
   jumpTo(target: { sessionId: string; turnKey: string } | { sessionId: string; ordinal: number }): Promise<boolean>;

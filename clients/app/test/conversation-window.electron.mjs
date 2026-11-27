@@ -10,7 +10,8 @@
 //   3. Bodies read in place of placeholders above the first visible row, and an older session's rows prepended
 //      above it, each move that row by at most 1 px. The older session is read only once the reader reaches the
 //      top, and its own turns are what land above that row.
-//   4. A jump to the chain's first turn, and one by an ordinal, place the turn's row at the top.
+//   4. A jump to the chain's first turn, and one by an ordinal, place the turn's row at the top. A jump whose row is
+//      mounted but cannot be placed (the scroller held where it stands) answers false.
 //   5. A narrower column measures every row again: no row overlaps the next.
 //   6. Every state draws its slot: reading, unavailable (unsupported, refused with the port's words), catching up
 //      (the chain's last session is not held), empty. Every open the view made is closed when it unmounts.
@@ -247,7 +248,32 @@ async function run() {
     const fortiethTop = await check(topOf, `t:c1:${first.fortieth}`);
     assert.ok(fortiethTop !== null && Math.abs(fortiethTop) <= 1, `the turn holding that ordinal at the top (${fortiethTop})`);
     assert.equal(await check(() => window.convFixture.handle.current.jumpTo({ sessionId: "elsewhere", ordinal: 1 })), false);
-    console.log("window: jumped to the chain's first turn and to a turn by its ordinal");
+    // A jump whose row cannot be placed answers false, though the row is mounted: the scroller is held where it
+    // stands (nothing it is told moves it), and the target is a turn in view below the top.
+    const unplaced = await check(async () => {
+      const scroller = document.querySelector(".tr-conv__scroll");
+      const box = scroller.getBoundingClientRect();
+      const target = [...document.querySelectorAll('[data-conv-row="turn"]')]
+        .map((element) => ({ key: element.dataset.key, top: element.getBoundingClientRect().top - box.top }))
+        .find((row) => row.top > 120 && row.top < scroller.clientHeight - 120);
+      if (target === undefined) return { error: "no turn in view below the top" };
+      const read = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop").get;
+      scroller.scrollTo = () => {};
+      Object.defineProperty(scroller, "scrollTop", { configurable: true, get() { return read.call(this); }, set() {} });
+      let answer;
+      try {
+        answer = await window.convFixture.handle.current.jumpTo({ sessionId: "c1", turnKey: target.key.slice("t:c1:".length) });
+      } finally {
+        delete scroller.scrollTo;
+        delete scroller.scrollTop;
+      }
+      const element = [...document.querySelectorAll('[data-conv-row="turn"]')].find((each) => each.dataset.key === target.key);
+      return { answer, mounted: element !== undefined, top: element === undefined ? null : element.getBoundingClientRect().top - box.top };
+    });
+    assert.equal(unplaced.error, undefined, unplaced.error);
+    assert.ok(unplaced.mounted && Math.abs(unplaced.top) > 1, `the row stayed mounted and away from the top (${JSON.stringify(unplaced)})`);
+    assert.equal(unplaced.answer, false, "a row that was not placed answers false");
+    console.log(`window: jumped to the chain's first turn and to a turn by its ordinal; a row held from the top answered false (${Math.round(unplaced.top)} px down)`);
 
     // 5. A narrower column re-measures every row.
     await check(() => { window.convFixture.setWidth(440); return true; });
