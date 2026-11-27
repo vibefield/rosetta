@@ -20,7 +20,9 @@
 //! The artifact library's revision: one partition's is read verbatim. Over
 //! several it is the sum of (each partition's revision + 1), so removing a
 //! store at revision 0 still moves it; a partition that has read none adds
-//! nothing.
+//! nothing. A pass announces the sum once when it moved, or when the
+//! partition announced its own (a lift of its barrier, at an unmoved
+//! revision).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -316,7 +318,10 @@ impl Merged {
     }
 
     /// One partition: its own announcement, verbatim. Several: the sum,
-    /// announced once when it moved, never when it stood still.
+    /// announced once when it moved or when the partition announced its
+    /// own. A partition announces an unmoved revision when lifting its
+    /// barrier shows publications without a revision step, so its readers
+    /// re-read; a pass that moved nothing and announced nothing is silent.
     fn fold_library(
         &mut self,
         partitions: &[Partition],
@@ -327,7 +332,7 @@ impl Merged {
         if partitions.len() == 1 {
             fold.events.extend(announced);
         } else if let Some(revision) = current
-            && current != self.library
+            && (current != self.library || announced.is_some())
         {
             fold.events.push(Mutation::ArtifactsChanged { revision });
         }
