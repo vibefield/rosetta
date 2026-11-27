@@ -32,7 +32,7 @@ use rosetta_core::{IngestOp, ids};
 use rosetta_pipeline::{
     CwdExclusions, EffectiveSelection, FilterSet, IngestOptions, Instrument, LiveOptions,
     LiveRunner, Metric, Selections, SessionFile, SourceFilters, discover, meta_ingest_into,
-    stream_backfill,
+    meta_ingest_inventory_into, stream_backfill,
 };
 use rosetta_store::{Store, queries};
 use serde_json::{Value, json};
@@ -365,6 +365,30 @@ impl World {
             &self.instrument,
         )
         .unwrap()
+    }
+
+    /// Take the inventory as a warm start does after its first tail, hand
+    /// it to the runner, and catch up.
+    fn inventory_and_catch_up(
+        &mut self,
+        runner: &mut LiveRunner<'_>,
+        census: &[ScannedFile],
+        opts: &IngestOptions,
+    ) {
+        let (meta, roster) = meta_ingest_inventory_into(
+            self.adapter,
+            &self.runtime,
+            &self.root,
+            &mut self.store,
+            census,
+            false,
+            opts,
+            &self.instrument,
+            runner.ledger_mut(),
+        )
+        .unwrap();
+        runner.take_inventory(roster, meta.admission_sources);
+        runner.catch_up(&mut self.store, &self.instrument).unwrap();
     }
 
     fn natives(&self) -> BTreeSet<String> {
@@ -818,4 +842,135 @@ fn no_selections_and_a_plain_selection_run_live_the_same() {
     assert_eq!(entries, scan_ledger(&plain.ledger_dir).unwrap().entries);
     assert_eq!(none.projection(), plain.projection());
     assert!(none.projection().contains("fresh says 1"));
+}
+
+/// A warm start's first tail reads only the sessions the selection keeps and
+/// a pass would open: one taken in by its id, and one taken in by a folder
+/// the agent names. One the source does not take in is read by nobody,
+/// before or after the inventory.
+#[test]
+fn the_first_tail_reads_only_what_a_pass_would_open() {
+    let mut w = World::new();
+    let keep = w.session("keep", "/w/a");
+    let other = w.session("other", "/w/b");
+    let near = w.session("near", "/w/c");
+    w.import();
+    for (path, native) in [(&keep, "keep"), (&other, "other"), (&near, "near")] {
+        w.append(path, native, 2);
+    }
+    let untouched = w.checkpoint(&other);
+    let census = w.census();
+    let opts = w.options(taking_in(&["/w/c"], &["keep"]));
+    let mut runner = w.known_runner(
+        &[&keep, &other, &near],
+        &census,
+        opts.clone(),
+        ScriptedEvents::default(),
+    );
+    w.lock(&other);
+    runner.catch_up(&mut w.store, &w.instrument).unwrap();
+
+    assert_eq!(w.messages("keep"), ["keep-1", "keep-2"]);
+    assert_eq!(w.messages("near"), ["near-1", "near-2"]);
+    assert_eq!(w.messages("other"), ["other-1"]);
+    assert_eq!(w.checkpoint(&other), untouched, "nothing of it was read");
+
+    w.inventory_and_catch_up(&mut runner, &census, &opts);
+    assert_eq!(w.messages("other"), ["other-1"]);
+    assert_eq!(w.checkpoint(&other), untouched);
+    w.unlock(&other);
+}
+
+/// The agent that cannot say which folder a path is in.
+static UNFOLDERED: Named = Named { folders: false };
+
+/// A session the selection keeps but a pass does not open (its project
+/// clause cannot be applied, and its id is not named) is not tailed early,
+/// and is read no further after the inventory: the store keeps what it held.
+#[test]
+fn a_session_whose_project_clause_is_skipped_is_not_tailed_early() {
+    let mut w = World::of(&UNFOLDERED);
+    let keep = w.session("keep", "/w/a");
+    let near = w.session("near", "/w/c");
+    w.import();
+    w.append(&keep, "keep", 2);
+    w.append(&near, "near", 2);
+    let census = w.census();
+    let opts = w.options(taking_in(&["/w/c"], &["keep"]));
+    let mut runner = w.known_runner(
+        &[&keep, &near],
+        &census,
+        opts.clone(),
+        ScriptedEvents::default(),
+    );
+    w.lock(&near);
+    runner.catch_up(&mut w.store, &w.instrument).unwrap();
+    assert_eq!(w.messages("keep"), ["keep-1", "keep-2"]);
+    assert_eq!(w.messages("near"), ["near-1"]);
+
+    w.inventory_and_catch_up(&mut runner, &census, &opts);
+    w.unlock(&near);
+    assert_eq!(w.messages("near"), ["near-1"]);
+    assert_eq!(w.natives(), natives(&["keep", "near"]));
+}
+
+/// A known child is not tailed early under a selection: whether its root is
+/// taken in is not in its row. The inventory reads it with its root.
+#[test]
+fn a_known_child_waits_for_the_inventory_under_a_selection() {
+    let mut w = World::new();
+    let keep = w.session("keep", "/w/a");
+    let kid = w.child("kid", "keep", "/w/a");
+    w.import();
+    w.append(&keep, "keep", 2);
+    w.append(&kid, "kid", 2);
+    let census = w.census();
+    let opts = w.options(taking_in(&[], &["keep"]));
+    let mut runner = w.known_runner(
+        &[&keep, &kid],
+        &census,
+        opts.clone(),
+        ScriptedEvents::default(),
+    );
+    w.lock(&kid);
+    runner.catch_up(&mut w.store, &w.instrument).unwrap();
+    w.unlock(&kid);
+    assert_eq!(w.messages("keep"), ["keep-1", "keep-2"]);
+    assert_eq!(w.messages("kid"), ["kid-1"]);
+
+    w.inventory_and_catch_up(&mut runner, &census, &opts);
+    assert_eq!(w.messages("kid"), ["kid-1", "kid-2"]);
+}
+
+/// The first tail of a runtime the record does not name reads nothing, and
+/// one read whole leaves out what the source leaves out.
+#[test]
+fn the_first_tail_reads_nothing_unselected() {
+    for whole in [false, true] {
+        let mut w = World::new();
+        let keep = w.session("keep", "/w/a");
+        let other = w.session("other", "/w/b");
+        w.import();
+        w.append(&keep, "keep", 2);
+        w.append(&other, "other", 2);
+        let census = w.census();
+        let opts = if whole {
+            w.options(source(None, filter(&[], &["other"])))
+        } else {
+            let mut opts = w.options(taking_in(&[], &["keep"]));
+            opts.selections = Some(Arc::new(Selections::default()));
+            opts
+        };
+        let mut runner = w.known_runner(&[&keep, &other], &census, opts, ScriptedEvents::default());
+        w.lock(&other);
+        runner.catch_up(&mut w.store, &w.instrument).unwrap();
+        w.unlock(&other);
+        assert_eq!(w.messages("other"), ["other-1"], "whole: {whole}");
+        let kept: &[&str] = if whole {
+            &["keep-1", "keep-2"]
+        } else {
+            &["keep-1"]
+        };
+        assert_eq!(w.messages("keep"), kept, "whole: {whole}");
+    }
 }

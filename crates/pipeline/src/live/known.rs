@@ -13,7 +13,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 
-use rosetta_adapter_support::{AgentAdapter, FileDiscipline, FileFormat, StreamDriver, StreamSpec};
+use rosetta_adapter_support::{
+    AgentAdapter, FileDiscipline, FileFormat, ProjectTakeIn, StreamDriver, StreamSpec,
+};
 use rosetta_capture::ScannedFile;
 use rosetta_core::rows::StreamState;
 use rosetta_store::Store;
@@ -23,13 +25,14 @@ use super::{LiveRunner, PollEvidence};
 use crate::checkpoint::PipeCheckpoint;
 use crate::instrument::{Instrument, Metric};
 use crate::meta::SessionFile;
-use crate::{IngestOptions, PipelineError};
+use crate::{CwdExclusions, IngestOptions, PipelineError, SelectionFor, TakeIn};
 
 /// The roster of the sources this runner may tail before its inventory, and
 /// the poll evidence of the committed checkpoint of every source `known`
 /// holds, each decoded once here.
 pub(super) fn roster(
     adapter: &dyn AgentAdapter,
+    runtime_id: &str,
     known: &[KnownSource],
     census: &[ScannedFile],
     opts: &IngestOptions,
@@ -45,6 +48,11 @@ pub(super) fn roster(
             .or_default() += 1;
     }
     let normalizer_version = adapter.normalizer_version();
+    let policy = Policy {
+        empty: opts.folder_policy_is_empty(runtime_id),
+        exclude_cwds: &opts.exclude_cwds,
+        selection: opts.selection(runtime_id),
+    };
     let mut evidence = HashMap::with_capacity(known.len());
     let mut files = Vec::new();
     for source in known {
@@ -58,7 +66,7 @@ pub(super) fn roster(
             &census,
             sole_source,
             committed.normalizer_version == Some(normalizer_version),
-            opts,
+            &policy,
         ) {
             files.push(file);
         }
@@ -66,6 +74,16 @@ pub(super) fn roster(
     // Newest first, as the inventory hands its roster over.
     files.sort_by_key(|file| Reverse(file.modified_ms));
     Ok((files, evidence))
+}
+
+/// What, beside the source itself, decides whether the first tail reads it:
+/// the runtime's folder policy and its selection.
+struct Policy<'a> {
+    /// No folder or session policy applies to the runtime: every known
+    /// session may be read early, as before selections existed.
+    empty: bool,
+    exclude_cwds: &'a CwdExclusions,
+    selection: SelectionFor,
 }
 
 /// The stream of a census file the first tail may read: a transcript read by
@@ -96,7 +114,7 @@ fn early_source(
     census: &HashMap<&str, &ScannedFile>,
     sole_source: bool,
     current_normalizer: bool,
-    opts: &IngestOptions,
+    policy: &Policy<'_>,
 ) -> Option<SessionFile> {
     // A session nothing has read is a first reading's. One still streaming
     // settles its readiness across all its sources, and one of them may be
@@ -111,16 +129,17 @@ fn early_source(
     if !current_normalizer {
         return None;
     }
-    // Folder policy, by its own rule on the recorded working folder. A child
-    // is also left out when an ancestor's folder is, which this row cannot
-    // say, so under a policy only a session with no parent is tailed early.
-    let policy = &opts.exclude_cwds;
-    if !policy.is_empty()
+    // Folder policy and selection, each by its own rule on what the store
+    // recorded. A child is also left out when an ancestor's folder is, or
+    // when its root is not selected, which this row cannot say, so under
+    // either only a session with no parent is tailed early.
+    if !policy.empty
         && (source.parent_session_id.is_some()
             || source
                 .cwd
                 .as_deref()
-                .is_some_and(|cwd| policy.excludes(cwd)))
+                .is_some_and(|cwd| policy.exclude_cwds.excludes(cwd))
+            || !selected(adapter, source, &policy.selection))
     {
         return None;
     }
@@ -149,6 +168,54 @@ fn early_source(
         cut_len: None,
         cut_modified_ms: None,
     })
+}
+
+/// Whether a selection lets the first tail read `source`, a session with no
+/// parent, judged on what the store recorded and on the source's name:
+/// nothing is opened to decide.
+///
+/// The selection must select the session (on its native id and the working
+/// folder the store recorded). A selection that opens only chosen sessions
+/// keeps a session it selects and does not open as it is, and reads it no
+/// further, so under one the source must also be what a pass would open: its
+/// name gives this session, and the session is taken in by its id, or by its
+/// folder where the agent names folders and the folder is not one the source
+/// leaves out. A runtime with no selection tails nothing early.
+fn selected(adapter: &dyn AgentAdapter, source: &KnownSource, selection: &SelectionFor) -> bool {
+    let native = source.native_session_id.as_str();
+    let cwd = source.cwd.as_deref();
+    match selection {
+        SelectionFor::Plain => true,
+        SelectionFor::Nothing => false,
+        SelectionFor::Whole(sel) => sel.selects(native, cwd),
+        SelectionFor::Selected(sel) => {
+            sel.selects(native, cwd)
+                && sel
+                    .take_in()
+                    .is_some_and(|take_in| opened_by_pick(adapter, source, &take_in))
+        }
+    }
+}
+
+/// Whether a pass over `take_in` would open `source`'s file, by its name and
+/// the folder the store recorded. A pass opens only what a name picks, and a
+/// name that says nothing, says another session, or waits for a database to
+/// confirm it opens nothing here.
+fn opened_by_pick(adapter: &dyn AgentAdapter, source: &KnownSource, take_in: &TakeIn) -> bool {
+    let native = source.native_session_id.as_str();
+    let named = adapter.named_path(&source.path).is_some_and(|name| {
+        !name.confirm
+            && name.owner == native
+            && name.session.as_deref().is_none_or(|id| id == native)
+    });
+    if !named {
+        return false;
+    }
+    take_in.sessions.contains(native)
+        || (adapter.project_take_in() != ProjectTakeIn::None
+            && source.cwd.as_deref().is_some_and(|cwd| {
+                take_in.projects.excludes(cwd) && !take_in.excluded_projects.excludes(cwd)
+            }))
 }
 
 impl LiveRunner<'_> {

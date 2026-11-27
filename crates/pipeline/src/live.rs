@@ -194,9 +194,11 @@ impl<'a> LiveRunner<'a> {
     /// what to tail. A source is kept only when the census names its file,
     /// its stream is a plain transcript read by lines, its session is read
     /// whole (indexed) and has no other source among `known`, its checkpoint
-    /// was written by this normalizer, and the folder policy keeps its
-    /// session; a kept source is streamed only when it projected a row, whose
-    /// writer version stands in for the one a skim reads from the file's head.
+    /// was written by this normalizer, and the folder policy and the
+    /// runtime's selection keep its session (under a selection that opens
+    /// only chosen sessions, it must also be one a pass would open); a kept
+    /// source is streamed only when it projected a row, whose writer version
+    /// stands in for the one a skim reads from the file's head.
     /// Every other source waits for the inventory's roster, which
     /// [`LiveRunner::take_inventory`] hands over. Every checkpoint read is
     /// kept as poll evidence, so no catch-up of this runner reads a cursor
@@ -219,7 +221,7 @@ impl<'a> LiveRunner<'a> {
         instrument: &Instrument,
     ) -> Result<Self, PipelineError> {
         let (files, evidence) = instrument.time(Metric::LivePollCheckpointNanos, || {
-            known::roster(adapter, &known, census, &opts)
+            known::roster(adapter, &runtime.id, &known, census, &opts)
         })?;
         let mut runner =
             Self::resume_from_roster(adapter, runtime, root, events, files, opts, live, ledger)
