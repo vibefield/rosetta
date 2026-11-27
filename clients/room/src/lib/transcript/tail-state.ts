@@ -1,3 +1,6 @@
+import type { TimelineEntry } from "@vibefield/rosetta-protocol";
+import { drawsNoMarker } from "./turns";
+
 /** Ordinals belong to sessions, not the merged team chronology. New sources
  * start with a baseline; history, patches and replay cannot inflate the count. */
 export interface TailRow {
@@ -29,6 +32,12 @@ export class TailArrivals {
   reset(): void {
     this.maxima.clear();
   }
+}
+
+/** The arrivals the reader is told of ("N new messages"): rows the document
+ * shows, less a turn that finished, which it draws as nothing. */
+export function countedArrivals<T extends TimelineEntry>(fresh: readonly T[], displayed: ReadonlySet<string>): T[] {
+  return fresh.filter(row => displayed.has(row.timeline_id) && !drawsNoMarker(row));
 }
 
 /** Time-based easing stays equally smooth on 60 Hz and 120 Hz displays.

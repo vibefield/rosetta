@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { TimelineEntry } from "@vibefield/rosetta-protocol";
 import { REDUCED_MOTION_QUERY, SETTLE_EASING } from "../motion";
-import { TailArrivals } from "./tail-state";
+import { TailArrivals, countedArrivals } from "./tail-state";
 import { TailScroll } from "./tail-scroll";
 import type { TailState } from "./tail-scroll";
 
@@ -67,7 +67,7 @@ export function useTranscriptTail(
         return;
       }
       const displayed = new Set(next.rows.map(row => row.timeline_id));
-      const fresh = arrivals.update(next.observedRows ?? next.rows).filter(row => displayed.has(row.timeline_id));
+      const fresh = countedArrivals(arrivals.update(next.observedRows ?? next.rows), displayed);
       for (const id of next.readySessionIds) arrivals.prime(id);
       scroll.update(true, fresh.length, openingRef.current);
       if (openingRef.current || fresh.length === 0 || preference.matches) return;
