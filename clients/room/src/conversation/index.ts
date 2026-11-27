@@ -5,6 +5,14 @@
 // of the room's file viewer, charts, worktree, git or search, and no mille or
 // Radix package, so a host can load it apart from the room. Its stylesheet is
 // `@vibefield/rosetta-room/styles/conversation.css`.
+//
+// Two of its parts are for a host's own drawing beside the view's. The
+// `runLead` slot draws a host's node before a run line's words, inside the
+// line, in a span of its own that assistive tech skips; the gap after it is the
+// sheet's (`--tr-conv-run-lead-gap`, 6px by default). `ConversationProse` is the
+// component the view draws every reply's words with: a host draws a reply still
+// being written with it in the `tail`, passing the view's `links`, so nothing
+// changes look when the reply lands.
 export { ConversationView } from "./ConversationView";
 export { conversationLeads, conversationRowsOf, estimateRowHeight, knownParts, turnStateOf } from "./model";
 export type { ConversationRowRef, ConversationRowSides, ConversationRowsInput, ConversationSide } from "./model";
