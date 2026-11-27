@@ -2232,3 +2232,122 @@ fn a_held_transcript_the_pass_did_not_pick_is_not_taken_up_from_its_cursor() {
     assert_eq!(report.files_skimmed, 1);
     assert!(!run.ledger_text().contains("held grows"));
 }
+
+/// The Codex runtime the rollout cases below read.
+fn codex_runtime() -> RuntimeRow {
+    RuntimeRow {
+        id: ids::runtime_id("codex", "~/.codex"),
+        kind: "codex".into(),
+        data_root: "~/.codex".into(),
+        enabled: true,
+        account: None,
+        config: None,
+        skills: None,
+        versions_seen: None,
+        discovered_at: 0,
+        label: None,
+        provenance: Default::default(),
+    }
+}
+
+/// A session's message texts, in order.
+fn texts_of(run: &Run, session_id: &str) -> Vec<String> {
+    run.store
+        .conn()
+        .prepare("SELECT content FROM message WHERE session_id = ?1 ORDER BY ordinal")
+        .unwrap()
+        .query_map([session_id], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn a_refused_rollout_lends_its_location_to_no_other_source() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".codex");
+    let runtime = codex_runtime();
+    let rollout = |name: &str, thread: &str, text: &str| {
+        let relative = format!("sessions/2026/11/01/rollout-2026-11-01T12-00-00-{name}.jsonl");
+        let path = root.join(&relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            [rollout_header(thread, None), rollout_message(1, text)].concat(),
+        )
+        .unwrap();
+        relative
+    };
+    let keep = rollout("keep", "keep", "keep own");
+    let other = rollout("other", "other", "other own");
+    // Two rollouts whose content is not the thread their name gives, each
+    // read right after a chosen session's own rollout: one holds `keep`'s
+    // thread, the other a thread nobody chose.
+    rollout("kstray", "keep", "first stray body");
+    rollout("stray", "third", "second stray body");
+    let adapter = NamedRollouts { source_ids: true };
+    let selections: Selections = [(
+        runtime.id.clone(),
+        Arc::new(taking_in(&[], &["keep", "other", "kstray", "stray"])),
+    )]
+    .into_iter()
+    .collect();
+    let opts = IngestOptions {
+        audit_files_per_run: 0,
+        selections: Some(Arc::new(selections)),
+        ..IngestOptions::default()
+    };
+    let mut run = Run::new();
+    let (report, files) = meta_ingest_into(
+        &adapter,
+        &runtime,
+        &root,
+        &mut run.store,
+        &opts,
+        &run.instrument,
+        Some(&mut run.ledger),
+    )
+    .unwrap();
+    stream_backfill_into(
+        &adapter,
+        &runtime,
+        &root,
+        &mut run.store,
+        &files,
+        &opts,
+        &run.instrument,
+        Some(&mut run.ledger),
+    )
+    .unwrap();
+    run.ledger.flush().unwrap();
+
+    // Each chosen session is read from its own rollout, and holds its own
+    // words alone.
+    assert_eq!(
+        texts_of(&run, &ids::session_id(&runtime.id, "keep")),
+        ["keep own"]
+    );
+    assert_eq!(
+        texts_of(&run, &ids::session_id(&runtime.id, "other")),
+        ["other own"]
+    );
+    for file in &files {
+        let input = format!("{:?}", file.input);
+        assert!(
+            input.contains(&format!("-{}.jsonl", file.native_session_id)),
+            "{} reads {input}",
+            file.native_session_id
+        );
+    }
+    // Both strays are refused, and nothing of them is kept.
+    assert_eq!(report.files_mismatched, 2);
+    assert_eq!(
+        paths(&files),
+        BTreeSet::from([keep.as_str(), other.as_str()])
+    );
+    let text = run.ledger_text();
+    assert!(!text.contains("first stray body") && !text.contains("second stray body"));
+    assert!(!text.contains("-kstray.jsonl") && !text.contains("-stray.jsonl"));
+    assert_eq!(selected(&report), ["keep", "other"]);
+    assert_eq!(run.natives(), natives(&["keep", "other"]));
+}

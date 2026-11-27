@@ -1178,6 +1178,9 @@ fn admit_skim(
     let relative_path = location
         .as_ref()
         .map_or(relative_path, |l| l.logical_path.clone());
+    // A refused transcript admits no source; its location then belongs to
+    // no source of this pass, least of all the one admitted before it.
+    let admitted_before = output.files.len();
     admit_identified(
         runtime,
         output,
@@ -1196,6 +1199,7 @@ fn admit_skim(
         instrument,
     );
     if let Some(location) = location
+        && output.files.len() > admitted_before
         && let Some(file) = output.files.last_mut()
     {
         file.input = Some(location.source);
