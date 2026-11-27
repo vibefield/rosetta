@@ -197,7 +197,15 @@ public enum ServerFrame: Sendable, Hashable {
   case mutation(stamp: Stamp?, mutation: Mutation)
   case resync
   case error(ApiError)
-  /// A frame of another subscription (collaboration, meta), or of a newer daemon: kept by its tag.
+  /// The turns view's window (`/ws/sessions/{id}?view=turns`): the session's newest turns, oldest first, at a stamp.
+  /// A changed watermark arrives as one, and one follows every resync.
+  case turnsSnapshot(
+    stamp: Stamp, sessionId: String, turns: [ConversationTurn], watermark: String, moreBefore: Bool, withheld: Bool)
+  /// One turn read again after a committed change: it replaces the held turn with its key, and a key newer than every
+  /// held turn is appended. A resume replays with no stamp, then `caughtUp`.
+  case turnChanged(stamp: Stamp?, turn: ConversationTurn)
+  /// A frame of another subscription (collaboration, meta), or of a newer daemon: kept by its tag. A build before the
+  /// turns view reads its two frames as this.
   case other(frame: String)
 }
 
@@ -205,6 +213,7 @@ extension ServerFrame: Decodable {
   private enum Key: String, CodingKey {
     case frame, protocolVersion = "protocol_version", stamp, entries, timelineMeta = "timeline_meta", cursor
     case watermark, mutation, error
+    case sessionId = "session_id", turns, moreBefore = "more_before", withheld, turn
   }
 
   public init(from decoder: any Decoder) throws {
@@ -236,6 +245,18 @@ extension ServerFrame: Decodable {
       self = .resync
     case "error":
       self = .error(try container.decode(ApiError.self, forKey: .error))
+    case "turns_snapshot":
+      self = .turnsSnapshot(
+        stamp: try container.decode(Stamp.self, forKey: .stamp),
+        sessionId: try container.decode(String.self, forKey: .sessionId),
+        turns: try container.decode([ConversationTurn].self, forKey: .turns),
+        watermark: try container.decode(String.self, forKey: .watermark),
+        moreBefore: try container.decode(Bool.self, forKey: .moreBefore),
+        withheld: try container.decode(Bool.self, forKey: .withheld))
+    case "turn_changed":
+      self = .turnChanged(
+        stamp: try container.decodeIfPresent(Stamp.self, forKey: .stamp),
+        turn: try container.decode(ConversationTurn.self, forKey: .turn))
     default:
       self = .other(frame: frame)
     }

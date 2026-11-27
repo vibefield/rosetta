@@ -1,8 +1,8 @@
 # RosettaClient (Swift)
 
 The Swift client of the daemon API, for a reader that is not a browser or Node: a phone reading one session's
-recorded history and its live tail. It is the TypeScript client's session half (`clients/ts/client.ts`), ported rule
-for rule.
+recorded history, by rows or by turns, its live tail and its stored members. It is the TypeScript client's session
+half (`clients/ts/client.ts`), ported rule for rule.
 
 ## Package shape
 
@@ -24,6 +24,30 @@ for rule.
   - `resync` barriers;
   - a reconnect on the backoff (500 ms doubling to 10 s) that resumes from the stamp;
   - `fetchPage`, `reveal` and `loadEntry`, under the subscription's generation.
+- A session read by turns (a turn runs from a prompt to the row before the next one), on three more routes a grant
+  for that session opens:
+  - `turns(_:limit:before:since:watermark:)` is a `TurnPage`: the newest turns, oldest first, with `moreBefore` and
+    `withheld`. The next older page passes `before: turns[0].firstOrdinal` with the same `watermark`; a watermark the
+    session no longer has is `RosettaError.cursorExpired`.
+  - `turnOutline(_:)` is a `TurnOutline`: every turn of the session as a `TurnMark` (its range, times, preview,
+    state and media count). A turn's place in it is the reader's to count.
+  - `turnRows(_:key:first:last:limit:cursor:)` is one turn's rows as a `TimelinePage`; `first` and `last` narrow it
+    to one run's ordinals.
+  - A `ConversationTurn` reads its key, session, ordinals, prompt, parts and outcome, and keeps the whole turn as
+    sent in `json`: its counts (`tools`, `mcp` by server, `kinds`, `thoughts`, `failed`, `running`), its times and
+    every field a newer daemon adds. A part is a `reply`, a `request` or a `compaction` (its row, whole), a `run` (its
+    figures, as JSON), or `.other(kind:)` for a kind this build does not name. A `TurnState` this build does not
+    name is `.other`.
+  - A daemon without the turn read (a release before it) answers a grant on a turn route as `wrong-route`, and the
+    bearer with a 404 that names no error code. Each read then throws `TurnsUnsupportedError`. A 404 that names
+    `not_found` is a missing session or turn, and stays the daemon's refusal.
+- `subscribeTurns(_:limit:handlers:)`, the live turns: the session socket's turns view
+  (`/ws/sessions/{id}?view=turns&limit=N`). A `turns_snapshot` (the newest turns at a stamp, said by `onSnapshot`)
+  replaces what the consumer holds; a `turn_changed` (`onTurn`) replaces the held turn with its key, and a key newer
+  than every held turn is appended. It reconnects, backs off and resumes from the stamp as `subscribeSession` does
+  (a resume replays its changes unstamped, then `caught_up`); `onReset` says what is held is stale and a snapshot
+  follows, and the held turns stay shown until it comes. A daemon without the view answers the socket with today's
+  `timeline_snapshot`: `onUnsupported` is called once, and the subscription closes and never redials.
 - A row's stored members (`/api/assets/{name}`, which any live read grant opens: docs/AUTH.md §5.4). A consumer
   reads one out of a row's JSON with `AssetRef(_:)`.
   - `imageAssetURL(_:variant:)` is the TypeScript client's `imageAssetUrl`, rule for rule. A WebP bundle is asked at
@@ -76,20 +100,26 @@ for rule.
 
 The types are hand-written over `crates/protocol`.
 - They are strict where the subscribe protocol keys: a row's `timeline_id`, `session_id` and `ordinal`, a stamp, a
-  frame's and a mutation's tag.
-- They are whole JSON everywhere else. A row's body, usage, tool and every field a newer daemon adds pass through as
-  sent.
+  frame's and a mutation's tag, and a turn's key, session, ordinals and state.
+- They are whole JSON everywhere else. A row's body, usage, tool, a turn's counts and a run's figures, and every
+  field a newer daemon adds pass through as sent. A turn state or a part kind this build does not name is `.other`.
 - No agent data is parsed here (iron rule 6): rows are the daemon's projection, and the consumer reads them.
 
 They are held to the Rust types by the crate's own wire golden, `crates/protocol/tests/golden/wire.json`, which
-`WireGoldenTests` reads. Every frame, mutation, page and row the golden pins must decode here, a row must re-encode to
-the object the daemon sent, and `Rosetta.protocolVersion` must be the crate's `PROTOCOL_VERSION`. A wire change that
-refreshes the golden therefore reaches this client's tests in the same commit.
+`WireGoldenTests` reads. Every frame, mutation, page and row the golden pins must decode here (the turn read's
+`turn_page`, `turn_outline` and `turn_frames` among them), a row must re-encode to the object the daemon sent, and
+`Rosetta.protocolVersion` must be the crate's `PROTOCOL_VERSION`. A wire change that refreshes the golden therefore
+reaches this client's tests in the same commit. The session socket's `frames` stay ten: the turns view's two frames
+are pinned under their own key, and a build before them reads them as `.other`.
 
 ## Where it differs from the TypeScript client
 
-- It covers the session subscription alone. The meta and collaboration subscriptions, search and the ingestion
-  controls are not ported, and their frames and mutations decode as `.other`.
+- It covers the session subscription and its turns view alone. The meta and collaboration subscriptions, search and
+  the ingestion controls are not ported, and their frames and mutations decode as `.other`.
+- Its turns subscription reads no outline (the TypeScript client's `outline` option): a consumer that wants one asks
+  `turnOutline(_:)`. So a daemon without the turn read reaches it only as the socket's `timeline_snapshot`, said by
+  `onUnsupported`; the REST reads throw `TurnsUnsupportedError`, a type of its own rather than a new `RosettaError`
+  case, so a consumer's exhaustive switch over `RosettaError` still compiles.
 - It says `syncing` at the daemon's hello. A URLSession WebSocket reports no open without a delegate, and the hello
   is the first thing an open socket hears.
 - Its state is the main actor's, as the TypeScript client's is its one thread's, and its handlers are called there.
