@@ -2142,7 +2142,7 @@ fn case_16_a_base_transcript_outside_the_pick_is_found_by_name_and_read_to_its_f
     // `child` continues `base` after its first message. Nobody takes `base`
     // in: its second message is past the cut, and no part of `child`.
     let first_cut = (rollout_header("base", None).len() + rollout_message(1, "first").len()) as u64;
-    rollout(
+    let base = rollout(
         "base",
         &[
             rollout_header("base", None),
@@ -2243,6 +2243,25 @@ fn case_16_a_base_transcript_outside_the_pick_is_found_by_name_and_read_to_its_f
     assert_eq!(run.natives(), natives(&["child"]));
     assert_eq!(report.files_skimmed, 1);
     assert!(!run.ledger_text().contains("first"));
+
+    // A base found by its name that cannot be opened ends the walk there,
+    // as a missing one does: the picked session is admitted with its history
+    // incomplete, and the pass goes on.
+    let locked = Locked::new(&root, &[&base]);
+    let (run, report, files) = read(&NamedRollouts {
+        source_ids: true,
+        headers_named: true,
+    });
+    if locked.enforced {
+        assert!(texts(&run).is_empty());
+        assert!(!indexed(&run));
+        assert!(!run.ledger_text().contains("first"));
+    }
+    drop(locked);
+    assert_eq!(run.natives(), natives(&["child"]));
+    assert_eq!(files.len(), 1);
+    assert_eq!(report.files_skimmed, 1);
+    assert_eq!(selected(&report), ["child"]);
 }
 
 #[test]

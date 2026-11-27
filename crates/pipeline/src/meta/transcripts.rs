@@ -288,9 +288,9 @@ pub(super) fn resolve(
 ///
 /// From each planned transcript the walk follows at most [`MAX_BASE_LINKS`]
 /// links, as a composed view does. It ends at a base no name gives, at a
-/// source id two files' names give, at a header that cannot be read, and at
-/// one that names another source than its name: such a view stays
-/// incomplete, as one whose base is missing does.
+/// source id two files' names give, at a base that cannot be opened or whose
+/// header cannot be read, and at one that names another source than its
+/// name: such a view stays incomplete, as one whose base is missing does.
 fn find_bases(
     adapter: &dyn AgentAdapter,
     runtime: &RuntimeRow,
@@ -343,7 +343,7 @@ fn find_bases(
                 let Some(Some(file)) = by_name.get(&base) else {
                     break;
                 };
-                let Some(node) = base_node(adapter, runtime, root, file)? else {
+                let Some(node) = base_node(adapter, runtime, root, file) else {
                     break;
                 };
                 if node.header.source_id != base {
@@ -358,35 +358,35 @@ fn find_bases(
 }
 
 /// One base transcript, from its first record alone. `None` when the name
-/// is not a transcript's, or the first record cannot be read or names no
-/// header.
+/// is not a transcript's, or the first record cannot be opened, cannot be
+/// read or names no header.
+///
+/// Nobody picked the base, so it does not decide whether the transcripts
+/// that were picked are read: a base that cannot be opened or read (no
+/// permission, a failing disk) ends the walk there, as a missing one does.
+/// The caller honours a stop before each base.
 fn base_node(
     adapter: &dyn AgentAdapter,
     runtime: &RuntimeRow,
     root: &Path,
     file: &rosetta_capture::ScannedFile,
-) -> Result<Option<Node>, PipelineError> {
-    let Some(location) = adapter.transcript_location(&file.relative_path) else {
-        return Ok(None);
-    };
-    let head = match location
+) -> Option<Node> {
+    let location = adapter.transcript_location(&file.relative_path)?;
+    let Ok(Some(head)) = location
         .source
         .head(root, crate::MAX_PROJECTED_RECORD_BYTES)
-    {
-        Ok(Some(head)) => head,
-        Ok(None) => return Ok(None),
-        Err(error) if error.incomplete_input() => return Ok(None),
-        Err(error) => return Err(error.into()),
+    else {
+        return None;
     };
     let Ok(Some(header)) = adapter.transcript_header(&location.logical_path, &head.bytes) else {
-        return Ok(None);
+        return None;
     };
     let stream_id = adapter
         .layout()
         .matching_stream(&location.logical_path)
         .map(|stream| stream.id.clone())
         .unwrap_or_default();
-    Ok(Some(Node {
+    Some(Node {
         file: SessionFile {
             input: Some(location.source),
             ledger_only: false,
@@ -408,7 +408,7 @@ fn base_node(
         header_len: head.bytes.len() as u64,
         header_hash: *blake3::hash(&head.bytes).as_bytes(),
         header,
-    }))
+    })
 }
 
 fn segment(node: &Node, start: u64, end: Option<u64>) -> InputSegment {
