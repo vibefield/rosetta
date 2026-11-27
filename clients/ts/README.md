@@ -68,6 +68,26 @@ the daemon selects `rosetta`. A 401 throws `UnauthorizedError`, whose
 re-checked, so a subscription outlives its grant's expiry until it
 reconnects.
 
+## Turns
+
+`turns`, `turnOutline` and `turnRows` read a session by turns: a page of the
+newest turns before a prompt ordinal, bound to the first page's `watermark`
+(a session read again since throws `CursorExpiredError`); every turn as a
+mark, which lays out a conversation of any length in one read; and one turn's
+rows, or one run's by its ordinals, to open what a turn's digest summarizes.
+`subscribeTurns` opens the session socket's turns view: `onSnapshot` with the
+newest `limit` turns (20 unless asked), then `onTurn` with each turn that
+changed or arrived, replaced by its `key`. A reset (`onReset`) keeps the held
+turns until the next snapshot replaces them. With `outline: true` every
+snapshot reads the outline first and hands it over with the turns, and a turn
+that arrives grows the subscription's `outline()` by its mark. A daemon that
+predates turn reads answers a turn route as a route it does not know (a 401
+`wrong-route` to a grant, a 404 with no error code to the bearer) and a turns
+socket with a timeline snapshot. The reads then throw a
+`TurnsUnsupportedError` (its `name` says so), and the subscription hands one
+to `onError` and closes for good. A 404 `not_found` is a session or turn the
+daemon does not hold.
+
 `npm ci` at the repository root installs the workspaces. `npm test` in this
 directory builds the SDK and runs `test/*.test.mjs` against its emitted JavaScript;
 the grant tests read the shared vectors in
