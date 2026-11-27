@@ -43,6 +43,7 @@ export interface ConversationTurnSlots {
   readonly renderAfterTurn: ((turn: ConversationTurnFacts) => ReactNode) | undefined;
   readonly agentLead: ReactNode | undefined;
   readonly runWords: (run: TurnRun) => string | null;
+  readonly runLead: ((run: TurnRun) => ReactNode) | undefined;
   readonly runRowWords: (row: TimelineEntry) => RunRowWords | null;
   readonly requestWords: (row: TimelineEntry) => string | null;
   readonly outcomeWords: (outcome: TurnOutcome) => string | null;
@@ -57,8 +58,8 @@ export interface ConversationTurnSlots {
   readonly onReceipt: (message: string) => void;
 }
 
-type SlotProps = Pick<ConversationViewProps, "renderPrompt" | "renderAfterTurn" | "agentLead" | "runWords" | "runRowWords" |
-  "requestWords" | "outcomeWords" | "compactionWords" | "links" | "onOpenMedia">;
+type SlotProps = Pick<ConversationViewProps, "renderPrompt" | "renderAfterTurn" | "agentLead" | "runWords" | "runLead" |
+  "runRowWords" | "requestWords" | "outcomeWords" | "compactionWords" | "links" | "onOpenMedia">;
 
 /** The slots a turn reads, from the view's props and its own doors. */
 export function turnSlotsOf(props: SlotProps, doors: {
@@ -73,6 +74,7 @@ export function turnSlotsOf(props: SlotProps, doors: {
     renderAfterTurn: props.renderAfterTurn,
     agentLead: props.agentLead,
     runWords: props.runWords ?? defaultRunWords,
+    runLead: props.runLead,
     runRowWords: props.runRowWords ?? ((row) => defaultRunRowWords(row, home)),
     requestWords: props.requestWords ?? defaultRequestWords,
     outcomeWords: props.outcomeWords ?? defaultOutcomeWords,
@@ -163,10 +165,17 @@ function Reply({ sessionId, row, slots }: { readonly sessionId: string; readonly
   );
 }
 
+/** Whether a host's node draws anything: null, undefined and a boolean draw nothing in React. */
+function drawsSomething(node: ReactNode): boolean {
+  return node !== null && node !== undefined && typeof node !== "boolean";
+}
+
 function Run({ sessionId, turnKey, run, slots }: {
   readonly sessionId: string; readonly turnKey: string; readonly run: TurnRun; readonly slots: ConversationTurnSlots;
 }) {
   const words = slots.runWords(run);
+  // The host's lead is asked only for a line that is drawn.
+  const lead = words === null ? null : slots.runLead?.(run);
   const [open, setOpen] = useState(false);
   const [rows, setRows] = useState<RunRowsRead | null>(null);
   const keep = slots.keep;
@@ -176,6 +185,7 @@ function Run({ sessionId, turnKey, run, slots }: {
     <div className="tr-conv__part" data-part="run">
       {words !== null && (
         <button type="button" className="tr-conv__run" aria-expanded={open} onClick={() => setOpen((now) => !now)}>
+          {drawsSomething(lead) && <span className="tr-conv__run-lead" aria-hidden="true">{lead}</span>}
           <span className="tr-conv__run-words">{words}</span>
           <span className="tr-conv__chev" aria-hidden="true"><LineChevron /></span>
         </button>

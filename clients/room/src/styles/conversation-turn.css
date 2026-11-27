@@ -9,6 +9,7 @@
   --tr-conv-quiet-size: var(--tr-conv-quiet, 12.5px);
   --tr-conv-lead-size: var(--tr-conv-lead, 28px);
   --tr-conv-lead-space: var(--tr-conv-lead-gap, 12px);
+  --tr-conv-run-lead-space: var(--tr-conv-run-lead-gap, 6px);
   --tr-conv-media-width: var(--tr-conv-media-max, 420px);
   --tr-conv-media-round: var(--tr-conv-media-radius, 16px);
 }
@@ -37,15 +38,17 @@
 .tr-conv__outcome[data-outcome="failed"] { color: var(--vf-red); }
 .tr-conv__agent[data-gutter] ~ .tr-conv__outcome { margin-left: calc(var(--tr-conv-lead-size) + var(--tr-conv-lead-space)); }
 
-/* a run: one line that opens in place */
+/* a run: one line that opens in place, its words between the host's lead (when it gives one) and the chevron */
 .tr-conv__run {
-  display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; max-width: 100%;
+  display: inline-flex; align-items: center; gap: 0; align-self: flex-start; max-width: 100%;
   margin: 0; padding: 2px 0; border: 0; background: none; color: var(--vf-text-tertiary);
   font: inherit; font-size: var(--tr-conv-quiet-size); line-height: 1.45; text-align: left; cursor: pointer;
 }
 .tr-conv__run:hover { color: var(--vf-text-secondary); }
 .tr-conv__run:focus-visible, .tr-conv summary:focus-visible { outline: 2px solid var(--vf-select); outline-offset: 2px; border-radius: 4px; }
+.tr-conv__run-lead { display: inline-flex; align-items: center; flex: none; margin-right: var(--tr-conv-run-lead-space); }
 .tr-conv__run-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tr-conv__run > .tr-conv__chev { margin-left: 6px; }
 .tr-conv__chev { display: inline-grid; width: 12px; height: 12px; flex: none; transition: transform 140ms var(--vf-ease-island, ease); }
 .tr-conv__chev svg { width: 12px; height: 12px; }
 .tr-conv__run[aria-expanded="true"] .tr-conv__chev, .tr-conv__compaction[open] > summary .tr-conv__chev { transform: rotate(90deg); }

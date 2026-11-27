@@ -111,6 +111,9 @@ export interface ConversationViewProps<I extends ConversationHostItem = Conversa
   renderBoundary?(b: { before: string | null; after: string }): ReactNode;   // before null = the chain's top
   agentLead?: ReactNode;
   runWords?(run: TurnRun): string | null;            // null hides the line
+  /** A node drawn before a run line's words, inside the line, in a span of its own that assistive tech skips (the
+   * words carry the meaning). Absent, or null for a run, draws nothing there and the line is as without it. */
+  runLead?(run: TurnRun): ReactNode;
   runRowWords?(row: TimelineEntry): { words: string; detail?: string } | null;
   requestWords?(row: TimelineEntry): string | null;
   outcomeWords?(outcome: TurnOutcome): string | null;

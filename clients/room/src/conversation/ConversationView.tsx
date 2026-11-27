@@ -82,8 +82,8 @@ export function ConversationView<I extends ConversationHostItem = ConversationHo
     ...(feed === null ? {} : { keep: feed.keep }),
     onReceipt: setReceipt,
     homeDir: partsHost?.homeDir ?? null,
-  }), [props.renderPrompt, props.renderAfterTurn, props.agentLead, props.runWords, props.runRowWords, props.requestWords,
-    props.outcomeWords, props.compactionWords, props.links, props.onOpenMedia, leases, feed, partsHost]);
+  }), [props.renderPrompt, props.renderAfterTurn, props.agentLead, props.runWords, props.runLead, props.runRowWords,
+    props.requestWords, props.outcomeWords, props.compactionWords, props.links, props.onOpenMedia, leases, feed, partsHost]);
 
   // The rows: outlines, the host's items, a tail when the host draws one or
   // the view is catching up.

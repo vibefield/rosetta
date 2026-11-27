@@ -140,6 +140,33 @@ test("a run's line says the host's words, and none at all when the host answers 
   assert.ok(!hidden.includes("tr-conv__run"), "null hides the line");
 });
 
+test("a run's line draws the host's lead before its words, in a span of its own, and nothing when there is none", () => {
+  const turn = find((each) => runOf(each) !== undefined, "a turn with a run");
+  const runs = turn.parts.filter((part) => part.kind === "run").map((part) => part.run);
+  const runWords = (run) => `Used ${run.tools} tools`;
+  const seen = [];
+  const led = drawWith({ turn, props: { runWords, runLead: (run) => {
+    seen.push(run);
+    return createElement("i", { className: "host-glyph" });
+  } } });
+  assert.deepEqual(seen, runs, "asked once for each run, with that run");
+  order(led, '<button type="button" class="tr-conv__run" aria-expanded="false"><span class="tr-conv__run-lead" aria-hidden="true">'
+    + `<i class="host-glyph"></i></span><span class="tr-conv__run-words">${runWords(runs[0])}</span>`);
+
+  const plain = drawWith({ turn, props: { runWords } });
+  assert.ok(!plain.includes("tr-conv__run-lead"), "no slot, no lead");
+  order(plain, `<button type="button" class="tr-conv__run" aria-expanded="false"><span class="tr-conv__run-words">${runWords(runs[0])}</span>`);
+  assert.equal(drawWith({ turn, props: { runWords, runLead: () => null } }), plain, "a lead of null draws the line as with no slot");
+
+  const asked = [];
+  const hidden = drawWith({ turn, props: { runWords: () => null, runLead: (run) => {
+    asked.push(run);
+    return createElement("i", { className: "host-glyph" });
+  } } });
+  assert.ok(!hidden.includes("host-glyph"), "a hidden line draws no lead");
+  assert.deepEqual(asked, [], "and its lead is not asked for");
+});
+
 test("a request and a compaction are quiet lines, and a turn that did not finish says how it ended", () => {
   const asked = find((each) => each.parts.some((part) => part.kind === "request"), "a question");
   assert.ok(drawWith({ turn: asked }).includes('class="tr-conv__quiet tr-conv__request"'));
