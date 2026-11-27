@@ -509,3 +509,75 @@ test("the resume stamp is a snapshot's, a stamped change's or caught_up's, and a
   socket = await reconnect();
   assert.equal(socket.url, `${WS}/ws/sessions/s1?view=turns&limit=20`);
 });
+
+/* A subscription a handler closes stays closed: `closed` is the last status said, and no snapshot, reset or status
+ * follows it, wherever in the frame's handling the handler closed it. */
+
+/** The recorder's handlers, with `close` called from inside the named one. */
+function closingIn(name, handlers, sub) {
+  return { ...handlers, [name]: (...args) => { handlers[name](...args); sub.current.close(); } };
+}
+
+test("a reader that closes in onReset at a resync hears no status after closed", async () => {
+  const { opened, FakeSocket } = fakeSockets();
+  const client = new RosettaClient({ baseUrl: BASE, WebSocketImpl: FakeSocket });
+  const { heard, handlers, kinds } = recorder();
+  const sub = {};
+  sub.current = client.subscribeTurns("s1", closingIn("onReset", handlers, sub));
+  opened[0].greet();
+  opened[0].send(SNAPSHOT);
+  opened[0].send({ frame: "resync" });
+  await settle();
+  assert.deepEqual(kinds().slice(-2), ["reset", "status:closed"]);
+  assert.equal(heard.some(([kind, value]) => kind === "status" && value === "resyncing"), false);
+  assert.equal(opened.length, 1, "nothing connects again");
+});
+
+test("a reader that closes in onReset before a snapshot is handed no snapshot, and no outline is read for it", async () => {
+  const { opened, FakeSocket } = fakeSockets();
+  const client = new RosettaClient({ baseUrl: BASE, WebSocketImpl: FakeSocket });
+  const { heard, handlers, kinds } = recorder();
+  const sub = {};
+  sub.current = client.subscribeTurns("s1", closingIn("onReset", handlers, sub));
+  opened[0].greet();
+  opened[0].send(SNAPSHOT);
+  // A second snapshot over held turns says the reset first.
+  opened[0].send({ ...SNAPSHOT, stamp: { epoch: 9, seq: 9 }, watermark: "3.9.130", turns: [CHANGED.turn] });
+  await settle();
+  assert.equal(heard.filter(([kind]) => kind === "snapshot").length, 1);
+  assert.deepEqual(kinds().slice(-2), ["reset", "status:closed"]);
+  assert.deepEqual(sub.current.turns(), SNAPSHOT.turns, "what was held stays as it was");
+
+  // With the outline, the closed subscription asks for none.
+  const { calls, fetchFn } = fakeFetch(() => ({ body: golden.turn_outline }));
+  const sockets = fakeSockets();
+  const withOutline = new RosettaClient({ baseUrl: BASE, fetchFn, WebSocketImpl: sockets.FakeSocket });
+  const second = recorder();
+  const outlined = {};
+  outlined.current = withOutline.subscribeTurns("s1", closingIn("onReset", second.handlers, outlined), { outline: true });
+  sockets.opened[0].greet();
+  sockets.opened[0].send(SNAPSHOT);
+  await settle();
+  assert.equal(calls.length, 1);
+  sockets.opened[0].send({ ...SNAPSHOT, stamp: { epoch: 9, seq: 9 }, watermark: "3.9.130" });
+  await settle();
+  assert.equal(calls.length, 1, "no outline read after the close");
+  assert.equal(second.heard.filter(([kind]) => kind === "snapshot").length, 1);
+  assert.deepEqual(second.kinds().slice(-2), ["reset", "status:closed"]);
+});
+
+test("a reader that closes in onError hears no reset after closed", async () => {
+  const { opened, FakeSocket } = fakeSockets();
+  const client = new RosettaClient({ baseUrl: BASE, WebSocketImpl: FakeSocket });
+  const { heard, handlers, kinds } = recorder();
+  const sub = {};
+  sub.current = client.subscribeTurns("s1", closingIn("onError", handlers, sub));
+  opened[0].greet();
+  opened[0].send(SNAPSHOT);
+  // A frame that does not parse is said as an error, and the snapshot held would be reset after it.
+  opened[0].onmessage({ data: "{ not a frame" });
+  await settle();
+  assert.deepEqual(kinds().slice(-2), ["error", "status:closed"]);
+  assert.equal(heard.some(([kind]) => kind === "reset"), false);
+  assert.equal(opened.length, 1, "nothing connects again");
+});

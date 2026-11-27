@@ -90,6 +90,8 @@ export abstract class BaseSubscription {
           code: "internal",
           message: error instanceof Error ? error.message : "Invalid daemon frame",
         });
+        // A reader that closed in its onError hears no reset after `closed`.
+        if (this.closed) return;
         this.stamp = null;
         this.invalidate();
         socket.close();

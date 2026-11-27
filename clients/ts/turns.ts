@@ -221,6 +221,8 @@ export class TurnsSubscription extends BaseSubscription {
     switch (frame.frame) {
       case "turns_snapshot":
         this.invalidate();
+        // A reader that closed in its onReset is handed nothing more.
+        if (this.closed) break;
         if (this.withOutline) this.readOutline(frame);
         else this.snapshot(frame, null);
         break;
@@ -238,7 +240,7 @@ export class TurnsSubscription extends BaseSubscription {
       case "resync":
         this.stamp = null;
         this.invalidate();
-        this.setStatus("resyncing");
+        if (!this.closed) this.setStatus("resyncing");
         break;
       case "timeline_snapshot":
         // A daemon before the turns view answers this socket as a timeline.
