@@ -29,9 +29,8 @@ try {
     import { PROTOCOL_VERSION as standalone } from "@vibefield/rosetta-protocol/protocol-version";
     import { mintGrant, verifyGrant } from "@vibefield/rosetta-protocol/grants";
     import { createDemoPorts, createConversationDemo } from "@vibefield/rosetta-room/fixtures";
-    import { ConversationView, conversationRowsOf, isTurnsUnsupported } from "@vibefield/rosetta-room/conversation";
     assert.equal(PROTOCOL_VERSION, standalone);
-    assert.ok(ConversationView && typeof conversationRowsOf === "function" && typeof isTurnsUnsupported === "function");
+    // The conversation entry draws, so it is a bundler's to load (it imports its sheets); its demo is not.
     assert.deepEqual(createConversationDemo({ turns: 3 }).chain, ["c1"]);
     assert.ok(new RosettaClient());
     assert.equal(typeof createDemoPorts().sessions.open, "function");

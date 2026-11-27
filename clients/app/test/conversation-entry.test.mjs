@@ -33,7 +33,7 @@ test("the entry reaches no dialog, view, chart, worktree, git, search or whole r
   assert.ok(reached.includes("conversation/ConversationView.tsx") && reached.includes("conversation/feed.ts"), "and it does reach the view");
 });
 
-test("it imports no package but React and the virtualizer, and no stylesheet of the room", () => {
+test("it imports no package but React and the virtualizer, and not the room's whole sheet", () => {
   const allowed = new Set(["react", "react-dom", "@tanstack/react-virtual"]);
   const stray = graph.packages.filter((name) => !allowed.has(name));
   assert.deepEqual(stray, [], `a package the entry should not import: ${stray.map((name) => graph.chain(name).join(" → ")).join("; ")}`);
