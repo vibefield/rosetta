@@ -22,7 +22,8 @@ pub struct AdmissionSources {
     sources: BTreeMap<String, BTreeMap<String, ScannedFile>>,
     parents: BTreeMap<String, BTreeSet<String>>,
     /// The names the inventory picked by, when it opened only chosen
-    /// sessions; `None` when it read its whole root.
+    /// sessions; `None` when it read its whole root, or before any
+    /// inventory has finished.
     pick: Option<PickNames>,
     /// The inventory's runtime has no selection, so it opened nothing.
     opened_nothing: bool,
@@ -85,7 +86,9 @@ impl AdmissionSources {
     /// The names the inventory picked by, for a path seen after it: `Some`
     /// when the inventory opened only chosen sessions (or nothing at all),
     /// so that a path its names do not admit must not be opened either.
-    /// `None`: the inventory read its whole root, and names decide nothing.
+    /// `None`: the inventory read its whole root, or none has finished yet.
+    /// `None` alone therefore does not say that a path may be read: whether
+    /// the pass reads its whole root is the selection's to say.
     pub(crate) fn pick_names(&self) -> Option<&PickNames> {
         self.pick.as_ref()
     }

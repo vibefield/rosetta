@@ -11,10 +11,16 @@
 //!   A transcript whose name gives a session and whose content names
 //!   another is refused alone, before anything of it is merged (a copy of a
 //!   chosen session's transcript must not take that session down with it):
-//!   the session its content named is judged by its own sources, and is
-//!   withheld only when the pass verified none. Any other source that fails
-//!   is refused with its session: the session its content named is
-//!   withheld with every other source of it.
+//!   it leaves no row and no source, no store cursor takes it up again, no
+//!   other source takes its location, and it is no base of another
+//!   transcript. The session its content named is judged by its own
+//!   sources, and is withheld only when the pass verified none. Any other
+//!   source that fails is refused with its session: the session its
+//!   content named is withheld with every other source of it. That is a
+//!   source whose name gives only its tree (a member of a document among
+//!   them) and whose content is of another tree, and a source picked by its
+//!   folder alone whose content reports a working folder outside the
+//!   taken-in projects.
 //! - **Select**, in every pass under a selection. Each session is judged on
 //!   its ROOT session (a child goes where its root goes) by
 //!   [`EffectiveSelection::selects`]: the root's native id, and the working
@@ -22,8 +28,11 @@
 //!
 //! Both withhold through [`exclusions::withhold`], before anything is
 //! journaled or applied, so nothing of a withheld session reaches the ledger
-//! or the projection: not a row, not a row standing in for its ancestor, not
-//! a source to capture.
+//! or the projection in that pass: not a row, not a row standing in for its
+//! ancestor, not a source to capture. What the store already holds of a
+//! withheld session stays as it is: the session is reported, an interrupted
+//! capture of it is retired, and it comes back at the first pass that keeps
+//! it again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

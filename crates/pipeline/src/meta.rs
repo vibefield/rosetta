@@ -103,12 +103,25 @@ pub struct MetaReport {
     pub stats: ApplyStats,
     /// Files a pass picked by name whose content named another session, or
     /// a working folder outside the projects they were picked for. Nothing
-    /// of such a file is kept. A transcript whose name gives a session and
-    /// whose content names another is refused alone: the session its
-    /// content named is judged by its own sources, and is withheld (and
-    /// reported in [`MetaReport::excluded_sessions`]) only when the pass
-    /// verified no source of its own. Any other mismatch withholds the
-    /// session the content named, with every source of it.
+    /// of such a file is kept.
+    ///
+    /// - A transcript whose name gives a session and whose content names
+    ///   another is refused alone, before anything of it is merged. It
+    ///   leaves no row and no source: no store cursor takes it up again, no
+    ///   other source takes its location, and it is no base of another
+    ///   transcript. The session its content named is judged by its own
+    ///   sources, and is withheld (and reported in
+    ///   [`MetaReport::excluded_sessions`]) only when the pass verified no
+    ///   source of its own.
+    /// - Any other mismatch withholds the session the content named, with
+    ///   every source of it, in that pass: a name that gives only its tree
+    ///   (a member of a document among them) whose content is of another
+    ///   tree, and a file picked by its folder alone whose content reports
+    ///   a working folder outside the taken-in projects.
+    /// - A withheld session loses nothing the store already holds. It is
+    ///   read no further in that pass, an interrupted capture of it is
+    ///   retired, and it comes back at the first pass in which the mismatch
+    ///   is gone.
     pub files_mismatched: usize,
     /// Native ids the runtime's source takes in by session for which the
     /// pass picked no path, and which no database confirmed.
