@@ -135,6 +135,11 @@ extension ClientTests {
   }
 }
 
+/// A handler that closes the subscription that says it, as a consumer may.
+enum ClosingHandler {
+  case snapshot, turn, reset, error
+}
+
 /// What a turns subscription said, in order.
 @MainActor
 final class TurnRecorder {
@@ -144,27 +149,68 @@ final class TurnRecorder {
   var errors: [ApiError] = []
   var resets = 0
   var unsupported = 0
+  /// The handler that closes `sub` once it has been recorded; none by default.
+  var closesIn: ClosingHandler?
+  weak var sub: TurnsSubscription?
 
   var handlers: TurnsSubscriptionHandlers {
     TurnsSubscriptionHandlers(
-      onSnapshot: { [self] in snapshots.append(($0.turns.map(\.key), $0.watermark, $0.moreBefore)) },
-      onTurn: { [self] in turns.append($0.key) },
-      onReset: { [self] in resets += 1 },
+      onSnapshot: { [self] in
+        snapshots.append(($0.turns.map(\.key), $0.watermark, $0.moreBefore))
+        closing(.snapshot)
+      },
+      onTurn: { [self] in
+        turns.append($0.key)
+        closing(.turn)
+      },
+      onReset: { [self] in
+        resets += 1
+        closing(.reset)
+      },
       onStatus: { [self] in statuses.append($0) },
-      onError: { [self] in errors.append($0) },
+      onError: { [self] in
+        errors.append($0)
+        closing(.error)
+      },
       onUnsupported: { [self] in unsupported += 1 })
+  }
+
+  private func closing(_ handler: ClosingHandler) {
+    if closesIn == handler { sub?.close() }
   }
 }
 
 @MainActor
 @Suite("A session's turns are followed live on the socket's turns view")
 struct TurnsSubscriptionTests {
-  private func subscribed(_ sockets: ScriptedSockets, limit: Int = 20) -> (TurnsSubscription, TurnRecorder) {
+  private func subscribed(
+    _ sockets: ScriptedSockets, limit: Int = 20, closesIn: ClosingHandler? = nil
+  ) -> (TurnsSubscription, TurnRecorder) {
     let client = RosettaClient(
       baseURL: URL(string: "http://127.0.0.1:4640")!, credential: .grant("g1"), sockets: sockets,
       notificationInterval: .zero)
     let recorder = TurnRecorder()
-    return (client.subscribeTurns("s1", limit: limit, handlers: recorder.handlers), recorder)
+    recorder.closesIn = closesIn
+    let sub = client.subscribeTurns("s1", limit: limit, handlers: recorder.handlers)
+    recorder.sub = sub
+    return (sub, recorder)
+  }
+
+  /// A subscription a handler closed stays closed: `.closed` is the last status said, no handler speaks after it, and
+  /// nothing redials.
+  private func staysClosed(
+    _ sub: TurnsSubscription, _ recorder: TurnRecorder, _ sockets: ScriptedSockets, _ socket: ScriptedSocket
+  ) async throws {
+    try await waitUntil("closed by the handler") { recorder.statuses.contains(.closed) }
+    let said = (recorder.snapshots.count, recorder.turns, recorder.resets, recorder.errors)
+    try await Task.sleep(for: .milliseconds(700))
+    #expect(sub.status == .closed)
+    #expect(recorder.statuses.last == .closed, "said \(recorder.statuses)")
+    #expect(recorder.statuses.filter { $0 == .closed }.count == 1)
+    #expect(recorder.snapshots.count == said.0 && recorder.turns == said.1)
+    #expect(recorder.resets == said.2 && recorder.errors == said.3)
+    #expect(socket.isClosed)
+    #expect(sockets.dials.count == 1)
   }
 
   private func turnFrame(_ index: Int) -> String { text(golden("turn_frames").arrayValue![index]) }
@@ -336,5 +382,69 @@ struct TurnsSubscriptionTests {
     #expect(socket.isClosed)
     try await Task.sleep(for: .milliseconds(700))
     #expect(sockets.dials.count == 1)
+  }
+
+  @Test("a consumer that closes it inside onSnapshot leaves it closed: live is not said after closed")
+  func closedInSnapshot() async throws {
+    let sockets = ScriptedSockets()
+    let (sub, recorder) = subscribed(sockets, closesIn: .snapshot)
+    let socket = try #require(sockets.latest)
+    socket.deliver(text(goldenFrame("hello")))
+    socket.deliver(turnFrame(0))
+    try await staysClosed(sub, recorder, sockets, socket)
+    #expect(recorder.statuses == [.connecting, .syncing, .closed])
+    #expect(recorder.snapshots.count == 1)
+  }
+
+  @Test("a consumer that closes it inside onTurn, on a stamped change, leaves it closed")
+  func closedInTurn() async throws {
+    let sockets = ScriptedSockets()
+    let (sub, recorder) = subscribed(sockets, closesIn: .turn)
+    let socket = try #require(sockets.latest)
+    try await greetAndSnapshot(socket, sub)
+    socket.deliver(turnFrame(1))
+    try await staysClosed(sub, recorder, sockets, socket)
+    #expect(recorder.statuses == [.connecting, .syncing, .live, .closed])
+    #expect(recorder.turns == ["t-48"])
+  }
+
+  @Test("a consumer that closes it inside onError, on a frame it cannot read, hears no reset after closed")
+  func closedInError() async throws {
+    let sockets = ScriptedSockets()
+    let (sub, recorder) = subscribed(sockets, closesIn: .error)
+    let socket = try #require(sockets.latest)
+    try await greetAndSnapshot(socket, sub)
+    socket.deliver("{")
+    try await staysClosed(sub, recorder, sockets, socket)
+    #expect(recorder.errors.map(\.code) == [.internal])
+    #expect(recorder.resets == 0)
+    #expect(recorder.statuses == [.connecting, .syncing, .live, .closed])
+  }
+
+  @Test("a consumer that closes it inside onReset, at a resync, leaves it closed: resyncing is not said after")
+  func closedInResetAtResync() async throws {
+    let sockets = ScriptedSockets()
+    let (sub, recorder) = subscribed(sockets, closesIn: .reset)
+    let socket = try #require(sockets.latest)
+    try await greetAndSnapshot(socket, sub)
+    socket.deliver(text(goldenFrame("resync")))
+    try await staysClosed(sub, recorder, sockets, socket)
+    #expect(recorder.resets == 1)
+    #expect(recorder.statuses == [.connecting, .syncing, .live, .closed])
+  }
+
+  @Test("a consumer that closes it inside onReset, before a snapshot over held turns, is not handed that snapshot")
+  func closedInResetBeforeSnapshot() async throws {
+    let sockets = ScriptedSockets()
+    let (sub, recorder) = subscribed(sockets, closesIn: .reset)
+    let socket = try #require(sockets.latest)
+    try await greetAndSnapshot(socket, sub)
+    var moved = golden("turn_frames").arrayValue![0].objectValue!
+    moved["watermark"] = .string("3.9.121")
+    socket.deliver(text(.object(moved)))
+    try await staysClosed(sub, recorder, sockets, socket)
+    #expect(recorder.resets == 1)
+    #expect(recorder.snapshots.map { $0.watermark } == ["3.9.120"])
+    #expect(recorder.statuses == [.connecting, .syncing, .live, .closed])
   }
 }

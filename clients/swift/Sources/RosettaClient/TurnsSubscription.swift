@@ -141,24 +141,29 @@ public final class TurnsSubscription {
     } catch {
       handlers.onError?(
         ApiError(code: .internal, message: (error as? TurnsFrameError)?.message ?? "Invalid daemon frame"))
+      // A consumer that closed it in `onError` hears nothing more: no reset after `.closed`.
+      guard !closed else { return }
       stamp = nil
       reset()
       opened.close()
     }
   }
 
+  // Every handler may close the subscription. Once one has, nothing more is done: a closed subscription says no
+  // status after `.closed` and hands over no further frame.
   private func handle(_ frame: ServerFrame) {
     switch frame {
     case .turnsSnapshot(let stamp, _, let turns, let watermark, let moreBefore, _):
       // A snapshot over held turns (a changed watermark) is a reset, said once, as a resync's.
       reset()
+      guard !closed else { return }
       self.stamp = stamp
       holding = true
       handlers.onSnapshot?((turns: turns, watermark: watermark, moreBefore: moreBefore))
-      live()
+      if !closed { live() }
     case .turnChanged(let stamp, let turn):
       handlers.onTurn?(turn)
-      if let stamp {
+      if let stamp, !closed {
         self.stamp = stamp
         live()
       }
@@ -169,7 +174,7 @@ public final class TurnsSubscription {
     case .resync:
       stamp = nil
       reset()
-      setStatus(.resyncing)
+      if !closed { setStatus(.resyncing) }
     case .error(let error):
       handlers.onError?(error)
     case .timelineSnapshot:

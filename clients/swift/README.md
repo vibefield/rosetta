@@ -48,7 +48,8 @@ half (`clients/ts/client.ts`), ported rule for rule.
   (a resume replays its changes unstamped, then `caught_up`); `onReset` says what is held is stale and a snapshot
   follows (at a `resync`, and once before a snapshot that replaces held turns), and the held turns stay shown until
   it comes. A daemon without the view answers the socket with today's
-  `timeline_snapshot`: `onUnsupported` is called once, and the subscription closes and never redials.
+  `timeline_snapshot`: `onUnsupported` is called once, and the subscription closes and never redials. Any handler may
+  call `close()`: from then on `.closed` is the last status said, and no further frame or reset is handed over.
 - A row's stored members (`/api/assets/{name}`, which any live read grant opens: docs/AUTH.md §5.4). A consumer
   reads one out of a row's JSON with `AssetRef(_:)`.
   - `imageAssetURL(_:variant:)` is the TypeScript client's `imageAssetUrl`, rule for rule. A WebP bundle is asked at
