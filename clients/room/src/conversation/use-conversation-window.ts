@@ -15,6 +15,9 @@
 //   anchor.
 // - A jump scrolls a row to the top and answers once it is placed.
 // - A column whose width changes by more than 1 px is measured again.
+// - The rows in view are told from the scroll as it stands, over every row's
+//   place, on every scroll and after every commit, and never before the window
+//   has opened: the first rows told are the ones the reader opens on.
 //
 // The host's `--tr-conv-pad` and `--tr-conv-gap` are read from the root once
 // it mounts, so the window's own sums are the host's.
@@ -58,7 +61,9 @@ export interface ConversationWindowOptions {
   readonly root: RefObject<HTMLDivElement | null>;
   /** The view has its first rows to show: it opens at the end once. */
   readonly ready: boolean;
-  /** The rows in view changed: first and last index. */
+  /** The rows in view changed: first and last index. Told once the window
+   * has opened; when the scroll stands where no row is drawn (a pad), the row
+   * nearest it stands for both. */
   readonly onRange?: ((first: number, last: number) => void) | undefined;
   readonly onAway?: ((away: boolean, unseen: number) => void) | undefined;
 }
@@ -171,6 +176,44 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
   // of the foot, or one the window or its virtualizer wrote, leaves the reader
   // where they were.
   const lastTop = useRef<number | null>(null);
+  const opened = useRef(false);
+
+  // The rows in view, told when they change. Read from the scroll as it
+  // stands, after this commit's own writes (the foot at open, an anchor held),
+  // over every row's place: never from the render's items, which describe the
+  // scroll before those writes, so a view opened at its foot would tell the
+  // rows at its top, or none.
+  const onRange = useRef(o.onRange);
+  onRange.current = o.onRange;
+  const lastRange = useRef<string>("");
+  const tellRange = useCallback(() => {
+    const element = scroller.current;
+    if (element === null || !opened.current) return;
+    virtualizer.getVirtualItems();
+    const places = virtualizer.measurementsCache;
+    if (places.length === 0) return;
+    const top = element.scrollTop;
+    const bottom = top + element.clientHeight;
+    let first = -1;
+    let last = -1;
+    for (const item of places) {
+      if (item.end <= top) continue;
+      if (item.start >= bottom) break;
+      if (first < 0) first = item.index;
+      last = item.index;
+    }
+    if (first < 0) {
+      // The scroll stands in a pad, where no row is drawn: the row nearest it.
+      const below = places.findIndex((item) => item.end > top);
+      first = below < 0 ? places.length - 1 : below;
+      last = first;
+    }
+    const key = `${first}:${last}:${rowsNow.current[first]?.key ?? ""}:${rowsNow.current[last]?.key ?? ""}`;
+    if (key === lastRange.current) return;
+    lastRange.current = key;
+    onRange.current?.(first, last);
+  }, [scroller, virtualizer]);
+
   const observe = useCallback(() => {
     const element = scroller.current;
     if (element === null) return;
@@ -198,10 +241,11 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
     const read = () => {
       observe();
       tell();
+      tellRange();
     };
     element.addEventListener("scroll", read, { passive: true });
     return () => element.removeEventListener("scroll", read);
-  }, [scroller, tell, observe]);
+  }, [scroller, tell, observe, tellRange]);
 
   // The foot: the list's own end, its bottom pad included (the last row's end
   // alone stops short of it by the pad).
@@ -211,7 +255,6 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
   }, [virtualizer, scroller]);
 
   // Open at the end, once there is something to show.
-  const opened = useRef(false);
   useLayoutEffect(() => {
     if (!o.ready || opened.current || rows.length === 0) return;
     opened.current = true;
@@ -262,23 +305,11 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
     return () => observer.disconnect();
   }, [scroller, virtualizer]);
 
-  // The rows in view, told when they change.
+  // After every commit (its layout effects have written the scroll): the rows
+  // in view, if they changed.
   const items = virtualizer.getVirtualItems();
-  const onRange = useRef(o.onRange);
-  onRange.current = o.onRange;
-  const lastRange = useRef<string>("");
   useEffect(() => {
-    const element = scroller.current;
-    if (element === null) return;
-    const top = element.scrollTop;
-    const bottom = top + element.clientHeight;
-    const shown = items.filter((item) => item.end > top && item.start < bottom);
-    const first = shown[0]?.index ?? -1;
-    const last = shown[shown.length - 1]?.index ?? -1;
-    const key = `${first}:${last}:${rowsNow.current[first]?.key ?? ""}:${rowsNow.current[last]?.key ?? ""}`;
-    if (key === lastRange.current) return;
-    lastRange.current = key;
-    onRange.current?.(first, last);
+    tellRange();
   });
 
   const scrollToLatest = useCallback(() => {

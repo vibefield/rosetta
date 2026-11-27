@@ -4,6 +4,9 @@
 //   1. It opens at the end, mounts a bounded number of rows, and tells the host the newest turn.
 //   2. At the foot, a new turn keeps the foot in view. Away from it, a new turn moves nothing and the host hears it
 //      is away with one unseen; back at the foot, it hears it is not.
+//   2b. At the foot of a chain of three sessions, only the newest is opened and read, whatever rows are in view: its
+//      last turns above a short tail, or only a tail taller than the view (a reply still being written). Earlier
+//      sessions are read as the reader reaches them.
 //   3. Bodies read in place of placeholders above the first visible row, and an older session's rows prepended
 //      above it, each move that row by at most 1 px.
 //   4. A jump to the chain's first turn, and one by an ordinal, place the turn's row at the top.
@@ -128,6 +131,41 @@ async function run() {
     await until(() => window.convFixture.log.away.at(-1)?.[0] === false, "back at the foot, the host hears it");
     console.log("window: follows at the foot, holds away, and the host heard both");
 
+    // 2b. At the foot of a chain, nothing earlier is opened or read. Both cases are read first, then held to it.
+    const atFoot = async (config) => {
+      await check((each) => { window.convFixture.mount(each); return true; }, config);
+      await until(() => document.querySelector('.tr-conv[data-conv-state="ready"]') !== null, "ready");
+      await until(() => {
+        const scroller = document.querySelector(".tr-conv__scroll");
+        return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 4;
+      }, "at its foot");
+      await frames(60);
+      await pause(300);
+      await frames(20);
+      return check(() => {
+        const scroller = document.querySelector(".tr-conv__scroll");
+        const top = scroller.getBoundingClientRect().top;
+        const bottom = top + scroller.clientHeight;
+        const shown = [...document.querySelectorAll("[data-conv-row]")]
+          .filter((row) => row.getBoundingClientRect().bottom > top + 0.5 && row.getBoundingClientRect().top < bottom - 0.5)
+          .map((row) => row.dataset.convRow);
+        const { opened, outlined } = window.convFixture.log;
+        return { shown, opened: [...opened], outlined: [...outlined],
+          fromFoot: Math.round(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) };
+      });
+    };
+    const lastTurns = await atFoot({ turns: 300, sessions: 3, tail: 40 });
+    const tallTail = await atFoot({ turns: 300, sessions: 3, tail: 1400 });
+    console.log(`window: at the foot of three sessions ${JSON.stringify(lastTurns)}; behind a tall tail ${JSON.stringify(tallTail)}`);
+    assert.ok(lastTurns.shown.includes("turn") && lastTurns.shown.at(-1) === "tail", `the newest turns are in view (${lastTurns.shown.join(",")})`);
+    assert.deepEqual(tallTail.shown, ["tail"], "only the tail is in view");
+    for (const [what, seen] of [["with its last turns in view", lastTurns], ["with only a tall tail in view", tallTail]]) {
+      // A view opened at its foot reads only the newest session: its snapshot and the pages around its last turns.
+      assert.deepEqual(seen.opened, ["c3"], `${what}, only the newest session is opened`);
+      assert.deepEqual(seen.outlined, [], `${what}, no outline is read: the newest's came with its snapshot`);
+    }
+    console.log("window: at the foot of three sessions only the newest is opened and read, above a short tail and behind a tall one");
+
     // 3a. Bodies landing above the first visible row hold it.
     await check(() => { window.convFixture.mount({ turns: 400, gated: true }); window.convFixture.release(); return true; });
     await until(() => document.querySelector('.tr-conv[data-conv-state="ready"]') !== null, "ready");
@@ -147,8 +185,9 @@ async function run() {
       `\n  before: ${JSON.stringify(before)}\n  after: ${JSON.stringify(settled)}`);
     console.log(`window: bodies read above the first visible row moved it ${(landed - before.first.top).toFixed(2)} px`);
 
-    // 3b. An older session's rows prepended above hold it.
-    await check(() => { window.convFixture.mount({ turns: 90, sessions: 3, gated: true }); window.convFixture.release(); return true; });
+    // 3b. An older session's rows prepended above hold it. Fifty turns a session: a reader at the foot of the newest
+    // stands more than a page below its top, so nothing earlier is reached until the scroll to the top.
+    await check(() => { window.convFixture.mount({ turns: 150, sessions: 3, gated: true }); window.convFixture.release(); return true; });
     await until(() => document.querySelector('.tr-conv[data-conv-state="ready"]') !== null, "ready");
     await frames(10);
     await check(() => { window.convFixture.hold(); return true; });
@@ -201,7 +240,7 @@ async function run() {
 
     // 6. Every state and its slot; every open closed.
     const balances = await check(() => window.convFixture.unmount());
-    assert.equal(balances.length, 4);
+    assert.equal(balances.length, 6);
     for (const [at, { opens, closes }] of balances.entries()) {
       assert.ok(opens > 0 && opens === closes, `view ${at + 1}: opens ${opens}, closes ${closes}`);
     }
@@ -219,7 +258,7 @@ async function run() {
     await check(() => { window.convFixture.mount({ turns: 0 }); return true; });
     await until(() => document.querySelector('.tr-conv[data-conv-state="ready"] [data-slot="empty"]') !== null, "an empty chain draws its slot");
     const states = await check(() => window.convFixture.unmount());
-    for (const { opens, closes } of states.slice(4)) assert.equal(opens, closes, `opens ${opens}, closes ${closes}`);
+    for (const { opens, closes } of states.slice(6)) assert.equal(opens, closes, `opens ${opens}, closes ${closes}`);
     console.log(`window: reading, unavailable (unsupported, refused), catching up and empty each drew their slot; ` +
       `every view closed what it opened (${states.map(({ opens }) => opens).join(", ")} opens)`);
 

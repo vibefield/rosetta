@@ -1,9 +1,45 @@
 // What the conversation view's feed reads out of an answer: an error's code
 // and words, whether a client has the turn reads, the reply text a turn holds,
-// a turn's mark made from its body, the chain's newest turn as a host reads it.
+// a turn's mark made from its body, the chain's newest turn as a host reads it;
+// and the turns the reader sees, from the rows in view.
 // Pure: no React, no IO, no clock.
 import type { ConversationTurn, TurnMark } from "@vibefield/rosetta-protocol";
+import type { ConversationFeedViewport, ConversationTurnAt } from "./feed";
+import type { ConversationRowRef } from "./model";
 import type { ConversationLatest, ConversationSessionClient } from "./ports";
+
+/* ── where the reader is ─────────────────────────────────────────────────── */
+
+/**
+ * The turns the reader sees, from the rows in view (`first` to `last`, by
+ * index; -1 when none is, read as the foot): the first and the last turn row
+ * among them. When only
+ * other rows are in view (a tail or a host's item taller than the view, a day,
+ * a boundary), the nearest turn rows stand for them: the last turn above and
+ * the first turn below, or the one there is when the view is above every turn
+ * or below every turn. Null only when the rows hold no turn at all, which the
+ * feed reads as the top of what is held.
+ */
+export function viewportOfRows(rows: readonly ConversationRowRef[], first: number, last: number): ConversationFeedViewport {
+  const turnAt = (i: number): ConversationTurnAt | null => {
+    const row = rows[i];
+    return row?.kind === "turn" && row.sessionId !== undefined && row.turnKey !== undefined
+      ? { sessionId: row.sessionId, turnKey: row.turnKey }
+      : null;
+  };
+  const from = first < 0 ? rows.length : Math.min(first, rows.length);
+  const to = last < 0 ? rows.length - 1 : Math.min(last, rows.length - 1);
+  let low: ConversationTurnAt | null = null;
+  let high: ConversationTurnAt | null = null;
+  for (let i = from; i <= to && low === null; i += 1) low = turnAt(i);
+  for (let i = to; i >= from && high === null; i -= 1) high = turnAt(i);
+  if (low !== null && high !== null) return { first: low, last: high };
+  let above: ConversationTurnAt | null = null;
+  let below: ConversationTurnAt | null = null;
+  for (let i = Math.min(from, rows.length) - 1; i >= 0 && above === null; i -= 1) above = turnAt(i);
+  for (let i = Math.max(to + 1, 0); i < rows.length && below === null; i += 1) below = turnAt(i);
+  return { first: above ?? below, last: below ?? above };
+}
 
 /* ── reading an answer ───────────────────────────────────────────────────── */
 

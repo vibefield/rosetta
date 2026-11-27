@@ -12,7 +12,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ApiRequestError } from "../../ts/client.ts";
 import { CONVERSATION_FEED_LIMITS, createConversationFeed } from "../../room/src/conversation/feed.ts";
-import { markOfTurn, replyBytesOf } from "../../room/src/conversation/feed-reads.ts";
+import { markOfTurn, replyBytesOf, viewportOfRows } from "../../room/src/conversation/feed-reads.ts";
 import { READING_FEED_STATE, useConversationFeed } from "../../room/src/conversation/use-conversation-feed.ts";
 import { createConversationDemo } from "../../room/src/fixtures/index.ts";
 import { createSessionLeases } from "../../room/src/lib/session-leases.ts";
@@ -344,6 +344,34 @@ test("a chain whose newest session holds no turn reaches back to the one before 
   assert.equal(feed.state().atTop, true);
   assert.equal(feed.state().latest?.sessionId, "c2", "the chain's newest turn is the earlier session's");
   feed.dispose();
+});
+
+test("the viewport is the turns in view, or the nearest ones when only other rows are: null only for rows with no turn", () => {
+  const turn = (sessionId, turnKey) => ({ kind: "turn", key: `t:${sessionId}:${turnKey}`, sessionId, turnKey });
+  const rows = [
+    { kind: "boundary", key: "b:c1", sessionId: "c1" },
+    { kind: "day", key: "d:c1:k1", sessionId: "c1", turnKey: "k1" },
+    turn("c1", "k1"),
+    { kind: "item", key: "i:note", itemKey: "note" },
+    turn("c1", "k2"),
+    turn("c1", "k3"),
+    { kind: "tail", key: "tail" },
+  ];
+  const at = (turnKey) => ({ sessionId: "c1", turnKey });
+  assert.deepEqual(viewportOfRows(rows, 2, 5), { first: at("k1"), last: at("k3") }, "the first and last turn rows in view");
+  assert.deepEqual(viewportOfRows(rows, 1, 4), { first: at("k1"), last: at("k2") });
+  // Only the tail in view (a reply still being written, taller than the view): the turn above it, the foot.
+  assert.deepEqual(viewportOfRows(rows, 6, 6), { first: at("k3"), last: at("k3") });
+  // Only a host's item, between two turns: the turn above and the turn below.
+  assert.deepEqual(viewportOfRows(rows, 3, 3), { first: at("k1"), last: at("k2") });
+  // Only the boundary and the day, at the top: the first turn below them.
+  assert.deepEqual(viewportOfRows(rows, 0, 1), { first: at("k1"), last: at("k1") });
+  // No row told: read as the foot.
+  assert.deepEqual(viewportOfRows(rows, -1, -1), { first: at("k3"), last: at("k3") });
+  // Rows with no turn at all: the top of what is held.
+  const empty = [{ kind: "boundary", key: "b:c2", sessionId: "c2" }, { kind: "tail", key: "tail" }];
+  assert.deepEqual(viewportOfRows(empty, 0, 1), { first: null, last: null });
+  assert.deepEqual(viewportOfRows([], -1, -1), { first: null, last: null });
 });
 
 /* ── a reset, a dropped socket ───────────────────────────────────────── */

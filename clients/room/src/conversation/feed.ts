@@ -61,9 +61,10 @@ const LIMITS = CONVERSATION_FEED_LIMITS;
 /** A turn by its session and key. */
 export interface ConversationTurnAt { readonly sessionId: string; readonly turnKey: string }
 
-/** The turn rows the reader sees (or is about to): the first and the last, or
- * null when no turn row is in view (the top of what is held, or a chain whose
- * sessions hold no turn). */
+/** The turn rows the reader sees (or is about to): the first and the last.
+ * When only other rows are in view, the view gives the nearest turn rows
+ * (`viewportOfRows`); null only when the rows hold no turn at all, which reads
+ * as the top of what is held. */
 export interface ConversationFeedViewport { readonly first: ConversationTurnAt | null; readonly last: ConversationTurnAt | null }
 
 /** The view as a whole, by its root's `data-conv-state`. */
@@ -625,7 +626,7 @@ export function createConversationFeed(options: ConversationFeedOptions): Conver
     let lo = firstAt ?? lastAt;
     let hi = lastAt ?? firstAt;
     if (lo === null || hi === null) {
-      // No turn row in view: the reader is at the top of what is held.
+      // No turn in the rows: the reader is at the top of what is held.
       lo = 0;
       hi = Math.min(total - 1, LIMITS.page - 1);
     }
@@ -647,7 +648,7 @@ export function createConversationFeed(options: ConversationFeedOptions): Conver
     if (reach === 0 || (viewport === null && focus === null)) return;
     for (const rec of reached()) if (!settled(rec) && rec.unavailable === null) return;
     // Near the top of what is held: within a page of its first turn, or no
-    // turn in view at all.
+    // turn held at all.
     const first = windowOf().first;
     if (first !== null && first >= LIMITS.page) return;
     reach -= 1;

@@ -6,6 +6,7 @@
 //                           · "unsupported" (the client has no turn reads) · "missing" (the chain's last session is
 //                           one the daemon does not hold)
 //   gated                   the client's page and outline reads wait until the test calls `release()`
+//   tail                    the host draws a tail of this height in px (a reply still being written)
 //
 // Every call the host's slots get is logged, and `setWidth` changes the
 // column's box, so the test reads the view as a host would.
@@ -18,7 +19,7 @@ import "../renderer/src/styles/tokens.css";
 import "../../room/src/styles/conversation.css";
 
 const root = createRoot(document.getElementById("root"));
-const log = { latest: [], away: [], opens: 0, closes: 0, reads: 0, outlines: 0 };
+const log = { latest: [], away: [], opens: 0, closes: 0, reads: 0, outlines: 0, opened: [], outlined: [] };
 let gate = null;
 let open = () => {};
 const arm = () => {
@@ -31,6 +32,7 @@ function gatedPort(port) {
   return {
     open(id) {
       log.opens += 1;
+      log.opened.push(id);
       const client = port.open(id);
       if (typeof client.turns !== "function") return client;
       return {
@@ -42,6 +44,7 @@ function gatedPort(port) {
         },
         async turnOutline(...args) {
           log.outlines += 1;
+          log.outlined.push(args[0]);
           if (gate !== null) await gate;
           return client.turnOutline(...args);
         },
@@ -54,7 +57,7 @@ function gatedPort(port) {
   };
 }
 
-function Frame({ port, assets, chain, width }) {
+function Frame({ port, assets, chain, width, tail }) {
   const [box, setBox] = useState(width);
   window.convFixture.setWidth = (px) => flushSync(() => setBox(px));
   return (
@@ -63,6 +66,7 @@ function Frame({ port, assets, chain, width }) {
         reading={<p data-slot="reading">Reading the conversation</p>}
         catchingUp={<p data-slot="catching-up">Catching up</p>}
         empty={<p data-slot="empty">No turns yet</p>}
+        tail={tail === undefined ? undefined : <div data-slot="tail" style={{ height: tail }}>A reply still being written</div>}
         unavailable={(reason) => <p data-slot="unavailable" data-kind={reason.kind}>{reason.kind === "unsupported" ? "An older index" : reason.message}</p>}
         onLatest={(latest) => log.latest.push(latest === null ? null : latest.turnKey)}
         onAway={(away, unseen) => log.away.push([away, unseen])} />
@@ -92,7 +96,7 @@ window.convFixture = {
   mount(config = {}) {
     // The view before is unmounted first, so its closes are its own.
     unmountNow();
-    Object.assign(log, { latest: [], away: [], opens: 0, closes: 0, reads: 0, outlines: 0 });
+    Object.assign(log, { latest: [], away: [], opens: 0, closes: 0, reads: 0, outlines: 0, opened: [], outlined: [] });
     const demo = createConversationDemo({ turns: config.turns ?? 300, sessions: config.sessions ?? 1, seed: config.seed ?? 4 });
     if (config.mode === "unsupported") demo.unsupported();
     gate = null;
@@ -104,7 +108,8 @@ window.convFixture = {
     window.convFixture.demo = demo;
     window.convFixture.handle = createRef();
     mounts += 1;
-    flushSync(() => root.render(<Frame key={mounts} port={port} assets={demo.assets} chain={chain} width={config.width ?? 760} />));
+    flushSync(() => root.render(<Frame key={mounts} port={port} assets={demo.assets} chain={chain} width={config.width ?? 760}
+      tail={config.tail} />));
     return chain;
   },
   unmount() {

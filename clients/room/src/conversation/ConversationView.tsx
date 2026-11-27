@@ -22,6 +22,7 @@ import { useViewerDay } from "../components/transcript/viewer-day";
 import { ConversationGalleryHost } from "./ConversationMedia";
 import { ConversationTurnView, turnSlotsOf } from "./ConversationTurnView";
 import type { ConversationFeedSession } from "./feed";
+import { viewportOfRows } from "./feed-reads";
 import { conversationLeads, conversationRowsOf, estimateRowHeight } from "./model";
 import type { ConversationRowRef, ConversationRowSides } from "./model";
 import type {
@@ -130,16 +131,12 @@ export function ConversationView<I extends ConversationHostItem = ConversationHo
     scroller,
     root,
     ready: state.phase !== "reading" && rows.length > 0,
+    // The turns in view, or the nearest ones when only other rows are (a tall
+    // tail, a host's item, a day): a reader at the foot is never read as at the
+    // top, which would reach every earlier session.
     onRange: (first, last) => {
       if (feed === null) return;
-      const turnAt = (from: number, step: number) => {
-        for (let i = from; i >= 0 && i < rows.length && (step > 0 ? i <= last : i >= first); i += step) {
-          const row = rows[i]!;
-          if (row.kind === "turn") return { sessionId: row.sessionId!, turnKey: row.turnKey! };
-        }
-        return null;
-      };
-      feed.setViewport({ first: first < 0 ? null : turnAt(first, 1), last: last < 0 ? null : turnAt(last, -1) });
+      feed.setViewport(viewportOfRows(rows, first, last));
     },
     onAway,
   });
