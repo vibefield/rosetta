@@ -55,9 +55,10 @@ enum FixtureVideo {
     return member
   }
 
-  /// Write the video to `destination`, through a fresh file of the system's temporary folder.
+  /// Write the video to `destination`, through a fresh file of the system's temporary folder, removed after.
   static func write(to destination: URL) async throws {
     let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("frames-\(UUID().uuidString).mp4")
+    defer { try? FileManager.default.removeItem(at: scratch) }
     let writer = try AVAssetWriter(outputURL: scratch, fileType: .mp4)
     writer.shouldOptimizeForNetworkUse = true
     let input = AVAssetWriterInput(
