@@ -185,7 +185,6 @@ pub struct TurnMark {
 mod query;
 // The read's functions live in `query`; the allowance covers the moment it
 // exports none.
-#[allow(unused_imports)]
 pub use query::*;
 
 #[cfg(test)]
