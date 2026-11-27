@@ -2067,3 +2067,121 @@ fn case_16_a_base_transcript_outside_the_pick_is_found_by_name_and_read_to_its_f
     assert_eq!(report.files_skimmed, 1);
     assert!(!run.ledger_text().contains("first"));
 }
+
+#[test]
+fn a_held_transcript_the_pass_did_not_pick_is_not_taken_up_from_its_cursor() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".codex");
+    let runtime = RuntimeRow {
+        id: ids::runtime_id("codex", "~/.codex"),
+        kind: "codex".into(),
+        data_root: "~/.codex".into(),
+        enabled: true,
+        account: None,
+        config: None,
+        skills: None,
+        versions_seen: None,
+        discovered_at: 0,
+        label: None,
+        provenance: Default::default(),
+    };
+    let rollout = |thread: &str, text: &str| {
+        let relative = format!("sessions/2026/11/01/rollout-2026-11-01T12-00-00-{thread}.jsonl");
+        let path = root.join(&relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            [rollout_header(thread, None), rollout_message(1, text)].concat(),
+        )
+        .unwrap();
+        relative
+    };
+    rollout("keep", "keep own");
+    let held = rollout("held", "held own");
+    let adapter = NamedRollouts { source_ids: true };
+    let read = |run: &mut Run, opts: &IngestOptions| {
+        let (report, files) = meta_ingest_into(
+            &adapter,
+            &runtime,
+            &root,
+            &mut run.store,
+            opts,
+            &run.instrument,
+            Some(&mut run.ledger),
+        )?;
+        stream_backfill_into(
+            &adapter,
+            &runtime,
+            &root,
+            &mut run.store,
+            &files,
+            opts,
+            &run.instrument,
+            Some(&mut run.ledger),
+        )?;
+        run.ledger.flush()?;
+        Ok::<_, PipelineError>((report, files))
+    };
+
+    // A whole read takes both rollouts in, each to its end: the store now
+    // holds a cursor for `held`.
+    let mut run = Run::new();
+    let (_, files) = read(&mut run, &plain()).unwrap();
+    assert_eq!(files.len(), 2);
+    let source = files
+        .iter()
+        .find(|file| file.native_session_id == "held")
+        .unwrap()
+        .relative_path
+        .clone();
+    let id = ids::session_id(&runtime.id, "held");
+    let state = |run: &Run| {
+        let cursor = queries::cursor_state(run.store.conn(), &runtime.id, &source)
+            .unwrap()
+            .unwrap();
+        (
+            identity(run, &id),
+            cursor.checkpoint,
+            cursor.active_generation,
+            cursor.highest_generation,
+            cursor.session_id,
+        )
+    };
+    let before = state(&run);
+    assert_eq!(before.0.1.stream_state, StreamState::Indexed);
+
+    // The source now takes in `keep` alone. `held` grows meanwhile and is
+    // closed: a pass that took it back up from its cursor would fail.
+    let mut grown = std::fs::read(root.join(&held)).unwrap();
+    grown.extend_from_slice(&rollout_message(2, "held grows"));
+    std::fs::write(root.join(&held), grown).unwrap();
+    let selections: Selections = [(runtime.id.clone(), Arc::new(taking_in(&[], &["keep"])))]
+        .into_iter()
+        .collect();
+    let opts = IngestOptions {
+        audit_files_per_run: 0,
+        selections: Some(Arc::new(selections)),
+        ..IngestOptions::default()
+    };
+    let locked = Locked::new(&root, &[&held]);
+    let result = read(&mut run, &opts);
+    drop(locked);
+    let (report, files) = result.unwrap();
+
+    // Its rows, its cursor and its readiness are untouched, and no field of
+    // the report names it.
+    assert_eq!(state(&run), before);
+    assert_eq!(
+        files
+            .iter()
+            .map(|file| file.native_session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["keep"]
+    );
+    assert_eq!(run.natives(), natives(&["held", "keep"]));
+    assert!(report.excluded_sessions.is_empty());
+    assert_eq!(selected(&report), ["keep"]);
+    assert_eq!((report.files_mismatched, report.sessions_not_found), (0, 0));
+    assert_eq!(report.files_skimmed, 1);
+    assert!(!run.ledger_text().contains("held grows"));
+}
