@@ -1,0 +1,381 @@
+//! A daemon of several stores, driven as a supervisor drives it: a home of
+//! ground-truth fixture trees, a record of stores (format 2) written as JSON,
+//! the real binary, and its HTTP surface as the witness. Nothing here reads a
+//! live home. Every wait has a ceiling that means "broken"; no caller asserts
+//! a duration.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// The session of the `basic-chat` fixture.
+pub const BASIC_SESSION: &str = "665e3e71-7c12-4810-925a-e8b92cb6f29d";
+/// The session of the `tool-use` fixture.
+pub const TOOL_SESSION: &str = "13f3a252-bd0a-415b-a20b-d6d6b139aaa1";
+
+/// How long anything a test waits for may take before it is called broken.
+pub const CEILING: Duration = Duration::from_secs(120);
+
+/// A Claude Code fixture's config folder: the tree its own root holds.
+pub fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../groundtruth/claude-code/fixtures/2.1.241")
+        .join(name)
+        .join("claude-config")
+}
+
+pub fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    let mut entries = std::fs::read_dir(from)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let source = entry.path();
+        let destination = to.join(entry.file_name());
+        if source.is_dir() {
+            copy_tree(&source, &destination);
+        } else {
+            std::fs::copy(source, destination).unwrap();
+        }
+    }
+}
+
+/// The one transcript file under `root`'s `projects/` named `<session>.jsonl`.
+pub fn transcript(root: &Path, session: &str) -> PathBuf {
+    let projects = root.join("projects");
+    for folder in std::fs::read_dir(&projects).unwrap() {
+        let candidate = folder.unwrap().path().join(format!("{session}.jsonl"));
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("no transcript of {session} under {}", projects.display());
+}
+
+/// A home whose Claude Code root (`~/.claude`) holds the `basic-chat`
+/// fixture, a data root, and the record a supervisor would write.
+pub struct Home {
+    temp: tempfile::TempDir,
+    pub home: PathBuf,
+    pub db: PathBuf,
+    pub record: PathBuf,
+}
+
+impl Default for Home {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Home {
+    pub fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        copy_tree(&fixture("basic-chat"), &home.join(".claude"));
+        let db = temp.path().join("data/rosetta.db");
+        let record = temp.path().join("record.json");
+        Self {
+            temp,
+            home,
+            db,
+            record,
+        }
+    }
+
+    /// The test's own folder, for files beside the home.
+    pub fn path(&self) -> &Path {
+        self.temp.path()
+    }
+
+    /// An absolute Claude Code root named `name` holding the config folders of
+    /// `fixtures`, merged.
+    pub fn root(&self, name: &str, fixtures: &[&str]) -> PathBuf {
+        let root = self.temp.path().join("roots").join(name);
+        for name in fixtures {
+            copy_tree(&fixture(name), &root);
+        }
+        root
+    }
+
+    /// Write the record of stores: `stores` is the record's `stores` array.
+    pub fn write_record(&self, stores: serde_json::Value) {
+        let record = serde_json::json!({ "format": 2, "stores": stores });
+        std::fs::write(&self.record, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    }
+
+    /// `<db>.stores`, where every store's folder lives.
+    pub fn stores_root(&self) -> PathBuf {
+        PathBuf::from(format!("{}.stores", self.db.display()))
+    }
+
+    /// The folder of store `name`.
+    pub fn store(&self, name: &str) -> PathBuf {
+        self.stores_root().join(name)
+    }
+
+    /// `rosettad serve` over this home and record, on a free port.
+    pub fn serve(&self, extra: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rosettad"));
+        command
+            .arg("serve")
+            .args(["--db", self.db.to_str().unwrap()])
+            .args(["--home", self.home.to_str().unwrap()])
+            .args(["--enroll", self.record.to_str().unwrap()])
+            .args(["--addr", "127.0.0.1:0"])
+            .args(extra);
+        command
+    }
+
+    /// One finite serve: every store builds or warms, then the daemon ends.
+    pub fn serve_once(&self, extra: &[&str]) -> Output {
+        let mut args = vec!["--ticks", "0"];
+        args.extend_from_slice(extra);
+        self.serve(&args).output().unwrap()
+    }
+
+    /// A long-running serve, up once its ready line names its origin.
+    pub fn spawn(&self, extra: &[&str]) -> Daemon {
+        let stderr = self
+            .temp
+            .path()
+            .join(format!("stderr-{}.log", unique_suffix()));
+        let mut child = self
+            .serve(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(File::create(&stderr).unwrap()))
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = sender.send(line);
+            }
+        });
+        let mut daemon = Daemon {
+            child,
+            origin: String::new(),
+            lines,
+            seen: Vec::new(),
+            stderr,
+        };
+        let deadline = Instant::now() + CEILING;
+        daemon.origin = loop {
+            let line = daemon
+                .lines
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("no ready line; stderr:\n{}", daemon.stderr()));
+            daemon.seen.push(line.clone());
+            if let Some(origin) = line
+                .split_whitespace()
+                .find(|word| word.starts_with("http://"))
+            {
+                break origin.to_string();
+            }
+        };
+        daemon
+    }
+}
+
+fn unique_suffix() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+/// A running daemon. Dropping it kills it.
+pub struct Daemon {
+    child: Child,
+    pub origin: String,
+    lines: mpsc::Receiver<String>,
+    seen: Vec<String>,
+    stderr: PathBuf,
+}
+
+impl Daemon {
+    pub fn get(&self, path: &str) -> serde_json::Value {
+        let (status, body) = request(&self.origin, "GET", path, None);
+        assert_eq!(status, 200, "GET {path}: {body}");
+        body
+    }
+
+    pub fn post(&self, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+        request(&self.origin, "POST", path, Some(body))
+    }
+
+    /// What the daemon has written to stderr so far.
+    pub fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// Every stdout line so far, the ready line among them.
+    pub fn stdout(&mut self) -> Vec<String> {
+        while let Ok(line) = self.lines.try_recv() {
+            self.seen.push(line);
+        }
+        self.seen.clone()
+    }
+
+    /// Poll `GET path` until `done` holds, within the ceiling.
+    pub fn wait_for(
+        &self,
+        path: &str,
+        what: &str,
+        mut done: impl FnMut(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let deadline = Instant::now() + CEILING;
+        loop {
+            let body = self.get(path);
+            if done(&body) {
+                return body;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: never true; last {path}: {body}\nstderr:\n{}",
+                self.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The session ids `/api/sessions` lists, sorted.
+    pub fn session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.get("/api/sessions")["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// SIGINT, then the exit, within the ceiling.
+    pub fn interrupt(mut self) -> ExitStatus {
+        let sent = Command::new("kill")
+            .args(["-INT", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let deadline = Instant::now() + CEILING;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the daemon never exited; stderr:\n{}",
+                self.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One HTTP/1.1 exchange; the status and the JSON body (`null` when empty).
+pub fn request(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let address = origin.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(CEILING)).unwrap();
+    let payload = body.map(ToString::to_string).unwrap_or_default();
+    let content = if body.is_some() {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        )
+    } else {
+        String::new()
+    };
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{content}Connection: close\r\n\r\n{payload}"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("{method} {path}: no status\n{response}"));
+    let text = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or_default();
+    let json = if text.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(text).unwrap_or_else(|error| panic!("{path}: {error}\n{response}"))
+    };
+    (status, json)
+}
+
+/// The session ids a projection holds, sorted.
+pub fn projection_sessions(db: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let mut statement = conn.prepare("SELECT id FROM session ORDER BY id").unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap()
+}
+
+/// The native session ids a projection holds, sorted.
+pub fn projection_native_sessions(db: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let mut statement = conn
+        .prepare("SELECT native_session_id FROM session ORDER BY native_session_id")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap()
+}
+
+/// `(id, enabled)` of every runtime a projection holds, by id.
+pub fn projection_runtimes(db: &Path) -> Vec<(String, bool)> {
+    let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let mut statement = conn
+        .prepare("SELECT id, enabled FROM agent_runtime ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+/// Stdout of a finished run, after asserting it succeeded.
+pub fn succeeded(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
