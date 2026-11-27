@@ -1,11 +1,19 @@
-//! A store that joins a daemon that already serves. The hub tells its meta
-//! subscribers of every row the joining store brings into the merged view,
-//! whichever warm the store's engine starts with.
+//! A store that joins or leaves a daemon that already serves. The hub tells
+//! its meta subscribers of every row the joining store brings into the merged
+//! view, whichever warm the store's engine starts with, and the store set's
+//! generation moves at every add, remove and reorder and never comes back,
+//! so a value read before a change is never read again.
+
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use rosetta_core::IngestOp;
 use rosetta_core::html_artifacts::{HtmlArtifactPublication, identity};
 use rosetta_core::rows::{ProjectRow, RuntimeRow, SessionRole, SessionRow, StreamState};
-use rosetta_server::{HOME_STORE, Hub, HubConfig, HubItem, Subscription};
+use rosetta_search::{Fts5SidecarSearch, SearchBackend};
+use rosetta_server::{
+    HOME_STORE, Hub, HubConfig, HubItem, ProjectionReader, StoreHandle, StoreSet, Subscription,
+};
 use rosetta_store::hot::Mutation;
 use rosetta_store::{Batch, Store};
 
@@ -170,4 +178,78 @@ fn the_one_store_of_a_hub_warms_as_today() {
     assert_eq!(hub.status().meta_events, 0);
     assert_eq!(hub.owner("h1").as_deref(), Some(HOME_STORE));
     assert_eq!(hub.library_revision(), Some(1));
+}
+
+fn handle(name: &str) -> Arc<StoreHandle> {
+    let db = PathBuf::from(format!("/nonexistent/{name}/store.db"));
+    let search: Arc<dyn SearchBackend> = Arc::new(Fts5SidecarSearch::new(db.clone()));
+    Arc::new(StoreHandle::new(
+        name,
+        db.clone(),
+        Arc::new(ProjectionReader::file(db)),
+        search,
+    ))
+}
+
+#[test]
+fn the_store_sets_generation_moves_at_every_add_remove_and_reorder() {
+    // Rule: the generation moves by one at every change of the set's names
+    // or their order, and at nothing else, so it never comes back to a value
+    // it had.
+    assert_eq!(StoreSet::default().generation(), 0);
+    let set = StoreSet::new(vec![handle("a"), handle("b")]);
+    let start = set.generation();
+    assert_eq!(start, 2, "each store `new` is given is an add");
+
+    set.insert(handle("c"));
+    assert_eq!(set.generation(), start + 1, "an add");
+    set.insert(handle("b"));
+    assert_eq!(set.generation(), start + 1, "a replacement is no add");
+
+    set.set_order(&["a".into(), "b".into(), "c".into()]);
+    assert_eq!(set.generation(), start + 1, "the order did not move");
+    set.set_order(&["zz".into()]);
+    assert_eq!(set.generation(), start + 1, "an unknown name moves nothing");
+    set.set_order(&["c".into()]);
+    assert_eq!(set.generation(), start + 2, "c first: the order moved");
+
+    assert!(set.remove("c").is_some());
+    assert_eq!(set.generation(), start + 3, "a remove");
+    assert!(set.remove("c").is_none());
+    assert_eq!(set.generation(), start + 3, "a remove that removed nothing");
+
+    // The names are as they were at the start; the generation is not.
+    let names: Vec<String> = set.all().iter().map(|store| store.name.clone()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_ne!(set.generation(), start);
+}
+
+#[test]
+fn a_library_value_that_comes_back_is_told_apart_by_the_generation() {
+    // Rule: the library's revision can come back to a value it had (a store
+    // comes and goes), so what a cursor binds is the pair: the store set's
+    // generation, read first, and the revision. The pair never comes back.
+    let alpha = store(project("p1", "/w/app"), session("a1", "p1"), &["review"]);
+    let beta = store(project("p2", "/w/lib"), session("b1", "p2"), &[]);
+    let hub = Hub::new(HubConfig::default(), 1);
+    let set = StoreSet::new(vec![handle("alpha")]);
+    hub.set_stores(vec!["alpha".into()]);
+    hub.warm_store("alpha", alpha.conn()).unwrap();
+    let bound = |set: &StoreSet, hub: &Hub| (set.generation(), hub.library_revision());
+    let before = bound(&set, &hub);
+
+    // A reload adds beta, then a delete takes it out again.
+    set.insert(handle("beta"));
+    hub.set_stores(vec!["alpha".into(), "beta".into()]);
+    hub.warm_store("beta", beta.conn()).unwrap();
+    let with_two = bound(&set, &hub);
+    hub.remove_store("beta", 1);
+    set.remove("beta");
+    let after = bound(&set, &hub);
+
+    assert_eq!(before.1, Some(1));
+    assert_eq!(with_two.1, Some(3));
+    assert_eq!(after.1, before.1, "the revision came back");
+    assert_ne!(after, before, "the pair did not");
+    assert_ne!(after, with_two);
 }

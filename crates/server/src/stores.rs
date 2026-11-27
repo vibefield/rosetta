@@ -16,6 +16,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -162,18 +163,35 @@ impl StoreHandle {
 
 /// The stores a daemon serves, in record order. Names are unique: a handle
 /// of a name already held replaces it in place.
+///
+/// The set keeps a generation: it moves by one at every add, every remove
+/// and every change of the order, and at nothing else, so a value it had is
+/// never read again in this daemon's life. The artifact library's revision
+/// can come back to a value it had once a store comes and goes; a cursor
+/// that binds the generation beside it refuses what was read before.
 #[derive(Default)]
 pub struct StoreSet {
     stores: RwLock<Vec<Arc<StoreHandle>>>,
+    generation: AtomicU64,
 }
 
 impl StoreSet {
+    /// A set of the stores given, in that order: each is an add, so the
+    /// generation starts at the number of names.
     pub fn new(stores: Vec<Arc<StoreHandle>>) -> Self {
         let set = Self::default();
         for store in stores {
             set.insert(store);
         }
         set
+    }
+
+    /// The set's generation. A reader that binds it beside a value read from
+    /// the stores (the library's revision) reads it FIRST: a change that falls
+    /// between the two reads then leaves the older generation bound, which the
+    /// next read refuses, and never the newer one beside an older value.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Every store, in record order.
@@ -186,20 +204,25 @@ impl StoreSet {
     }
 
     /// Add a store at the end of the order, or replace the handle of the
-    /// same name where it stands (a reload restarts a store's engine).
+    /// same name where it stands (a reload restarts a store's engine). Only
+    /// an add moves the generation.
     pub fn insert(&self, store: Arc<StoreHandle>) {
         let mut stores = self.write();
         match stores.iter_mut().find(|held| held.name == store.name) {
             Some(held) => *held = store,
-            None => stores.push(store),
+            None => {
+                stores.push(store);
+                self.next_generation();
+            }
         }
     }
 
     /// Put the named stores first, in the order given; a store the list does
     /// not name keeps its place after them, in its old order. A name the set
-    /// does not hold is skipped.
+    /// does not hold is skipped. The generation moves when the order did.
     pub fn set_order(&self, names: &[String]) {
         let mut stores = self.write();
+        let was: Vec<Arc<StoreHandle>> = stores.clone();
         let mut rest = std::mem::take(&mut *stores);
         for name in names {
             if let Some(at) = rest.iter().position(|store| &store.name == name) {
@@ -207,12 +230,28 @@ impl StoreSet {
             }
         }
         stores.append(&mut rest);
+        if stores
+            .iter()
+            .zip(&was)
+            .any(|(now, before)| now.name != before.name)
+        {
+            self.next_generation();
+        }
     }
 
+    /// Take a store out; a remove that removed one moves the generation.
     pub fn remove(&self, name: &str) -> Option<Arc<StoreHandle>> {
         let mut stores = self.write();
         let at = stores.iter().position(|store| store.name == name)?;
-        Some(stores.remove(at))
+        let removed = stores.remove(at);
+        self.next_generation();
+        Some(removed)
+    }
+
+    /// Called with the write guard held, so a reader of the set never sees
+    /// a change without its generation once the guard is gone.
+    fn next_generation(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<StoreHandle>>> {
