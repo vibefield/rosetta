@@ -906,10 +906,12 @@ fn clamp_limit(limit: Option<i64>, default: i64) -> i64 {
 }
 
 async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
+    // Over several stores each store keeps a health of its own and the answer
+    // is their fold (`health::across`). One store answers as it always has.
+    if state.stores.all().len() > 1 {
+        return Json(crate::health::status_across_stores(&state).await);
+    }
     let search_state = stores::search_backend(&state).state();
-    // Over several stores the library's revision is the hub's one value over
-    // every store it serves (the sum of each store's revision + 1).
-    let several = state.stores.all().len() > 1;
     let daemon = state
         .health
         .as_ref()
@@ -951,11 +953,7 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
                 SearchState::failed()
             },
             daemon,
-            artifacts_revision: if several {
-                state.hub.library_revision()
-            } else {
-                artifacts_revision
-            },
+            artifacts_revision,
         },
         // No readable projection — a fresh install still cold-loading its
         // private file. Status is the app's connectivity truth and answers

@@ -15,6 +15,10 @@ use rosetta_protocol::{
 
 use crate::hub::Hub;
 
+mod across;
+
+pub(crate) use across::status_across_stores;
+
 /// Live cold-start numerators, read on demand. The serve loop installs a
 /// source per phase (a closure over the pipeline's atomic counters), because
 /// the writer thread is blocked inside a backfill call for minutes and can
