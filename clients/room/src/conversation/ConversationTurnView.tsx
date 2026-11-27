@@ -25,7 +25,7 @@ import { LineChevron } from "../components/transcript/glyphs";
 import { ConversationMediaList, ConversationMediaRail, MEDIA_LINES } from "./ConversationMedia";
 import { ConversationProse } from "./ConversationProse";
 import type { ConversationMediaItem } from "./ConversationMedia";
-import { ConversationRunRows, defaultRunRowWords, RUN_ROWS_LINES } from "./ConversationRunRows";
+import { ConversationRunRows, defaultRunRowWords, RUN_ROWS_LINES, rowsOnOpening } from "./ConversationRunRows";
 import type { RunRowsRead, RunRowWords } from "./ConversationRunRows";
 import { knownParts } from "./model";
 import type {
@@ -197,10 +197,15 @@ function Run({ sessionId, turnKey, run, slots }: {
   const keep = slots.keep;
   useEffect(() => (open && keep !== undefined ? keep(sessionId, turnKey) : undefined), [open, keep, sessionId, turnKey]);
   const media = run.media.map((each) => ({ timelineId: each.timeline_id, attachment: each.attachment }));
+  const press = () => {
+    // Opened again over a first read that failed: read again.
+    if (!open) setRows(rowsOnOpening);
+    setOpen((now) => !now);
+  };
   return (
     <div className="tr-conv__part" data-part="run">
       {words !== null && (
-        <button type="button" className="tr-conv__run" aria-expanded={open} onClick={() => setOpen((now) => !now)}>
+        <button type="button" className="tr-conv__run" aria-expanded={open} onClick={press}>
           {drawsSomething(lead) && <span className="tr-conv__run-lead" aria-hidden="true">{lead}</span>}
           <span className="tr-conv__run-words">{words}</span>
           <span className="tr-conv__chev" aria-hidden="true"><LineChevron /></span>

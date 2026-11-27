@@ -10,6 +10,8 @@
 //      press opens the room's gallery, whose code is loaded only then.
 //   4. A prompt stored as a member draws its preview, then its whole text once
 //      it is read through the session; the host's prompt is given the same.
+//   5. A run whose first read of its rows failed says so in the host's line,
+//      whole, and reads them again when it is opened again.
 //
 // Hidden window; no input event is sent (a press is the element's own
 // `click()`). The clip is recorded in the page from a painted canvas.
@@ -146,8 +148,28 @@ async function run() {
     assert.equal(await check(() => window.mediaFixture.textReads), 1);
     console.log("media: a prompt stored as a member drew its preview, then its whole text once read");
 
+    // 5. A run's first read fails: the host's line, whole; opened again, it reads again.
+    const retry = '[data-turn-key="m-r9"] button.tr-conv__run';
+    await click(retry);
+    await until(() => document.querySelector('[data-turn-key="m-r9"] .tr-conv__rows-status')?.textContent === window.mediaFixture.retryFailed,
+      "the failed read should say the host's line, whole");
+    const failedRead = await check(() => ({ reads: window.mediaFixture.retryReads, reasons: [...new Set(window.mediaFixture.retryReasons)] }));
+    assert.deepEqual(failedRead, { reads: 1, reasons: ["The daemon is gone"] }, "the line was handed the read's own reason");
+    await click(retry);
+    await until(() => document.querySelector('[data-turn-key="m-r9"] .tr-conv__rows') === null, "a second press closes it");
+    await click(retry);
+    await until(() => document.querySelectorAll('[data-turn-key="m-r9"] .tr-conv__rows li').length === 1,
+      "opened again, it should read its rows again and draw them");
+    const readAgain = await check(() => ({ reads: window.mediaFixture.retryReads,
+      status: document.querySelector('[data-turn-key="m-r9"] .tr-conv__rows-status')?.textContent ?? null,
+      words: document.querySelector('[data-turn-key="m-r9"] .tr-conv__row-words')?.textContent ?? "" }));
+    assert.equal(readAgain.reads, 2);
+    assert.equal(readAgain.status, null, "no line of the failure is left");
+    assert.ok(readAgain.words.includes("npm run lint"), readAgain.words);
+    console.log("media: a run whose first read failed said the host's line, and read again when opened again");
+
     assert.deepEqual(errors, []);
-    console.log("PASS: a video's first frame and play in place, a run's rows read once, a picture large and its gallery, a stored prompt whole.");
+    console.log("PASS: a video's first frame and play in place, a run's rows read once, a picture large and its gallery, a stored prompt whole, a failed run read again.");
   } catch (error) {
     failed = true;
     console.error(error);

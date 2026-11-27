@@ -21,7 +21,12 @@ import {
   turnSlotsOf,
 } from "../../room/src/conversation/ConversationTurnView.tsx";
 import { ConversationMediaList, lengthText, mediaFactOf } from "../../room/src/conversation/ConversationMedia.tsx";
-import { ConversationRunRows, defaultRunRowWords, RUN_ROWS_WORDS } from "../../room/src/conversation/ConversationRunRows.tsx";
+import {
+  ConversationRunRows,
+  defaultRunRowWords,
+  RUN_ROWS_WORDS,
+  rowsOnOpening,
+} from "../../room/src/conversation/ConversationRunRows.tsx";
 import { defaultRunWords } from "../../room/src/conversation/words.ts";
 import * as entry from "../../room/src/conversation/index.ts";
 import { createConversationDemo } from "../../room/src/fixtures/index.ts";
@@ -402,6 +407,18 @@ test("a run's rows say the room's line words by default, and the host's when it 
   const failed = inside("", createElement(ConversationRunRows, { run, read: () => new Promise(() => {}), rowWords: () => null,
     state: { rows: [], cursor: null, reading: false, failed: "The daemon is gone" }, onState() {} }));
   assert.ok(failed.includes(`${RUN_ROWS_WORDS.failed}. The daemon is gone`));
+});
+
+test("a run opened again over a first read that failed reads again; anything it read stays", () => {
+  // The read itself, failing and then answering, is in a window (conversation-media.electron.mjs): a server render
+  // runs no read.
+  const failedFirst = { rows: [], cursor: null, reading: false, failed: "The daemon is gone" };
+  assert.equal(rowsOnOpening(failedFirst), null, "nothing was read: read again");
+  assert.equal(rowsOnOpening(null), null);
+  const read = { rows: [reply(2, "a row")], cursor: null, reading: false, failed: null };
+  assert.equal(rowsOnOpening(read), read, "what was read is drawn again, and nothing is read");
+  const earlierFailed = { rows: [reply(2, "a row")], cursor: "w|1", reading: false, failed: "The daemon is gone" };
+  assert.equal(rowsOnOpening(earlierFailed), earlierFailed, "an earlier page that failed is asked again by its own press");
 });
 
 /* ── the static graph ────────────────────────────────────────────────── */

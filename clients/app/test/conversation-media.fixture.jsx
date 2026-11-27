@@ -1,11 +1,14 @@
-// Three turns of the conversation view, drawn alone with no daemon: one whose
+// Four turns of the conversation view, drawn alone with no daemon: one whose
 // reply sent a video and whose run can be opened, one whose reply sent one
-// picture, and one whose prompt is stored as a member. The video is recorded
-// in this page from a painted canvas, and the host's address for it
-// (`mediaAssetUrl`) is an object URL, which honours byte ranges, offered before
-// play (`mediaFirstFrame`). Every read the turn makes of its run's rows is
+// picture, one whose prompt is stored as a member, and one whose run's first
+// read fails and whose second answers. The video is recorded in this page from
+// a painted canvas, and the host's address for it (`mediaAssetUrl`) is an
+// object URL, which honours byte ranges, offered before play
+// (`mediaFirstFrame`). Every read the turns make of their runs' rows is
 // counted. The member's whole text is answered once the test calls
-// `releaseText()`; every prompt the host is given is logged.
+// `releaseText()`; every prompt the host is given is logged. The fourth turn
+// says the failed read in the host's own line (`words.runFailed`), and every
+// reason that line is handed is logged.
 import { useMemo } from "react";
 import { createRoot } from "react-dom/client";
 import { ConversationGalleryHost } from "../../room/src/conversation/ConversationMedia";
@@ -21,7 +24,8 @@ const VIDEO = "a1".repeat(32);
 const PICTURE = "b2".repeat(32);
 const PASTE = "c3".repeat(32);
 const log = { rowReads: 0, media: 0, images: [], ready: false, error: null, textReads: 0, prompts: [],
-  preview: "The first lines of a long paste", whole: "The first lines of a long paste, and every line after them." };
+  preview: "The first lines of a long paste", whole: "The first lines of a long paste, and every line after them.",
+  retryReads: 0, retryReasons: [], retryFailed: "These steps could not be read." };
 let releaseText = () => {};
 const textGate = new Promise((resolve) => {
   releaseText = resolve;
@@ -56,6 +60,9 @@ const run = {
   first_ordinal: 2, last_ordinal: 3, first_at: T0 + 2000, last_at: T0 + 3000, tools: 2, mcp: [],
   kinds: [{ kind: "shell", count: 2 }], thoughts: 0, failed: 0, running: 0, media: [], media_omitted: 0,
 };
+const RETRY_ROWS = [shell(10, "npm run lint")];
+const retryRun = { ...run, first_ordinal: 10, last_ordinal: 10, first_at: T0 + 10000, last_at: T0 + 10000, tools: 1,
+  kinds: [{ kind: "shell", count: 1 }] };
 const turnOf = (key, first, last, parts) => ({
   key, session_id: "m", first_ordinal: first, last_ordinal: last, prompt: prompt(first, "Show me what you made."),
   parts, parts_omitted: 0, tools: 2, mcp: [], kinds: [{ kind: "shell", count: 2 }], thoughts: 0, failed: 0, running: 0,
@@ -151,6 +158,20 @@ function Fixture({ clipUrl, picture }) {
     log.prompts.push(prompt.text);
     return drawn;
   } }, { readRows: () => Promise.reject(new Error("no run in this turn")) }), []);
+  const retryTurn = turnOf("m-r9", 9, 11, [
+    { kind: "run", run: retryRun },
+    { kind: "reply", row: reply(11, "Linted.", []) },
+  ]);
+  const retrySlots = useMemo(() => turnSlotsOf({ words: { runFailed: (reason) => {
+    log.retryReasons.push(reason);
+    return log.retryFailed;
+  } } }, {
+    readRows: async () => {
+      log.retryReads += 1;
+      if (log.retryReads === 1) throw new Error("The daemon is gone");
+      return { entries: RETRY_ROWS, watermark: "w", cursor: null };
+    },
+  }), []);
   return (
     <PartsContext.Provider value={value}>
       <ConversationGalleryHost homeDir={null} onReceipt={() => {}}>
@@ -158,6 +179,7 @@ function Fixture({ clipUrl, picture }) {
           <ConversationTurnView sessionId="m" turn={videoTurn} index={0} lead={false} slots={slots} />
           <ConversationTurnView sessionId="m" turn={pictureTurn} index={1} lead={false} slots={slots} />
           <ConversationTurnView sessionId="m" turn={pasteTurn} index={2} lead={false} slots={pasteSlots} />
+          <ConversationTurnView sessionId="m" turn={retryTurn} index={3} lead={false} slots={retrySlots} />
         </div>
       </ConversationGalleryHost>
     </PartsContext.Provider>

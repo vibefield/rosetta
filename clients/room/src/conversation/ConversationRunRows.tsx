@@ -1,7 +1,8 @@
 // A run's rows, read when the reader opens its line: one quiet line each, in
 // the order the agent wrote them. Nothing is read until the line opens, and
 // what was read stays with the run while its turn is drawn, so closing and
-// opening it again reads nothing.
+// opening it again reads nothing. A first read that failed and left nothing is
+// read again when the line is opened again.
 import { useEffect } from "react";
 import type { TimelineEntry, TimelinePage, TurnRun } from "@vibefield/rosetta-protocol";
 import { ledgerLine } from "../lib/transcript/ledger";
@@ -66,6 +67,13 @@ export interface RunRowsRead {
 }
 
 export const UNREAD_RUN_ROWS: RunRowsRead = Object.freeze({ rows: Object.freeze([]), cursor: null, reading: true, failed: null });
+
+/** What a run holds when the reader opens it again: a first read that failed
+ * and left nothing is let go, so the rows are read again; anything read stays
+ * (an earlier page that failed is asked again by its own press). */
+export function rowsOnOpening(held: RunRowsRead | null): RunRowsRead | null {
+  return held !== null && held.failed !== null && held.rows.length === 0 && !held.reading ? null : held;
+}
 
 export interface ConversationRunRowsProps {
   readonly run: TurnRun;
