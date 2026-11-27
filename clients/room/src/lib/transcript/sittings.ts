@@ -11,6 +11,7 @@
 // Pure over the ordered entries' `at`. `now` is a parameter, never a clock read.
 import type { TimelineEntry } from "@vibefield/rosetta-protocol";
 import { clockShort, dayLabel } from "../format";
+import { drawsNoMarker } from "./turns";
 
 /** A silence this long or longer means the reader left and came back. */
 export const SITTING_PAUSE_MS = 15 * 60_000;
@@ -246,9 +247,10 @@ export function dayList(list: readonly Sitting[]): DayEntry[] {
   return days;
 }
 
-/** `3 sittings` on the session row — the same count, from the same threshold. */
+/** `3 sittings` on the session row — the same count, from the same threshold,
+ * over the same rows the document cuts: those the reader draws. */
 export function sittingCount(rows: readonly TimelineEntry[], now = Date.now()): number {
-  return sittings(rows, now).length;
+  return sittings(rows.filter((row) => !drawsNoMarker(row)), now).length;
 }
 
 /**

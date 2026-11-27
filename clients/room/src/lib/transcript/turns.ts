@@ -488,7 +488,8 @@ function thinkingSegment(
 
 /** A row the fold draws nothing for: a turn's end whose outcome is finished.
  * Whoever anchors a line or a count on a row asks this first (`activityCuts`,
- * the tail's arrivals), so no line or count is anchored on a finished end. */
+ * the tail's arrivals, the sittings), so no line or count is anchored on a
+ * finished end. */
 export function drawsNoMarker(row: TimelineEntry): boolean {
   return row.body.type === "notice" && row.body.notice.type === "turn_ended" &&
     row.body.notice.outcome === "finished";

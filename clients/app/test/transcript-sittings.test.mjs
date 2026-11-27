@@ -18,6 +18,7 @@ import {
 // The pill's new names are read off the module whole, so a build without them fails its own rows, not the file.
 import * as transcript from "../../room/src/lib/transcript/index.ts";
 import { pillText } from "../../room/src/components/transcript/DayPill.tsx";
+import { transcriptModel } from "../../room/src/components/transcript/document-model.ts";
 
 let seq = 0;
 const at = (y, mo, d, h, mi, s = 0) => new Date(y, mo - 1, d, h, mi, s).getTime();
@@ -36,7 +37,7 @@ function row(stamp, over = {}) {
     at: stamp,
     model: null,
     effort: null,
-    body: { type: "agent", text: { type: "inline", text: "x" }, attachments: [], citations: [] },
+    body: over.body ?? { type: "agent", text: { type: "inline", text: "x" }, attachments: [], citations: [] },
     parent_tool_native_id: null,
     usage: { input: null, output: null, cache_read: null, cache_write: null, thinking: null },
     provenance: { agent_version: null, src_cursor: null, src_offset: null },
@@ -193,6 +194,56 @@ describe("the day list the pill opens into", () => {
   it("sittingCount is the same figure the session row shows", () => {
     const rows = [row(at(2026, 9, 1, 9, 0)), row(at(2026, 9, 1, 12, 0))];
     assert.equal(sittingCount(rows, at(2026, 9, 1, 16, 0)), 2);
+  });
+});
+
+// A turn that finished draws nothing, so the sittings are cut over the rows the reader draws: such an end opens no
+// sitting, is counted in none and is no day's target, and a pause is measured from the last row drawn before it.
+describe("a turn that finished cuts no sitting", () => {
+  const ended = (stamp, outcome) =>
+    row(stamp, { body: { type: "notice", notice: { type: "turn_ended", outcome, reason: null } } });
+  const end = (stamp) => ended(stamp, "finished");
+  const seen = at(2026, 9, 2, 16, 0);
+  /** Each day of the menu, its count and whether its target is a sitting the document draws. */
+  const menu = (model) => {
+    const drawn = new Set(model.plan.map((planned) => planned.sitting.key));
+    return model.days.map((day) => [day.dayLabel, day.sittingCount, drawn.has(day.firstSittingKey)]);
+  };
+
+  it("an end just past midnight makes no extra sitting and no dead day entry", () => {
+    const rows = [row(at(2026, 9, 1, 23, 59, 30)), end(at(2026, 9, 2, 0, 0, 30))];
+    assert.equal(sittingCount(rows, seen), 1);
+    const model = transcriptModel(rows, null, null, seen);
+    assert.equal(model.sittings.length, 1);
+    assert.deepEqual(menu(model), [["Yesterday", 1, true]]);
+  });
+
+  it("the day after such an end counts the sittings it draws, and lands on the first", () => {
+    const next = row(at(2026, 9, 2, 9, 0));
+    const rows = [row(at(2026, 9, 1, 23, 59, 30)), end(at(2026, 9, 2, 0, 0, 30)), next];
+    assert.equal(sittingCount(rows, seen), 2);
+    const model = transcriptModel(rows, null, null, seen);
+    assert.deepEqual(menu(model), [["Yesterday", 1, true], ["Today", 1, true]]);
+    assert.equal(model.days[1].firstSittingKey, next.timeline_id);
+  });
+
+  it("a pause is measured between drawn rows", () => {
+    const reply = row(at(2026, 9, 2, 10, 0));
+    const next = row(at(2026, 9, 2, 11, 0));
+    const rows = [reply, end(at(2026, 9, 2, 10, 20)), next];
+    assert.equal(sittingCount(rows, seen), 2);
+    const model = transcriptModel(rows, null, null, seen);
+    assert.deepEqual(model.sittings.map((sitting) => sitting.key), [reply.timeline_id, next.timeline_id]);
+    assert.equal(model.sittings[1].pauseMs, 60 * 60_000);
+    assert.equal(model.sittings[1].resumedAt, next.at);
+    assert.deepEqual(menu(model), [["Today", 2, true]]);
+  });
+
+  it("a failed end is drawn, so it still cuts as any row does", () => {
+    const failed = ended(at(2026, 9, 2, 10, 20), "failed");
+    const rows = [row(at(2026, 9, 2, 10, 0)), failed, row(at(2026, 9, 2, 11, 0))];
+    assert.equal(sittingCount(rows, seen), 3);
+    assert.equal(transcriptModel(rows, null, null, seen).sittings[1].key, failed.timeline_id);
   });
 });
 

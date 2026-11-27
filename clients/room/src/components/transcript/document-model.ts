@@ -17,6 +17,7 @@ import { useMemo } from "react";
 import type { SessionRow, TimelineEntry } from "@vibefield/rosetta-protocol";
 import type { DayEntry, DocumentOptions, Sitting, Turn } from "../../lib/transcript";
 import { calendarDayKey, dayList, documentTurns, sittings } from "../../lib/transcript";
+import { drawsNoMarker } from "../../lib/transcript/turns";
 import type { PlannedSitting } from "./document-plan";
 import { documentPlan } from "./document-plan";
 
@@ -86,8 +87,11 @@ export function transcriptModel(
   options: DocumentOptions = {},
 ): TranscriptModel {
   // Sittings first: a run never straddles a pill, so the turns are cut at
-  // every sitting's first row (`cutBefore`) before they are folded.
-  const list = sittings(rows, now);
+  // every sitting's first row (`cutBefore`) before they are folded. They are
+  // cut over the rows the reader draws: a turn that finished draws nothing,
+  // so it opens no sitting, is counted in none and is no day's target, and a
+  // pause is measured from the last row drawn before it.
+  const list = sittings(rows.filter((row) => !drawsNoMarker(row)), now);
   const gaps = buildGaps(rows);
   const cutBefore = new Set(
     [...(options.cutBefore ?? gaps.keys()), ...list
