@@ -998,6 +998,53 @@ fn case_03_a_file_whose_content_names_another_session_is_refused() {
 }
 
 #[test]
+fn a_stray_copy_of_a_chosen_sessions_transcript_is_refused_alone() {
+    let world = World::new();
+    let good = world.session("good", "/w/app", "good body");
+    let other = world.session("other", "/w/app", "other body");
+    // What a whole read makes of `good`, before any copy exists.
+    let mut whole = Run::new();
+    whole.ingest(&world, &BY_NAME, &plain()).unwrap();
+    // A byte copy of `good`'s transcript beside it, under a name that gives
+    // another session: a backup, or an agent's own duplicate.
+    let copy = "sessions/+w+app/good-copy.jsonl";
+    std::fs::copy(world.root.join(&good), world.root.join(copy)).unwrap();
+
+    let mut run = Run::new();
+    let opts = world.options(taking_in(&["/w/app"], &[]));
+    let (report, files) = run.ingest(&world, &BY_NAME, &opts).unwrap();
+
+    // The copy is refused and counted, and nothing of it is kept.
+    assert_eq!(report.files_skimmed, 3);
+    assert_eq!(report.files_mismatched, 1);
+    assert_eq!(
+        report.selection_notes(KIND),
+        ["named: 1 files picked by name did not match their content; not read"]
+    );
+    assert_eq!(
+        paths(&files),
+        BTreeSet::from([good.as_str(), other.as_str()])
+    );
+    assert!(
+        queries::cursor_state(run.store.conn(), &world.runtime.id, copy)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!run.ledger_text().contains(copy));
+    // The session it copies keeps its own transcript: it is withheld from
+    // nothing, and is what a whole read makes of it.
+    assert!(report.excluded_sessions.is_empty());
+    assert_eq!(selected(&report), ["good", "other"]);
+    assert_eq!(run.natives(), natives(&["good", "other"]));
+    assert_eq!(
+        run.journaled_sessions(),
+        BTreeSet::from(["good".to_owned(), "other".to_owned()])
+    );
+    let id = world.id("good");
+    assert_eq!(identity(&run, &id), identity(&whole, &id));
+}
+
+#[test]
 fn case_05_exclude_wins_over_include_and_an_earlier_stores_source_subtracts() {
     let world = World::new();
     let a = world.session("a", "/w/app", "alpha body");

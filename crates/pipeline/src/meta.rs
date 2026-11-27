@@ -103,7 +103,12 @@ pub struct MetaReport {
     pub stats: ApplyStats,
     /// Files a pass picked by name whose content named another session, or
     /// a working folder outside the projects they were picked for. Nothing
-    /// of the session such a file named was kept.
+    /// of such a file is kept. A transcript whose name gives a session and
+    /// whose content names another is refused alone: the session its
+    /// content named is judged by its own sources, and is withheld (and
+    /// reported in [`MetaReport::excluded_sessions`]) only when the pass
+    /// verified no source of its own. Any other mismatch withholds the
+    /// session the content named, with every source of it.
     pub files_mismatched: usize,
     /// Native ids the runtime's source takes in by session for which the
     /// pass picked no path, and which no database confirmed.
@@ -204,6 +209,13 @@ struct MetaOutput {
     /// Each identified source as its content named it, noted only under a
     /// selection: what was picked by name is checked against these.
     skims: Vec<verify::SkimNote>,
+    /// The session each picked transcript's name gives, keyed as its source
+    /// is rostered. Empty in a pass that picks nothing by name.
+    named_sessions: BTreeMap<String, String>,
+    /// Transcripts whose content named another session than their name
+    /// gives: the path each is rostered by, and the session id its content
+    /// named. Refused before anything of them was kept.
+    refused: Vec<(String, String)>,
 }
 
 pub fn meta_ingest(
@@ -416,6 +428,7 @@ pub(crate) fn plan_inventory(
                 instrument,
             )?;
             output.take_in = Some(picked.ids.clone());
+            output.named_sessions = verify::named_sessions(&picked.named);
             report.project_clause_skipped = picked.project_clause_skipped;
             report.sessions_not_found = picked.not_found.len();
             Some(picked)
@@ -895,6 +908,20 @@ fn admit_identified(
 ) {
     let sessions_before = output.sessions.len();
     let session_id = ids::session_id(&runtime.id, &native_session_id);
+    // A transcript picked by a name that gives its session must hold that
+    // session. One that holds another (a copy, a file renamed) is refused
+    // alone, before anything of it is kept: no row, no op, no project, no
+    // source, no link. The session its content named is judged by its own
+    // sources (`verify::settle`).
+    if source.driver == StreamDriver::JsonLines
+        && output
+            .named_sessions
+            .get(&source.relative_path)
+            .is_some_and(|named| *named != native_session_id)
+    {
+        output.refused.push((source.relative_path, session_id));
+        return;
+    }
     output.admission.observe(&runtime.id, &session_id, &skim);
     if output.selection.is_some() {
         output.skims.push(verify::SkimNote {

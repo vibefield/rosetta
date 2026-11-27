@@ -8,7 +8,12 @@
 //!   reports must be the one the name gives, or lie in the tree of the
 //!   session the name gives; and a source picked only because its folder's
 //!   name is under a taken-in project must report a working folder under one.
-//!   A source that fails is refused: the session its content named is
+//!   A transcript whose name gives a session and whose content names
+//!   another is refused alone, before anything of it is merged (a copy of a
+//!   chosen session's transcript must not take that session down with it):
+//!   the session its content named is judged by its own sources, and is
+//!   withheld only when the pass verified none. Any other source that fails
+//!   is refused with its session: the session its content named is
 //!   withheld with every other source of it.
 //! - **Select**, in every pass under a selection. Each session is judged on
 //!   its ROOT session (a child goes where its root goes) by
@@ -283,6 +288,17 @@ fn name_of<'a>(named: &'a BTreeMap<String, NamedPath>, note: &SkimNote) -> Optio
     }
 }
 
+/// The session each picked path's name gives, keyed as `named` is: what a
+/// transcript read from that path must hold before anything of it is merged
+/// (`admit_identified`). A name that gives only the tree is checked here, in
+/// [`settle`], once every source of the pass has told its links.
+pub(super) fn named_sessions(named: &BTreeMap<String, NamedPath>) -> BTreeMap<String, String> {
+    named
+        .iter()
+        .filter_map(|(path, name)| Some((path.clone(), name.session.clone()?)))
+        .collect()
+}
+
 /// The file a source was read from: a document's members share theirs.
 fn file_of(note: &SkimNote) -> &str {
     match note.driver {
@@ -372,6 +388,11 @@ pub(super) fn settle(
 ) -> Result<Settled, PipelineError> {
     let mut settled = Settled::default();
 
+    // A document's members are one file: it is counted once, however many
+    // of its members it refused.
+    let mut refused = BTreeSet::new();
+    // Sessions a source of this pass was verified to hold.
+    let mut held = BTreeSet::new();
     if let Some(picked) = &picked {
         let chain = Chain {
             skims: &admission.parents,
@@ -381,17 +402,27 @@ pub(super) fn settle(
                 .map(|row| (row.id.as_str(), row))
                 .collect(),
         };
-        // A document's members are one file: it is counted once, however
-        // many of its members it refused.
-        let mut refused = BTreeSet::new();
         for note in &output.skims {
-            if !verified(picked, output.take_in.as_ref(), runtime, &chain, note) {
+            if verified(picked, output.take_in.as_ref(), runtime, &chain, note) {
+                held.insert(note.session_id.as_str());
+            } else {
                 settled.withheld.insert(note.session_id.clone());
                 refused.insert(file_of(note));
             }
         }
-        settled.mismatched = refused.len();
+    } else {
+        held.extend(output.skims.iter().map(|note| note.session_id.as_str()));
     }
+    // A transcript refused before it was merged left nothing in the pass.
+    // The session its content named stays when a source of its own was
+    // verified; with none, it is withheld, as a refusal withholds it.
+    for (file, session) in &output.refused {
+        refused.insert(file.as_str());
+        if !held.contains(session.as_str()) {
+            settled.withheld.insert(session.clone());
+        }
+    }
+    settled.mismatched = refused.len();
 
     let mut family = Family::new(store, &output.sessions, &output.skims, whole);
     // Each session of the pass: whether the selection keeps it and, for a

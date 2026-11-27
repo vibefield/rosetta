@@ -212,6 +212,13 @@ impl AdmissionSources {
                 break;
             }
             let batch: Vec<_> = batch.into_values().collect();
+            if by_name {
+                // A re-read transcript is held to its name as the
+                // inventory's was, before anything of it is merged.
+                output
+                    .named_sessions
+                    .extend(verify::named_sessions(&pick::names_of(adapter, &batch)));
+            }
             inventory::read_inventory(
                 adapter,
                 runtime,
@@ -237,10 +244,18 @@ impl AdmissionSources {
                 }
             }
         }
+        // A source refused for naming another session than its name gives
+        // changed identity all the same: a full admission settles it.
         let identities: BTreeMap<_, _> = output
             .files
             .iter()
             .map(|file| (file.relative_path.as_str(), file.session_id.as_str()))
+            .chain(
+                output
+                    .refused
+                    .iter()
+                    .map(|(path, session)| (path.as_str(), session.as_str())),
+            )
             .collect();
         let requires_admission = files.iter().any(|file| {
             identities
