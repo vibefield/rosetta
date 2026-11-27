@@ -48,6 +48,10 @@ import type { TimelineMeta } from "./generated/TimelineMeta";
 import type { TimelineMetaPlanSource } from "./generated/TimelineMetaPlanSource";
 import type { TurnOutline } from "./generated/TurnOutline";
 import type { TurnPage } from "./generated/TurnPage";
+import type { DeleteStoreResponse } from "./generated/DeleteStoreResponse";
+import type { ReloadResponse } from "./generated/ReloadResponse";
+import type { StoreSessionsResponse } from "./generated/StoreSessionsResponse";
+import type { StoresResponse } from "./generated/StoresResponse";
 import type { ToolInteraction } from "./generated/ToolInteraction";
 import type { PricingResponse } from "./generated/PricingResponse";
 import type { UsageResponse } from "./generated/UsageResponse";
@@ -780,6 +784,48 @@ export class RosettaClient {
    * was priced with. */
   pricing(signal?: AbortSignal): Promise<PricingResponse> {
     return this.request("/api/pricing", withSignal(signal));
+  }
+
+  /** Every store the daemon holds, named by its enrollment record or not:
+   * state, sources, owned sessions, size and readiness. Bearer only. */
+  stores(signal?: AbortSignal): Promise<StoresResponse> {
+    return this.request("/api/stores", withSignal(signal));
+  }
+
+  /** One page of the top-level sessions a store owns, ordered by session id;
+   * follow `next` until it is null. Bearer only. */
+  storeSessions(
+    name: string,
+    options: { limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<StoreSessionsResponse> {
+    return this.request(
+      `/api/stores/${encodeURIComponent(name)}/sessions${queryString({
+        limit: options.limit,
+        cursor: options.cursor,
+      })}`,
+      withSignal(signal),
+    );
+  }
+
+  /** Have the daemon read its enrollment record again and apply what changed
+   * while running. It answers once every newly named session is listed, or
+   * when `waitMs` (the daemon's own default unless asked) runs out. A record
+   * it refuses changes nothing. Bearer only. */
+  reloadEnrollment(options: { waitMs?: number } = {}, signal?: AbortSignal): Promise<ReloadResponse> {
+    return this.request(`/api/enrollment/reload${queryString({ wait_ms: options.waitMs })}`, {
+      method: "POST",
+      ...withSignal(signal),
+    });
+  }
+
+  /** Delete one store the record no longer names in its stores: its folder
+   * leaves every list at once, then the disk. Bearer only. */
+  deleteStore(name: string, signal?: AbortSignal): Promise<DeleteStoreResponse> {
+    return this.request(`/api/stores/${encodeURIComponent(name)}/delete`, {
+      method: "POST",
+      ...withSignal(signal),
+    });
   }
 
   /** A restarted app-owned daemon may bind another port. Abort old requests
