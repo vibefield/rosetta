@@ -1,8 +1,9 @@
 // The conversation view's feed: what it holds of a chain of sessions read by
 // turns, and what it reads next. It opens at the end from one snapshot, reads
 // pages around what is in view, holds at most 400 bodies, 8 MiB of reply text
-// and three open sessions, keeps what it holds through a reset, a dropped
-// socket or a not_found, and says when it cannot read at all.
+// (beyond what is in reach, which it never lets go) and three open sessions,
+// keeps what it holds through a reset, a dropped socket or a not_found, and
+// says when it cannot read at all.
 //
 // No DOM and no daemon: the demo's port, or a small port written here, with a
 // clock the test drives.
@@ -238,19 +239,24 @@ test("at most 400 bodies are held through 1,000 turns: the farthest go first, ne
   feed.dispose();
 });
 
-/** A session of `count` turns, each replying `bytes` of text; turn `openAt` is still at work. */
-function bigPort({ count, bytes, openAt }) {
+/** A session of `count` turns, each replying `bytes` of text `replies` times; turn `openAt` is still at work. With
+ * `later`, a page answers on a later turn of the event loop, as a socket does. */
+function bigPort({ count, bytes, openAt = -1, replies = 1, later = false }) {
   const text = "x".repeat(bytes);
   const T0 = Date.UTC(2026, 0, 5, 10);
+  const stride = replies + 2;
   const row = (ordinal, body) => ({ timeline_id: `big-r${ordinal}`, session_id: "big", ordinal, at: T0 + ordinal, body });
   const turns = Array.from({ length: count }, (_, i) => ({
-    key: `big-r${3 * i + 1}`, session_id: "big", first_ordinal: 3 * i + 1, last_ordinal: 3 * i + 2,
-    prompt: row(3 * i + 1, { type: "user", text: { type: "inline", text: `Question ${i}` }, attachments: [] }),
-    parts: [{ kind: "reply", row: row(3 * i + 2, { type: "agent", text: { type: "inline", text }, attachments: [], citations: [] }) }],
-    parts_omitted: 0, tools: 0, mcp: [], kinds: [], thoughts: 0, failed: 0, running: 0, first_at: T0 + 3 * i, last_at: T0 + 3 * i + 1,
-    outcome: { state: i === openAt ? "open" : "finished", reason: null, at: null },
+    key: `big-r${stride * i + 1}`, session_id: "big", first_ordinal: stride * i + 1, last_ordinal: stride * i + 1 + replies,
+    prompt: row(stride * i + 1, { type: "user", text: { type: "inline", text: `Question ${i}` }, attachments: [] }),
+    parts: Array.from({ length: replies }, (_, r) => ({
+      kind: "reply", row: row(stride * i + 2 + r, { type: "agent", text: { type: "inline", text }, attachments: [], citations: [] }),
+    })),
+    parts_omitted: 0, tools: 0, mcp: [], kinds: [], thoughts: 0, failed: 0, running: 0, first_at: T0 + stride * i,
+    last_at: T0 + stride * i + replies, outcome: { state: i === openAt ? "open" : "finished", reason: null, at: null },
   }));
   const outline = { session_id: "big", watermark: "w", withheld: false, turns: turns.map(markOfTurn) };
+  let pages = 0;
   const client = {
     subscribeTurns(_id, handlers, options) {
       queueMicrotask(() => {
@@ -261,6 +267,8 @@ function bigPort({ count, bytes, openAt }) {
     },
     turnOutline: async () => outline,
     async turns(_id, options) {
+      pages += 1;
+      if (later) await new Promise((resolve) => setImmediate(resolve));
       const within = turns.filter((turn) => turn.first_ordinal < (options.before ?? Number.POSITIVE_INFINITY));
       const shown = within.slice(-(options.limit ?? 20));
       return { session_id: "big", watermark: "w", turns: shown, more_before: within.length > shown.length, withheld: false };
@@ -269,7 +277,7 @@ function bigPort({ count, bytes, openAt }) {
     readAsset: async () => new Uint8Array(0),
     readTextAsset: async () => "",
   };
-  return { port: { open: () => client, close() {} }, turns, outline };
+  return { port: { open: () => client, close() {} }, turns, outline, pages: () => pages };
 }
 
 test("at most 8 MiB of reply text is held, and a turn still at work is never let go", async () => {
@@ -292,6 +300,38 @@ test("at most 8 MiB of reply text is held, and a turn still at work is never let
   assert.ok(most > 6 * 1024 * 1024, `the walk filled the bound (${most})`);
   assert.equal(feed.body("big", turns[150].key), null, "a far turn went");
   feed.dispose();
+});
+
+test("what is in reach is never let go: past 8 MiB in view and around it, a still reader reads each page once", async () => {
+  // 120 turns of eight 32 KiB replies (the store's inline cap): 256 KiB a turn. The turns in view and 20 on either
+  // side, with the chain's newest 20, hold about 16 MiB, twice the bound. A page answers on a later turn of the loop.
+  const { port, turns, pages } = bigPort({ count: 120, bytes: 32 * 1024, replies: 8, later: true });
+  assert.equal(replyBytesOf(turns[0]), 8 * 32 * 1024);
+  const feed = feedOver(port);
+  feed.setChain(["big"]);
+  await settle();
+  const [session] = feed.state().sessions;
+  let versions = 0;
+  feed.subscribe(() => {
+    versions += 1;
+  });
+  view(feed, session, 60, 62); // one viewport, never moved again
+  await settle(40);
+  const read = { pages: pages(), versions, held: feed.held() };
+  await settle(400);
+  const still = { pages: pages(), versions, held: feed.held() };
+  const heldOf = (from, to) => turns.slice(from, to).filter((turn) => feed.body("big", turn.key) !== null).length;
+  const inReach = heldOf(40, 83);
+  const beyond = heldOf(0, 40) + heldOf(83, 100);
+  const newest = heldOf(100, 120);
+  feed.dispose();
+  assert.deepEqual(still, read, "a still reader causes no more reads and no more changes");
+  assert.equal(read.pages, 3, "three pages reach turns 40 to 82");
+  assert.equal(inReach, 43, "every turn in reach is held");
+  assert.equal(newest, 20, "and the chain's newest 20");
+  assert.equal(beyond, 0, "and nothing else");
+  assert.equal(read.held.replyBytes, 63 * 8 * 32 * 1024, "what is in reach passes the bound alone");
+  assert.ok(read.held.replyBytes > CONVERSATION_FEED_LIMITS.replyBytes);
 });
 
 /* ── the sessions: at most three open, only the last subscribed ──────── */

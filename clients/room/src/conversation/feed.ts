@@ -7,9 +7,11 @@
 //   the view at the end, with the session's outline. Earlier sessions are read,
 //   never subscribed, as the reader reaches them (near the top of what is held).
 // - Bodies are read in pages of 20 turns, for the turns in view and 20 on
-//   either side. At most 400 bodies and 8 MiB of reply text are held: the
-//   farthest from the view go first, never the chain's newest 20, a turn the
-//   view keeps (a run open in it) or a turn still at work. Outlines are kept.
+//   either side (in reach). At most 400 bodies and 8 MiB of reply text are
+//   held: the farthest from the view go first, never a turn in reach, the
+//   chain's newest 20, a turn the view keeps (a run open in it) or a turn still
+//   at work. What is in reach is held whole even when it alone passes the
+//   bound: a body let go there would be read again at once. Outlines are kept.
 // - At most three sessions are open at once: the newest always, and the two
 //   nearest the view. Every open is followed by exactly one close. The leases
 //   are the view's ONE set, which the parts of each turn read through too, so a
@@ -668,6 +670,9 @@ export function createConversationFeed(options: ConversationFeedOptions): Conver
         if ((kept.get(keyOf(rec.id, key)) ?? 0) > 0) continue;
         if (body.outcome.state === "open" || body.running > 0) continue;
         const far = position === null ? Number.POSITIVE_INFINITY : position < w.lo ? w.lo - position : position > w.hi ? position - w.hi : 0;
+        // In reach: the next step would read it again and let another go, so a
+        // still reader would see reads without end.
+        if (far === 0) continue;
         candidates.push({ rec, key, far });
       }
     }
