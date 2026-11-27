@@ -444,3 +444,5 @@ export type {
   RuntimeTimes,
   SessionKind,
 } from "./cold-import";
+export { createConversationDemo } from "./conversation";
+export type { ConversationDemo, ConversationDemoOptions } from "./conversation";

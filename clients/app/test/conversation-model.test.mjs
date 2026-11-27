@@ -1,14 +1,16 @@
 // The conversation view's ground: where every row stands, which rows carry the
 // agent's lead, a row's estimated height, the reader's rules for a turn's state
-// and parts, and rosetta's own default words.
+// and parts, rosetta's own default words, and the synthetic conversation the
+// view, its bench and a host's catalog draw it with.
 //
-// Pure: no DOM, no daemon.
+// Pure: no DOM, no daemon. The demo's port is the only "daemon" here.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CursorExpiredError } from "../../ts/client.ts";
+import { crc32, inflateSync } from "node:zlib";
+import { ApiRequestError, CursorExpiredError } from "../../ts/client.ts";
 import { importGraph } from "./support/import-graph.mjs";
 import {
   conversationLeads,
@@ -24,6 +26,7 @@ import {
   defaultRequestWords,
   defaultRunWords,
 } from "../../room/src/conversation/words.ts";
+import { createConversationDemo } from "../../room/src/fixtures/index.ts";
 
 const SRC = fileURLToPath(new URL("../../room/src/", import.meta.url));
 const MINUTE = 60_000;
@@ -268,4 +271,244 @@ test("the ports, the model and the words reach no file viewer, chart, room conte
   for (const name of graph.packages) if (/^@vibecook\/|^@radix-ui\//.test(name)) reached.push(name);
   assert.deepEqual(reached, []);
   assert.equal([...graph.files].map(rel).includes("lib/transcript/vocabulary.ts"), true, "the walk reached the words' one import");
+});
+
+/* ── the synthetic conversation ──────────────────────────────────────── */
+
+async function read(demo, sessionId, o) {
+  const client = await demo.sessionPort.open(sessionId);
+  try {
+    return { outline: await client.turnOutline(sessionId), page: await client.turns(sessionId, o ?? { limit: 100 }) };
+  } finally {
+    demo.sessionPort.close(sessionId);
+  }
+}
+
+test("the demo is deterministic: the same seed gives the same outlines and pages, another seed another", async () => {
+  const options = { turns: 30, sessions: 2, media: true, seed: 7 };
+  const one = createConversationDemo(options);
+  const two = createConversationDemo(options);
+  assert.deepEqual(one.chain, ["c1", "c2"]);
+  assert.deepEqual(two.chain, one.chain);
+  for (const sessionId of one.chain) assert.deepEqual(await read(one, sessionId), await read(two, sessionId));
+  const other = createConversationDemo({ ...options, seed: 8 });
+  assert.notDeepEqual(await read(other, "c1"), await read(one, "c1"));
+  // Times come from a fixed instant, or from `now`: the newest turn begins there.
+  assert.deepEqual(await read(createConversationDemo(), "c1"), await read(createConversationDemo(), "c1"));
+  const now = Date.UTC(2026, 10, 1, 9, 30);
+  const { outline } = await read(createConversationDemo({ ...options, now }), "c2");
+  assert.equal(outline.turns.at(-1).first_at, now);
+  // The turns are shared out over the sessions, and every turn opens on a prompt.
+  const counts = await Promise.all(one.chain.map(async (sessionId) => (await read(one, sessionId)).outline.turns.length));
+  assert.deepEqual(counts, [15, 15]);
+  for (const mark of (await read(one, "c1")).outline.turns) assert.equal(typeof mark.preview, "string");
+});
+
+test("the demo's turns page back to the first turn, oldest first, under one watermark", async () => {
+  const demo = createConversationDemo({ turns: 45, seed: 3 });
+  const client = await demo.sessionPort.open("c1");
+  const outline = await client.turnOutline("c1");
+  const first = await client.turns("c1");
+  assert.equal(first.turns.length, 20);
+  assert.equal(first.more_before, true);
+  assert.equal(first.withheld, false);
+  const second = await client.turns("c1", { before: first.turns[0].first_ordinal, watermark: first.watermark });
+  const third = await client.turns("c1", { before: second.turns[0].first_ordinal, watermark: first.watermark });
+  assert.deepEqual([second.turns.length, second.more_before, third.turns.length, third.more_before], [20, true, 5, false]);
+  const paged = [...third.turns, ...second.turns, ...first.turns];
+  assert.deepEqual(paged.map((turn) => turn.key), outline.turns.map((mark) => mark.key));
+  for (const [index, turn] of paged.entries()) {
+    const mark = outline.turns[index];
+    assert.deepEqual([turn.first_ordinal, turn.last_ordinal, turn.first_at, turn.outcome.state],
+      [mark.first_ordinal, mark.last_ordinal, mark.first_at, mark.state]);
+    assert.notEqual(turn.prompt, null);
+  }
+  // `since` bounds the read from below.
+  const since = await client.turns("c1", { since: outline.turns[40].first_ordinal, limit: 100 });
+  assert.deepEqual([since.turns.length, since.more_before], [5, false]);
+  await assert.rejects(client.turns("c1", { limit: 0 }), (error) => error instanceof ApiRequestError && error.status === 400);
+  await assert.rejects(client.turns("nobody"), (error) => error instanceof ApiRequestError && error.code === "not_found");
+  demo.sessionPort.close("c1");
+});
+
+test("a stale watermark rejects as CursorExpiredError, and a reset expires the one before it", async () => {
+  const demo = createConversationDemo({ turns: 25 });
+  const client = await demo.sessionPort.open("c1");
+  const page = await client.turns("c1");
+  await assert.rejects(client.turns("c1", { before: page.turns[0].first_ordinal, watermark: "0.0" }), CursorExpiredError);
+  demo.reset();
+  await assert.rejects(client.turns("c1", { before: page.turns[0].first_ordinal, watermark: page.watermark }), CursorExpiredError);
+  const fresh = await client.turns("c1");
+  assert.notEqual(fresh.watermark, page.watermark);
+  demo.sessionPort.close("c1");
+});
+
+test("a run's rows are read inside its range, clamped to the turn, newest first by pages", async () => {
+  const demo = createConversationDemo({ turns: 20, seed: 5 });
+  const client = await demo.sessionPort.open("c1");
+  const { turns } = await client.turns("c1", { limit: 100 });
+  const turn = turns.find((each) => each.parts.some((part) => part.kind === "run" && part.run.last_ordinal - part.run.first_ordinal >= 2));
+  assert.ok(turn, "the demo holds a run of three rows or more");
+  const { run: digest } = turn.parts.find((part) => part.kind === "run");
+  const range = (rows) => rows.map((row) => row.ordinal);
+  const whole = await client.turnRows("c1", turn.key, { first: digest.first_ordinal, last: digest.last_ordinal });
+  assert.deepEqual(range(whole.entries), Array.from({ length: digest.last_ordinal - digest.first_ordinal + 1 }, (_, i) => digest.first_ordinal + i));
+  assert.equal(whole.cursor, null);
+  const newest = await client.turnRows("c1", turn.key, { first: digest.first_ordinal, last: digest.last_ordinal, limit: 2 });
+  assert.deepEqual(range(newest.entries), [digest.last_ordinal - 1, digest.last_ordinal]);
+  assert.notEqual(newest.cursor, null);
+  const older = await client.turnRows("c1", turn.key, { first: digest.first_ordinal, last: digest.last_ordinal, limit: 200, cursor: newest.cursor });
+  assert.deepEqual(range(older.entries), range(whole.entries).slice(0, -2));
+  const clamped = await client.turnRows("c1", turn.key, { first: 0, last: 1e9 });
+  assert.deepEqual(range(clamped.entries).slice(0, 1), [turn.first_ordinal]);
+  assert.equal(clamped.entries.at(-1).ordinal, turn.last_ordinal);
+  await assert.rejects(client.turnRows("c1", "no-such-turn"), (error) => error instanceof ApiRequestError && error.code === "not_found");
+  demo.sessionPort.close("c1");
+});
+
+test("a subscription gets one snapshot, then each append as the turn before it and the new turn", async () => {
+  const demo = createConversationDemo({ turns: 30, sessions: 2 });
+  const client = await demo.sessionPort.open("c2");
+  const heard = [];
+  const snapshot = new Promise((resolve) => {
+    client.subscribeTurns("c2", {
+      onStatus: (status) => heard.push(`status:${status}`),
+      onSnapshot: (s) => { heard.push("snapshot"); resolve(s); },
+      onTurn: (turn) => heard.push(turn),
+      onReset: () => heard.push("reset"),
+    }, { limit: 5, outline: true });
+  });
+  const first = await snapshot;
+  assert.equal(first.turns.length, 5);
+  assert.equal(first.moreBefore, true);
+  assert.equal(first.outline.turns.length, 15);
+  assert.equal(first.outline.turns.at(-1).key, first.turns.at(-1).key);
+  demo.append("Make the list shorter.");
+  const told = heard.filter((each) => typeof each === "object");
+  assert.deepEqual(told.map((turn) => turn.key).slice(0, 1), [first.turns.at(-1).key], "the turn before it first");
+  const added = told.at(-1);
+  assert.equal(added.prompt.body.text.text, "Make the list shorter.");
+  assert.equal(added.outcome.state, "finished");
+  assert.equal(added.parts.some((part) => part.kind === "reply"), true);
+  const { turns } = await client.turns("c2", { limit: 100 });
+  assert.equal(turns.at(-1).key, added.key);
+  // A reset tells onReset, then a fresh snapshot under a new watermark.
+  heard.length = 0;
+  demo.reset();
+  assert.deepEqual(heard.slice(0, 3), ["reset", "status:resyncing", "snapshot"]);
+  assert.equal(heard.at(-1), "status:live");
+  demo.sessionPort.close("c2");
+});
+
+test("a live demo leaves its newest turn open until the next append ends it", async () => {
+  const demo = createConversationDemo({ turns: 6, live: true });
+  const client = await demo.sessionPort.open("c1");
+  const before = await client.turns("c1");
+  const open = before.turns.at(-1);
+  assert.deepEqual([open.outcome.state, open.running > 0, open.parts.some((part) => part.kind === "reply")], ["open", true, false]);
+  const told = [];
+  const ready = new Promise((resolve) => client.subscribeTurns("c1", { onSnapshot: resolve, onTurn: (turn) => told.push(turn) }));
+  await ready;
+  demo.append("Is it done?");
+  // The turn that was at work ends; the new one is left at work; oldest first.
+  const ended = told.find((turn) => turn.key === open.key);
+  assert.deepEqual([ended.outcome.state, ended.running, ended.parts.some((part) => part.kind === "reply")], ["finished", 0, true]);
+  assert.deepEqual([told.at(-1).outcome.state, told.at(-1).prompt.body.text.text], ["open", "Is it done?"]);
+  const order = told.map((turn) => turn.first_ordinal);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  demo.sessionPort.close("c1");
+});
+
+test("after unsupported(), every later open answers a client with no turn reads", async () => {
+  const demo = createConversationDemo();
+  const earlier = await demo.sessionPort.open("c1");
+  demo.unsupported();
+  const later = await demo.sessionPort.open("c1");
+  assert.equal(typeof earlier.subscribeTurns, "function");
+  for (const read of ["subscribeTurns", "turnOutline", "turns", "turnRows"]) assert.equal(later[read], undefined, read);
+  assert.equal(typeof later.readAsset, "function");
+  assert.equal(typeof later.readTextAsset, "function");
+  demo.sessionPort.close("c1");
+  demo.sessionPort.close("c1");
+});
+
+test("every open of the demo's port can be closed, once", async () => {
+  const demo = createConversationDemo({ sessions: 3, turns: 9 });
+  for (const sessionId of demo.chain) {
+    await demo.sessionPort.open(sessionId);
+    await demo.sessionPort.open(sessionId);
+  }
+  for (const sessionId of demo.chain) {
+    demo.sessionPort.close(sessionId);
+    demo.sessionPort.close(sessionId);
+  }
+  assert.throws(() => demo.sessionPort.close("c1"), /had not opened/);
+  // A subscription closed before its snapshot hears nothing.
+  const client = await demo.sessionPort.open("c3");
+  let heard = 0;
+  client.subscribeTurns("c3", { onSnapshot: () => { heard += 1; }, onStatus: () => { heard += 1; } }).close();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(heard, 0);
+  demo.sessionPort.close("c3");
+});
+
+test("the demo's media: one picture on some runs, several on others, as real PNG bytes behind drawn addresses", async () => {
+  const demo = createConversationDemo({ turns: 40, media: true, seed: 11 });
+  const client = await demo.sessionPort.open("c1");
+  const { turns } = await client.turns("c1", { limit: 100 });
+  const runs = turns.flatMap((turn) => turn.parts.filter((part) => part.kind === "run").map((part) => part.run));
+  const counts = new Set(runs.map((each) => each.media.length));
+  assert.equal(counts.has(1), true, "a run with one picture");
+  assert.equal([...counts].some((n) => n >= 2), true, "a run with several");
+  const outline = await client.turnOutline("c1");
+  assert.equal(outline.turns.reduce((sum, mark) => sum + mark.media, 0), runs.reduce((sum, each) => sum + each.media.length, 0));
+  const { attachment } = runs.find((each) => each.media.length > 0).media[0];
+  assert.equal(attachment.kind, "image");
+  assert.match(demo.assets.imageAssetUrl(attachment.source.asset, "preview"), /^data:image\/svg\+xml,/);
+  assert.equal(demo.assets.attachmentAssetUrl(attachment.source.asset), attachment.source.asset.url);
+  assert.equal(demo.assets.mediaAssetUrl, undefined, "no video, and no address before play");
+  const bytes = await client.readAsset(attachment.source.asset);
+  assert.equal(bytes.length, attachment.byte_len);
+  assert.deepEqual([...bytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  // Every chunk's CRC holds, and the image data inflates to its rows.
+  const view = Buffer.from(bytes);
+  let at = 8;
+  let pixels = null;
+  let size = null;
+  while (at < view.length) {
+    const length = view.readUInt32BE(at);
+    const type = view.toString("latin1", at + 4, at + 8);
+    assert.equal(view.readUInt32BE(at + 8 + length), crc32(view.subarray(at + 4, at + 8 + length)), type);
+    if (type === "IHDR") size = [view.readUInt32BE(at + 8), view.readUInt32BE(at + 12)];
+    if (type === "IDAT") pixels = inflateSync(view.subarray(at + 8, at + 8 + length));
+    at += 12 + length;
+  }
+  assert.deepEqual(size, [attachment.dimensions.width, attachment.dimensions.height]);
+  assert.equal(pixels.length, size[1] * (1 + size[0] * 3));
+  await assert.rejects(client.readAsset({ ...attachment.source.asset, digest: "0".repeat(64) }),
+    (error) => error instanceof ApiRequestError && error.code === "not_found");
+  demo.sessionPort.close("c1");
+});
+
+test("a compaction opens some turns, its summary a stored member the demo answers as text", async () => {
+  const demo = createConversationDemo({ turns: 12 });
+  const client = await demo.sessionPort.open("c1");
+  const { turns } = await client.turns("c1", { limit: 100 });
+  const part = turns.flatMap((turn) => turn.parts).find((each) => each.kind === "compaction");
+  assert.ok(part, "the demo holds a compaction");
+  assert.equal(part.row.body.type, "summary");
+  const text = await client.readTextAsset(part.row.body.text.asset);
+  assert.equal(text.startsWith(part.row.body.text.preview), true);
+  demo.sessionPort.close("c1");
+});
+
+test("the demo's outlines lay out as rows: one turn row per turn, a boundary per session", async () => {
+  const demo = createConversationDemo({ turns: 50, sessions: 3, seed: 2 });
+  const sessions = [];
+  for (const sessionId of demo.chain) sessions.push({ sessionId, turns: (await read(demo, sessionId)).outline.turns });
+  const rows = conversationRowsOf({ sessions, items: [], dayOf, tail: true });
+  assert.equal(rows.filter((row) => row.kind === "turn").length, 50);
+  assert.equal(rows.filter((row) => row.kind === "boundary").length, 3);
+  assert.equal(rows.filter((row) => row.kind === "day").length >= 1, true);
+  assert.equal(new Set(keys(rows)).size, rows.length, "every key once");
 });
