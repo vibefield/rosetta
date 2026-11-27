@@ -27,8 +27,9 @@ use rosetta_adapter_support::{
     ProjectTakeIn, SkimResult, StreamDriver,
 };
 use rosetta_capture::{Ledger, ScannedFile, ScriptedEvents, SourceEvent, scan_ledger};
-use rosetta_core::rows::{MessageKind, MessageRow, RuntimeRow};
+use rosetta_core::rows::{MessageKind, MessageRow, RuntimeRow, StreamState};
 use rosetta_core::{IngestOp, ids};
+use rosetta_pipeline::live::Reselect;
 use rosetta_pipeline::{
     CwdExclusions, EffectiveSelection, FilterSet, IngestOptions, Instrument, LiveOptions,
     LiveRunner, Metric, Selections, SessionFile, SourceFilters, discover, meta_ingest_into,
@@ -415,6 +416,13 @@ impl World {
         queries::cursor_state(self.store.conn(), &self.runtime.id, relative)
             .unwrap()
             .map(|cursor| cursor.checkpoint)
+    }
+
+    fn readiness(&self, native: &str) -> StreamState {
+        queries::session(self.store.conn(), &self.id(native))
+            .unwrap()
+            .unwrap()
+            .stream_state
     }
 }
 
@@ -973,4 +981,121 @@ fn the_first_tail_reads_nothing_unselected() {
         };
         assert_eq!(w.messages("keep"), kept, "whole: {whole}");
     }
+}
+
+/// A new selection that names one more session takes it in at once: the
+/// one call lists it and reads it, and says so; children go with their root
+/// and are never listed. The same selection again takes in nothing.
+#[test]
+fn a_new_selection_takes_a_session_in_by_its_id_while_the_runner_runs() {
+    let mut w = World::new();
+    w.session("keep", "/w/a");
+    let more = w.session("more", "/w/b");
+    w.child("kid", "more", "/w/b");
+    let mut runner = w.runner(
+        w.options(taking_in(&[], &["keep"])),
+        ScriptedEvents::default(),
+    );
+    assert_eq!(w.natives(), natives(&["keep"]));
+
+    let wider = || taking_in(&[], &["keep", "more"]);
+    let found = runner
+        .reselect(wider(), &mut w.store, &w.instrument)
+        .unwrap();
+    assert_eq!(
+        found,
+        Reselect {
+            admitted: vec![("more".to_owned(), w.id("more"))],
+            unselected: Vec::new(),
+            absent: Vec::new(),
+        }
+    );
+    assert_eq!(runner.report().admissions, 1);
+    assert_eq!(w.natives(), natives(&["keep", "kid", "more"]));
+    assert_eq!(w.messages("more"), ["more-1"]);
+    assert_eq!(w.messages("kid"), ["kid-1"]);
+
+    let again = runner
+        .reselect(wider(), &mut w.store, &w.instrument)
+        .unwrap();
+    assert_eq!(again, Reselect::default());
+
+    // The runner reads under its new selection from then on.
+    w.append(&more, "more", 2);
+    runner.catch_up(&mut w.store, &w.instrument).unwrap();
+    assert_eq!(w.messages("more"), ["more-1", "more-2"]);
+}
+
+/// A narrower selection names the root session it no longer selects, and
+/// leaves it as it was: its rows, its cursor and its readiness. It is read no
+/// further. A named session with no file is said to be absent.
+#[test]
+fn a_narrower_selection_names_what_it_leaves_and_keeps_it() {
+    let mut w = World::new();
+    w.session("keep", "/w/a");
+    let more = w.session("more", "/w/b");
+    w.child("kid", "more", "/w/b");
+    let mut runner = w.runner(
+        w.options(taking_in(&[], &["keep", "more"])),
+        ScriptedEvents::default(),
+    );
+    assert_eq!(w.natives(), natives(&["keep", "kid", "more"]));
+    let rows = w.messages("more");
+    let cursor = w.checkpoint(&more);
+    let readiness = w.readiness("more");
+
+    let found = runner
+        .reselect(
+            taking_in(&[], &["keep", "ghost"]),
+            &mut w.store,
+            &w.instrument,
+        )
+        .unwrap();
+    assert_eq!(
+        found,
+        Reselect {
+            admitted: Vec::new(),
+            unselected: vec![w.id("more")],
+            absent: vec!["ghost".to_owned()],
+        }
+    );
+    assert_eq!(w.natives(), natives(&["keep", "kid", "more"]));
+    assert_eq!(w.messages("more"), rows);
+    assert_eq!(w.checkpoint(&more), cursor);
+    assert_eq!(w.readiness("more"), readiness);
+
+    w.append(&more, "more", 2);
+    w.lock(&more);
+    runner.catch_up(&mut w.store, &w.instrument).unwrap();
+    w.unlock(&more);
+    assert_eq!(w.messages("more"), rows, "read no further");
+}
+
+/// A stop raised before a new selection is taken in is honoured: no
+/// admission runs, nothing is read, and the store is as it was.
+#[test]
+fn a_stop_before_a_new_selection_reads_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut w = World::new();
+    w.session("keep", "/w/a");
+    let more = w.session("more", "/w/b");
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut opts = w.options(taking_in(&[], &["keep"]));
+    opts.cancel = Some(Arc::clone(&stop));
+    let mut runner = w.runner(opts, ScriptedEvents::default());
+    w.lock(&more);
+    stop.store(true, Ordering::SeqCst);
+    let result = runner.reselect(
+        taking_in(&[], &["keep", "more"]),
+        &mut w.store,
+        &w.instrument,
+    );
+    w.unlock(&more);
+    assert!(matches!(
+        result,
+        Err(rosetta_pipeline::PipelineError::Cancelled)
+    ));
+    assert_eq!(runner.report().admissions, 0);
+    assert_eq!(w.natives(), natives(&["keep"]));
 }

@@ -95,10 +95,12 @@ pub struct LiveRunner<'a> {
 mod evidence;
 mod hints;
 mod known;
+mod reselect;
 
 pub use evidence::PollEvidence;
 use hints::physical_snapshot_path;
 pub use hints::{HintMapping, map_changed_hint, map_hint};
+pub use reselect::Reselect;
 
 impl<'a> LiveRunner<'a> {
     /// Index the root and become tickable. Watch-before-scan: construct the
