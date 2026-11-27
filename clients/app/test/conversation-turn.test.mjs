@@ -1,0 +1,291 @@
+// One turn of the conversation view, drawn on a server: its prompt in the
+// person's bubble (or the host's drawing of it), its parts in order, a run as
+// one line whose words are the host's, a request and a compaction as quiet
+// lines, how it ended, its pictures and videos, the host's lead and the node
+// after it. And the static import graph of a turn stays clear of the file
+// viewer: the room's gallery is loaded only on a press.
+//
+// No DOM, no daemon: the demo's conversation, or rows written here.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { importGraph } from "./support/import-graph.mjs";
+import {
+  ConversationCompaction,
+  ConversationTurnView,
+  omittedPartsWords,
+  promptOf,
+  turnSlotsOf,
+} from "../../room/src/conversation/ConversationTurnView.tsx";
+import { ConversationMediaList, lengthText, mediaFactOf } from "../../room/src/conversation/ConversationMedia.tsx";
+import { ConversationRunRows, defaultRunRowWords, RUN_ROWS_WORDS } from "../../room/src/conversation/ConversationRunRows.tsx";
+import { defaultRunWords } from "../../room/src/conversation/words.ts";
+import { createConversationDemo } from "../../room/src/fixtures/index.ts";
+import { createRoomStorage } from "../../room/src/lib/room-storage.ts";
+import { createSessionLeases } from "../../room/src/lib/session-leases.ts";
+import { PartsContext } from "../../room/src/parts-context.tsx";
+
+const ROOM = fileURLToPath(new URL("../../room/", import.meta.url));
+const SRC = path.join(ROOM, "src");
+const fromRoom = createRequire(path.join(ROOM, "package.json"));
+const { createElement } = fromRoom("react");
+const { renderToStaticMarkup } = fromRoom("react-dom/server");
+
+// An image tile in the room's rail picks its density from the window; this process has none.
+globalThis.window ??= { devicePixelRatio: 1 };
+
+const demo = createConversationDemo({ turns: 60, media: true, seed: 3 });
+const client = demo.sessionPort.open("c1");
+const { turns } = await client.turns("c1", { limit: 60 });
+demo.sessionPort.close("c1");
+
+const shapeOf = (turn) => turn.parts.map((part) => part.kind).join(",");
+const find = (test, what) => {
+  const turn = turns.find(test);
+  assert.ok(turn, `the demo holds ${what}`);
+  return turn;
+};
+const runOf = (turn) => turn.parts.find((part) => part.kind === "run")?.run;
+
+function drawWith({ assets = demo.assets, props = {}, doors = {}, sessionId = "c1", turn, index = 0, lead = false } = {}) {
+  const value = { assets, sessions: createSessionLeases(demo.sessionPort), host: null, storage: createRoomStorage("t.", null) };
+  const slots = turnSlotsOf(props, { readRows: () => Promise.reject(new Error("no read in a server render")), ...doors });
+  return renderToStaticMarkup(createElement(PartsContext.Provider, { value },
+    createElement(ConversationTurnView, { sessionId, turn, index, lead, slots })));
+}
+const inside = (markup, element) => renderToStaticMarkup(createElement(PartsContext.Provider, {
+  value: { assets: demo.assets, sessions: createSessionLeases(demo.sessionPort), host: null, storage: createRoomStorage("t.", null) },
+}, element));
+const order = (markup, ...needles) => {
+  let from = 0;
+  for (const needle of needles) {
+    const at = markup.indexOf(needle, from);
+    assert.ok(at >= 0, `${needle} after ${from} in ${markup.slice(0, 400)}`);
+    from = at + needle.length;
+  }
+};
+
+const T0 = Date.UTC(2026, 0, 5, 10);
+const row = (ordinal, body, extra = {}) => ({
+  timeline_id: `x-r${ordinal}`, session_id: "x", ordinal, group: { id: "g", kind: "agent_cycle", derivation: "native" },
+  response: null, block_index: null, native_id: null, parent_native_id: null, at: T0 + ordinal, model: null, effort: null,
+  body, parent_tool_native_id: null, usage: {}, provenance: {}, ...extra,
+});
+const reply = (ordinal, text, attachments = []) => row(ordinal, { type: "agent", text: { type: "inline", text }, attachments, citations: [] });
+const turnOf = (parts, extra = {}) => ({
+  key: "x-r1", session_id: "x", first_ordinal: 1, last_ordinal: 9,
+  prompt: row(1, { type: "user", text: { type: "inline", text: "Show me." }, attachments: [] }),
+  parts, parts_omitted: 0, tools: 0, mcp: [], kinds: [], thoughts: 0, failed: 0, running: 0, first_at: T0, last_at: T0 + 9,
+  outcome: { state: "finished", reason: null, at: T0 + 9 }, ...extra,
+});
+const DIGEST = "ab".repeat(32);
+const video = (source) => ({
+  id: "v1", kind: "video", label: null, name: "clip.mp4", media_type: "video/mp4", byte_len: 1834212,
+  source, dimensions: { width: 1280, height: 720 }, message_ranges: [],
+});
+const recorded = { type: "asset", asset: { url: `/api/assets/${DIGEST}.mp4`, digest: DIGEST, media_type: "video/mp4", byte_len: 1834212 } };
+
+/* ── the prompt and the parts ────────────────────────────────────────── */
+
+test("a turn draws its prompt in the person's bubble, then its parts in order, then nothing more when it finished", () => {
+  const turn = find((each) => shapeOf(each) === "reply,run,reply" && each.outcome.state === "finished", "a reply, a run, a reply");
+  const markup = drawWith({ turn });
+  const prompt = turn.prompt.body.text.text;
+  order(markup, 'class="tr-conv__you"', `<p class="tr-conv__bubble">${prompt}</p>`, 'class="tr-conv__reply"',
+    'class="tr-conv__run"', 'aria-expanded="false"', 'class="tr-conv__reply"');
+  assert.ok(markup.includes(`data-turn-key="${turn.key}"`));
+  assert.ok(!markup.includes("tr-conv__outcome"), "a finished turn draws no ending line");
+  assert.ok(markup.includes(defaultRunWords(runOf(turn))), "the run says the room's own nouns by default");
+});
+
+test("the host draws the prompt its own way, given the prompt and the view's own drawing", () => {
+  const turn = turns[4];
+  const seen = [];
+  const markup = drawWith({ turn, props: { renderPrompt: (prompt, drawn) => {
+    seen.push(prompt);
+    return createElement("section", { "data-host": prompt.turnKey }, drawn);
+  } } });
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0], promptOf("c1", turn.key, turn.prompt));
+  assert.equal(seen[0].text, turn.prompt.body.text.text);
+  assert.equal(seen[0].at, turn.prompt.at);
+  order(markup, `<section data-host="${turn.key}">`, 'class="tr-conv__you"', "</section>");
+});
+
+test("a run's line says the host's words, and none at all when the host answers null", () => {
+  const turn = find((each) => runOf(each) !== undefined, "a turn with a run");
+  const used = drawWith({ turn, props: { runWords: (run) => `Used ${run.tools} tools` } });
+  assert.ok(used.includes(`Used ${runOf(turn).tools} tools`));
+  const hidden = drawWith({ turn, props: { runWords: () => null } });
+  assert.ok(!hidden.includes("tr-conv__run"), "null hides the line");
+});
+
+test("a request and a compaction are quiet lines, and a turn that did not finish says how it ended", () => {
+  const asked = find((each) => each.parts.some((part) => part.kind === "request"), "a question");
+  assert.ok(drawWith({ turn: asked }).includes('class="tr-conv__quiet tr-conv__request"'));
+  assert.ok(drawWith({ turn: asked }).includes("Should the old file stay?"));
+  assert.ok(!drawWith({ turn: asked, props: { requestWords: () => null } }).includes("tr-conv__request"));
+
+  const compacted = find((each) => each.parts.some((part) => part.kind === "compaction"), "a compaction");
+  const marker = drawWith({ turn: compacted });
+  order(marker, '<details class="tr-conv__compaction"', "Context compacted", "</summary>");
+  assert.ok(!marker.includes("tr-compaction__body"), "the summary is read only once opened");
+  assert.ok(drawWith({ turn: compacted, props: { compactionWords: "Shortened" } }).includes("Shortened"));
+
+  const failed = find((each) => each.outcome.state === "failed", "a failed turn");
+  const ended = drawWith({ turn: failed });
+  assert.ok(ended.includes('<p class="tr-conv__outcome" data-outcome="failed">The turn failed · The service was busy. Try again in a moment.</p>'));
+  assert.ok(!drawWith({ turn: failed, props: { outcomeWords: () => null } }).includes("tr-conv__outcome"));
+  assert.ok(drawWith({ turn: failed, props: { outcomeWords: (outcome) => `Ended: ${outcome.state}` } }).includes("Ended: failed"));
+});
+
+test("a compaction opens to the room's summary body: a stored one is read, an inline one is drawn", () => {
+  const compacted = find((each) => each.parts.some((part) => part.kind === "compaction"), "a compaction");
+  const stored = compacted.parts.find((part) => part.kind === "compaction").row;
+  const open = inside("", createElement(ConversationCompaction, { row: stored, words: "Context compacted", onReceipt() {}, defaultOpen: true }));
+  order(open, "<details", " open=\"\"", "tr-compaction__body", "Loading full summary…");
+  const inline = row(3, { type: "summary", purpose: "compaction", text: { type: "inline", text: "The work so far, in short." } });
+  assert.ok(inside("", createElement(ConversationCompaction, { row: inline, words: "Context compacted", onReceipt() {}, defaultOpen: true }))
+    .includes("The work so far, in short."));
+  const notice = row(4, { type: "notice", notice: { type: "compaction", reason: null } });
+  assert.ok(inside("", createElement(ConversationCompaction, { row: notice, words: "Context compacted", onReceipt() {} }))
+    .includes('<p class="tr-conv__quiet tr-conv__compaction"'), "a notice with no summary is a plain line");
+});
+
+test("links draw open by default and as their words alone when inert", () => {
+  const turn = turnOf([{ kind: "reply", row: reply(2, "Read [the guide](https://example.com/guide).") }]);
+  const open = drawWith({ turn });
+  assert.ok(open.includes('href="https://example.com/guide"'));
+  const inert = drawWith({ turn, props: { links: "inert" } });
+  assert.ok(!inert.includes("<a "), "no anchor");
+  assert.ok(inert.includes("ah-md__deadlink"));
+});
+
+/* ── media ───────────────────────────────────────────────────────────── */
+
+test("one picture draws large from its preview rendition; several draw the room's rail", () => {
+  const asked = [];
+  const assets = { ...demo.assets, imageAssetUrl: (asset, variant) => { asked.push(variant); return demo.assets.imageAssetUrl(asset, variant); } };
+  const one = find((each) => each.parts.some((part) => part.kind === "run" && part.run.media.length === 1), "a run with one picture");
+  const drawn = drawWith({ turn: one, assets });
+  order(drawn, 'class="tr-conv__run"', '<figure class="tr-conv-media" data-count="1"', '<img src="data:image/svg+xml');
+  assert.deepEqual(asked, ["preview"]);
+  const several = find((each) => each.parts.some((part) => part.kind === "run" && part.run.media.length >= 2), "a run with several pictures");
+  const count = several.parts.find((part) => part.kind === "run" && part.run.media.length >= 2).run.media.length;
+  const rail = drawWith({ turn: several });
+  order(rail, `<figure class="tr-conv-media" data-count="${count}">`, 'class="tr-attachments"');
+  assert.equal(rail.split('class="tr-att__tile"').length - 1, count);
+});
+
+test("a video asks for no address before play, whether or not the host offers a first frame", () => {
+  const items = [{ timelineId: "x-r2", attachment: video(recorded) }];
+  for (const mediaFirstFrame of [undefined, false, true]) {
+    let asked = 0;
+    const assets = { ...demo.assets, mediaAssetUrl: () => { asked += 1; return "https://media.example/clip.mp4"; },
+      ...(mediaFirstFrame === undefined ? {} : { mediaFirstFrame }) };
+    const markup = renderToStaticMarkup(createElement(PartsContext.Provider, {
+      value: { assets, sessions: createSessionLeases(demo.sessionPort), host: null, storage: createRoomStorage("t.", null) },
+    }, createElement(ConversationMediaList, { sessionId: "x", items })));
+    assert.equal(asked, 0, `mediaFirstFrame ${mediaFirstFrame}`);
+    assert.ok(markup.includes('<figure class="tr-conv-video" data-video="idle"'), markup);
+    assert.ok(!markup.includes("<video"), "no element before the address is asked");
+  }
+  const withoutDoor = inside("", createElement(ConversationMediaList, { sessionId: "x", items }));
+  assert.ok(withoutDoor.includes('data-video="idle"'), "a host with no address draws the room's tile");
+  assert.ok(withoutDoor.includes("Play video"));
+  const reference = inside("", createElement(ConversationMediaList, { sessionId: "x",
+    items: [{ timelineId: "x-r2", attachment: video({ type: "reference", reference: { type: "file", path: "/tmp/clip.mp4", resolved: true } }) }] }));
+  assert.ok(reference.includes('<figure class="tr-conv-video" data-video="uncaptured"'));
+  assert.ok(reference.includes("Video not captured"));
+});
+
+test("a medium is keyed as the room keys a message's own, and a length reads as a clock", () => {
+  const fact = mediaFactOf("s1", { timelineId: "t9", attachment: video(recorded) });
+  assert.equal(fact.key, "s1:t9:attachment:v1");
+  assert.equal(fact.kind, "video");
+  assert.equal(fact.width, 1280);
+  assert.equal(lengthText(7), "0:07");
+  assert.equal(lengthText(750), "12:30");
+  assert.equal(lengthText(3723), "1:02:03");
+  for (const unknown of [null, 0, Number.POSITIVE_INFINITY, Number.NaN]) assert.equal(lengthText(unknown), null);
+});
+
+/* ── the host's lead and node, and what a turn holds that it cannot draw ─ */
+
+test("the host's lead draws on the turn's first part only when the turn leads", () => {
+  const turn = turns[2];
+  const lead = createElement("i", { className: "host-lead" });
+  const leading = drawWith({ turn, lead: true, props: { agentLead: lead } });
+  order(leading, '<div class="tr-conv__agent" data-gutter="true">', '<div class="tr-conv__lead" aria-hidden="true"><i class="host-lead"></i></div>');
+  const following = drawWith({ turn, lead: false, props: { agentLead: lead } });
+  assert.ok(following.includes('<div class="tr-conv__lead" aria-hidden="true"></div>'), "the gutter stays, empty");
+  assert.ok(!drawWith({ turn, lead: true }).includes("data-gutter"), "no lead given, no gutter");
+});
+
+test("a part this build does not know is skipped, the parts a read left out are said, and the host's node follows with the turn's facts", () => {
+  const turn = turnOf([{ kind: "a_kind_from_later", row: reply(2, "?") }, { kind: "reply", row: reply(3, "Here it is.") }],
+    { parts_omitted: 3, tools: 4, mcp: [{ server: "notes", calls: 1 }] });
+  const seen = [];
+  const markup = drawWith({ turn, index: 5, props: { renderAfterTurn: (facts) => {
+    seen.push(facts);
+    return createElement("hr", { "data-after": facts.turnKey });
+  } } });
+  order(markup, omittedPartsWords(3), "Here it is.", '<hr data-after="x-r1"/>');
+  assert.equal(omittedPartsWords(1), "1 earlier step not shown");
+  assert.deepEqual(seen, [{ sessionId: "c1", turnKey: "x-r1", index: 5, outcome: turn.outcome, tools: 4,
+    mcp: [{ server: "notes", calls: 1 }], firstAt: T0, lastAt: T0 + 9 }]);
+});
+
+test("the turn is a memo over its record and its slots", () => {
+  assert.equal(ConversationTurnView.$$typeof, Symbol.for("react.memo"));
+  assert.equal(ConversationTurnView.compare, null, "shallow: a new record or new slots draw it again, nothing else does");
+  assert.equal(ConversationTurnView.type.name, "ConversationTurnView");
+});
+
+/* ── a run's rows ────────────────────────────────────────────────────── */
+
+test("a run's rows say the room's line words by default, and the host's when it gives its own", async () => {
+  const shell = find((each) => runOf(each)?.kinds.some((kind) => kind.kind === "shell"), "a run with a command");
+  const run = runOf(shell);
+  const opened = demo.sessionPort.open("c1");
+  const page = await opened.turnRows("c1", shell.key, { first: run.first_ordinal, last: run.last_ordinal, limit: 200 });
+  demo.sessionPort.close("c1");
+  const command = page.entries.find((entry) => entry.body.type === "tool_use" && entry.body.tool.action.type === "shell");
+  const words = defaultRunRowWords(command);
+  assert.ok(words.words.includes(command.body.tool.action.command.text), JSON.stringify(words));
+  const thought = page.entries.find((entry) => entry.body.type === "thinking");
+  if (thought !== undefined) assert.deepEqual(defaultRunRowWords(thought), { words: thought.body.text.text });
+  assert.deepEqual(defaultRunRowWords(row(3, { type: "notice", notice: { type: "permission_requested", request_id: null, scope: "Bash" } })),
+    { words: "permission requested · Bash" });
+  assert.equal(defaultRunRowWords(reply(4, "Not a step.")), null);
+
+  const state = { rows: page.entries, cursor: "w|9", reading: false, failed: null };
+  const drawn = inside("", createElement(ConversationRunRows, { run, read: () => Promise.reject(new Error("unread")),
+    rowWords: (each) => (each === command ? { words: "Ran the tests", detail: "12s" } : null), state, onState() {} }));
+  order(drawn, RUN_ROWS_WORDS.earlier, `<li data-timeline-id="${command.timeline_id}"><span class="tr-conv__row-words">Ran the tests</span><span class="tr-conv__row-detail">12s</span></li>`);
+  assert.equal(drawn.split("<li").length - 1, 1, "a row the host says nothing of draws no line");
+  const reading = inside("", createElement(ConversationRunRows, { run, read: () => new Promise(() => {}), rowWords: () => null, state: null, onState() {} }));
+  assert.ok(reading.includes(RUN_ROWS_WORDS.reading));
+  const failed = inside("", createElement(ConversationRunRows, { run, read: () => new Promise(() => {}), rowWords: () => null,
+    state: { rows: [], cursor: null, reading: false, failed: "The daemon is gone" }, onState() {} }));
+  assert.ok(failed.includes(`${RUN_ROWS_WORDS.failed}. The daemon is gone`));
+});
+
+/* ── the static graph ────────────────────────────────────────────────── */
+
+test("a turn's static import graph reaches no file viewer dialog, view, registry, gallery, chart, room context, mille or Radix", () => {
+  const graph = importGraph(["ConversationTurnView.tsx", "ConversationMedia.tsx", "ConversationRunRows.tsx"]
+    .map((file) => path.join(SRC, "conversation", file)));
+  const rel = (file) => path.relative(SRC, file).split(path.sep).join("/");
+  const files = [...graph.files].map(rel);
+  const reached = files.filter((at) =>
+    (at.startsWith("components/file-viewer/") && !["kinds.ts", "image-resource.ts", "syntax", "markdown", "types.ts"].some((ok) => at.startsWith(`components/file-viewer/${ok}`)))
+    || /(?:^|\/)(?:charts|worktree|git|search)\//.test(at) || at === "room-context.tsx" || at === "HistoryRoom.tsx"
+    || at === "conversation/ConversationGallery.tsx" || at === "styles/room.css");
+  assert.deepEqual(reached, [], reached.map((at) => graph.chain(path.join(SRC, at))).join("\n"));
+  const packages = [...graph.packages];
+  assert.deepEqual(packages.filter((name) => name.startsWith("@vibecook/") || name.startsWith("@radix-ui/")), []);
+  assert.ok(files.includes("components/transcript/Prose.tsx"), "the room's own prose draws a reply");
+});
