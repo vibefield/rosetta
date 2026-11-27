@@ -42,11 +42,13 @@ export abstract class BaseSubscription {
   private connect(): void {
     if (this.closed) return;
     this.reconnectTimer = null;
-    const resume = this.stamp === null ? "" : `?epoch=${this.stamp.epoch}&seq=${this.stamp.seq}`;
+    const resume = this.stamp === null ? "" : `epoch=${this.stamp.epoch}&seq=${this.stamp.seq}`;
     this.setStatus("connecting");
     let socket: WebSocket;
     try {
-      const url = `${this.transport.url()}${resume}`;
+      // The resume pair joins a URL that already asks something with `&`.
+      const base = this.transport.url();
+      const url = resume === "" ? base : `${base}${base.includes("?") ? "&" : "?"}${resume}`;
       const protocols = this.transport.protocols();
       socket =
         protocols === undefined
@@ -149,6 +151,13 @@ export abstract class BaseSubscription {
   protected cancelChange(): void {
     if (this.changeTimer !== null) clearTimeout(this.changeTimer);
     this.changeTimer = null;
+  }
+
+  /** Close this connection and connect again after the usual backoff. The
+   * stamp decides what the next connection asks: a resume, or (null) a fresh
+   * snapshot. For work a subclass finishes after its frame was handled. */
+  protected reconnect(): void {
+    this.socket?.close();
   }
 
   /** Drop a generation and request an authoritative snapshot. */

@@ -8,6 +8,7 @@ import { utf8Base64UrlEncode } from "./base64url.js";
 import { OrderedCache } from "./ordered-cache.js";
 import { PROTOCOL_VERSION } from "./protocol-version.mjs";
 import { BaseSubscription, type SubscriptionTransport } from "./subscription.js";
+import { TurnsSubscription, TurnsUnsupportedError, type TurnsSubscriptionHandlers } from "./turns.js";
 export { PROTOCOL_VERSION } from "./protocol-version.mjs";
 import type { TimelineEntryResponse } from "./generated/TimelineEntryResponse";
 import type { ResponseRuntime } from "./generated/ResponseRuntime";
@@ -45,6 +46,8 @@ import type { TimelinePage } from "./generated/TimelinePage";
 import type { TimelineEntry } from "./generated/TimelineEntry";
 import type { TimelineMeta } from "./generated/TimelineMeta";
 import type { TimelineMetaPlanSource } from "./generated/TimelineMetaPlanSource";
+import type { TurnOutline } from "./generated/TurnOutline";
+import type { TurnPage } from "./generated/TurnPage";
 import type { ToolInteraction } from "./generated/ToolInteraction";
 import type { PricingResponse } from "./generated/PricingResponse";
 import type { UsageResponse } from "./generated/UsageResponse";
@@ -435,6 +438,73 @@ export class RosettaClient {
     );
   }
 
+  /**
+   * The newest `limit` turns (20 unless asked) whose prompt ordinal is below
+   * `before` and at or above `since`, oldest first. The next older page passes
+   * `before = turns[0].first_ordinal` with the first page's `watermark`; a
+   * session read again since throws {@link CursorExpiredError}. A daemon
+   * without turn reads throws {@link TurnsUnsupportedError}.
+   */
+  turns(
+    sessionId: string,
+    options: { limit?: number; before?: number; since?: number; watermark?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<TurnPage> {
+    return this.turnRead(
+      `/api/sessions/${encodeURIComponent(sessionId)}/turns${queryString({
+        limit: options.limit,
+        before: options.before,
+        since: options.since,
+        watermark: options.watermark,
+      })}`,
+      signal,
+    );
+  }
+
+  /** Every turn of the session as a mark: range, bounds, prompt preview, state. */
+  turnOutline(sessionId: string, signal?: AbortSignal): Promise<TurnOutline> {
+    return this.turnRead(`/api/sessions/${encodeURIComponent(sessionId)}/turns/outline`, signal);
+  }
+
+  /** One turn's rows, oldest first, the newest `limit` first; `first` and
+   * `last` narrow the read to one run's ordinals (clamped to the turn's). */
+  turnRows(
+    sessionId: string,
+    key: string,
+    options: { first?: number; last?: number; limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<TimelinePage> {
+    return this.turnRead(
+      `/api/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(key)}/rows${queryString({
+        first: options.first,
+        last: options.last,
+        limit: options.limit,
+        cursor: options.cursor,
+      })}`,
+      signal,
+    );
+  }
+
+  /** A turn route answered as a route the daemon does not know (a 401
+   * `wrong-route` to a grant, a 404 with no error code) is a daemon that
+   * predates turn reads. A 404 `not_found` is a missing session or turn. */
+  private async turnRead<T>(path: string, signal: AbortSignal | undefined): Promise<T> {
+    try {
+      return await this.request<T>(path, withSignal(signal));
+    } catch (error) {
+      if (
+        (error instanceof UnauthorizedError && error.reason === "wrong-route") ||
+        (error instanceof ApiRequestError && error.status === 404 && error.code === null)
+      ) {
+        throw new TurnsUnsupportedError(
+          `The daemon does not know ${path.split("?")[0]}: it predates reading sessions by turns.`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+  }
+
   /** Complete delivered collaboration history for one team member. The
    * response deliberately excludes private prose and tool rows. */
   collaborationTimeline(sessionId: string, signal?: AbortSignal): Promise<CollaborationTimeline> {
@@ -731,9 +801,9 @@ export class RosettaClient {
     };
   }
 
-  private transport(path: string): SubscriptionTransport {
+  private transport(path: string, query: QueryParams = {}): SubscriptionTransport {
     return {
-      url: () => `${this.baseUrl.replace(/^http/, "ws")}${path}`,
+      url: () => `${this.baseUrl.replace(/^http/, "ws")}${path}${queryString(query)}`,
       protocols: () => (this.credential === null ? undefined : webSocketProtocols(this.credential)),
       socket: this.WebSocketImpl,
       interval: this.notificationIntervalMs,
@@ -747,6 +817,34 @@ export class RosettaClient {
       handlers,
       this,
       sessionId,
+    );
+    this.subscriptions.add(sub);
+    return sub;
+  }
+
+  /**
+   * One session read by turns, live: `onSnapshot` with the newest `limit`
+   * turns (20 unless asked), then `onTurn` with each turn that changed or
+   * arrived. A reset keeps the held turns until the next snapshot. With
+   * `outline`, each snapshot reads the session's outline first and hands it
+   * over with the turns. A daemon without the turns view is told by
+   * `onError` with a {@link TurnsUnsupportedError}, and the subscription
+   * closes for good.
+   */
+  subscribeTurns(
+    sessionId: string,
+    handlers: TurnsSubscriptionHandlers,
+    options: { limit?: number; outline?: boolean } = {},
+  ): TurnsSubscription {
+    const sub = new TurnsSubscription(
+      this.transport(`/ws/sessions/${encodeURIComponent(sessionId)}`, {
+        view: "turns",
+        limit: options.limit ?? 20,
+      }),
+      handlers,
+      this,
+      sessionId,
+      options.outline ?? false,
     );
     this.subscriptions.add(sub);
     return sub;

@@ -159,5 +159,7 @@ export type * from "./generated/WorkflowWorker";
 export type * from "./generated/WorkflowWorkerState";
 export type * from "./generated/serde_json/JsonValue";
 export * from "./client";
+export { TurnsSubscription, TurnsUnsupportedError } from "./turns";
+export type { TurnsSubscriptionHandlers } from "./turns";
 
 export type { ImageVariant } from "./generated/ImageVariant";
