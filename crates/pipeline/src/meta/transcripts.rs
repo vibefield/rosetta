@@ -26,10 +26,10 @@ struct Node {
 
 /// Plan each session's logical transcript from the sources the pass read.
 ///
-/// `inventory` are the candidates: the files the pass read. A store's cursor
-/// is taken up again only for one of them, so a pass that opens only chosen
-/// sessions passes its picked files alone, and no file it did not pick comes
-/// back from the store.
+/// `inventory` are the candidates: the files the pass read, less those it
+/// refused. A store's cursor is taken up again only for one of them, so a
+/// pass that opens only chosen sessions passes its picked files alone, and
+/// no file it did not pick, or refused, comes back from the store.
 ///
 /// `bases` is that pass's whole inventory, and `None` in every other pass. A
 /// picked transcript can continue a base transcript nobody picked; such a
@@ -47,7 +47,7 @@ pub(super) fn resolve(
     report: &mut MetaReport,
     output: &mut MetaOutput,
 ) -> Result<(), PipelineError> {
-    let candidates: BTreeMap<_, _> = inventory
+    let mut candidates: BTreeMap<_, _> = inventory
         .iter()
         .filter_map(|file| {
             adapter
@@ -57,6 +57,11 @@ pub(super) fn resolve(
         .collect();
     if candidates.is_empty() && output.selections.is_empty() {
         return Ok(());
+    }
+    // A transcript this pass refused is no candidate: a cursor the store
+    // holds for its path must not take it back up under another session.
+    for (refused, _) in &output.refused {
+        candidates.remove(refused);
     }
     let cursors = queries::cursor_sources_with_prefix(store.conn(), &runtime.id, "")?;
     for (path, stream, session) in &cursors {

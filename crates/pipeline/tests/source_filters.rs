@@ -2351,3 +2351,92 @@ fn a_refused_rollout_lends_its_location_to_no_other_source() {
     assert_eq!(selected(&report), ["keep", "other"]);
     assert_eq!(run.natives(), natives(&["keep", "other"]));
 }
+
+#[test]
+fn a_held_rollout_rewritten_for_another_thread_is_not_taken_back_up_from_its_cursor() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".codex");
+    let runtime = codex_runtime();
+    let relative = "sessions/2026/11/01/rollout-2026-11-01T12-00-00-good.jsonl";
+    let write = |bytes: Vec<u8>| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let adapter = NamedRollouts { source_ids: true };
+    let read = |run: &mut Run, opts: &IngestOptions| {
+        let (report, files) = meta_ingest_into(
+            &adapter,
+            &runtime,
+            &root,
+            &mut run.store,
+            opts,
+            &run.instrument,
+            Some(&mut run.ledger),
+        )?;
+        stream_backfill_into(
+            &adapter,
+            &runtime,
+            &root,
+            &mut run.store,
+            &files,
+            opts,
+            &run.instrument,
+            Some(&mut run.ledger),
+        )?;
+        run.ledger.flush()?;
+        Ok::<_, PipelineError>((report, files))
+    };
+
+    // A whole read takes `good` in to its end: the store holds its cursor.
+    write([rollout_header("good", None), rollout_message(1, "shared")].concat());
+    let mut run = Run::new();
+    let (_, files) = read(&mut run, &plain()).unwrap();
+    assert_eq!(paths(&files), BTreeSet::from([relative]));
+    let id = ids::session_id(&runtime.id, "good");
+    let state = |run: &Run| {
+        let cursor = queries::cursor_state(run.store.conn(), &runtime.id, relative)
+            .unwrap()
+            .unwrap();
+        (
+            identity(run, &id),
+            cursor.checkpoint,
+            cursor.active_generation,
+            cursor.highest_generation,
+            cursor.session_id,
+        )
+    };
+    let before = state(&run);
+    assert_eq!(before.0.1.stream_state, StreamState::Indexed);
+
+    // The same bytes but the thread id, then one record more: the rollout
+    // named for `good` now holds another thread.
+    write(
+        [
+            rollout_header("evil", None),
+            rollout_message(1, "shared"),
+            rollout_message(2, "secret words"),
+        ]
+        .concat(),
+    );
+    let selections: Selections = [(runtime.id.clone(), Arc::new(taking_in(&[], &["good"])))]
+        .into_iter()
+        .collect();
+    let opts = IngestOptions {
+        audit_files_per_run: 0,
+        selections: Some(Arc::new(selections)),
+        ..IngestOptions::default()
+    };
+    let (report, files) = read(&mut run, &opts).unwrap();
+
+    // The rollout is refused and counted, and it does not come back from
+    // `good`'s cursor: nothing is rostered, and `good` is as it was.
+    assert!(paths(&files).is_empty(), "rostered: {:?}", paths(&files));
+    assert_eq!(report.files_mismatched, 1);
+    assert_eq!(state(&run), before);
+    assert_eq!(texts_of(&run, &id), ["shared"]);
+    assert!(report.selected.is_empty());
+    assert_eq!(run.natives(), natives(&["good"]));
+    assert!(texts_of(&run, &ids::session_id(&runtime.id, "evil")).is_empty());
+    assert!(!run.ledger_text().contains("secret words"));
+}
