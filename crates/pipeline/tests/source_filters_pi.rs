@@ -329,6 +329,37 @@ fn a_file_named_for_a_session_whose_header_names_another_is_refused_alone() {
 }
 
 #[test]
+fn a_file_refused_alone_leaves_the_chosen_session_its_header_names_to_its_own_file() {
+    let world = World::new();
+    world.session("--w-a--", "a", "a", None);
+    // The same copy of x's file under a's name, and x chosen too.
+    let stray = world.session("--w-a--", "a2", "x", None);
+    std::fs::rename(
+        world.root.join(&stray),
+        world
+            .root
+            .join("agent/sessions/--w-a--/2026-11-03T19-35-33-000Z_a.jsonl"),
+    )
+    .unwrap();
+    world.session("--w-x--", "x", "x", None);
+
+    let mut run = Run::new();
+    let (report, _) = run
+        .ingest(&world, &world.options(taking_in(&[], &["a", "x"])))
+        .unwrap();
+
+    // Refused alone: the copy leaves nothing, and the session it names is
+    // read from its own file, never withheld with it.
+    assert_eq!(run.natives(), natives(&["a", "x"]));
+    assert_eq!(report.files_mismatched, 1);
+    assert!(report.excluded_sessions.is_empty());
+    assert!(
+        !run.ledger_sources()
+            .contains("agent/sessions/--w-a--/2026-11-03T19-35-33-000Z_a.jsonl")
+    );
+}
+
+#[test]
 fn a_fork_is_found_by_its_own_name_and_never_from_its_parents() {
     let world = World::new();
     world.session("--w-p--", "p", "p", None);

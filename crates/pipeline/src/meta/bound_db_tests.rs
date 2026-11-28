@@ -353,51 +353,6 @@ fn a_shared_database_busy_past_the_bound_opens_nothing_and_says_the_clause_was_n
 }
 
 #[test]
-fn the_pass_reads_of_a_shared_database_what_it_opened_for_the_pick() {
-    let world = World::new();
-    let conn = world.shared(&[("r", "/w/app")]);
-    conn.execute_batch(
-        "INSERT INTO sessions VALUES ('k', 'r', 'r', '/w/app', 'k');
-         INSERT INTO sessions VALUES ('c', 'r', 'r', '/w/app/secret', 'c');",
-    )
-    .unwrap();
-    let inventory = listed(&["agent.db"]);
-    let instrument = Instrument::new();
-    let take = TakeIn {
-        sessions: strings(&["r"]),
-        projects: CwdExclusions::default(),
-        excluded_projects: CwdExclusions::new(["/w/app/secret".to_owned()]).unwrap(),
-    };
-    let found = asked(&STORED, &world.root, &inventory, &take, &instrument);
-    assert_eq!(found.sessions, strings(&["k", "r"]));
-
-    // Between the pick and the pass's own read, the left-out child moves out
-    // of the left-out folder, the kept one into it, and a new child comes.
-    conn.execute_batch(
-        "UPDATE sessions SET cwd = '/w/app' WHERE id = 'c';
-         UPDATE sessions SET cwd = '/w/app/secret' WHERE id = 'k';
-         INSERT INTO sessions VALUES ('n', 'r', 'r', '/w/app', 'n');",
-    )
-    .unwrap();
-    let reading = Reading {
-        adapter: &STORED,
-        root: &world.root,
-        instrument: &instrument,
-        bounds: SHORT,
-    };
-    let TakenIn::Rows(rows) = reading.taken_in_rows("db", "agent.db", &found).unwrap() else {
-        panic!("the database answers");
-    };
-    // It reads exactly what it opened for the pick, so the door's answer
-    // and what the pass rosters are one.
-    let read: BTreeSet<String> = rows
-        .iter()
-        .filter_map(|row| native_of(&STORED, "db", row).unwrap())
-        .collect();
-    assert_eq!(read, found.sessions);
-}
-
-#[test]
 fn a_file_a_database_glob_matches_that_is_no_database_is_not_asked_kept_or_counted() {
     let world = World::new();
     drop(world.shared(&[("a", "/w/a")]));
@@ -979,3 +934,6 @@ fn a_member_of_a_shared_database_that_did_not_answer_the_pick_is_not_considered(
 
 #[path = "bound_db_live_tests.rs"]
 mod live;
+
+#[path = "bound_db_pass_tests.rs"]
+mod pass;

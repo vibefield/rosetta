@@ -318,3 +318,28 @@ fn an_own_database_is_admitted_unanswered_only_for_a_session_the_pick_would_read
     assert!(!keeps_database(&STORED, "own/a.db", &none));
     assert!(!keeps_database(&STORED, "own/x.db", &none));
 }
+
+#[test]
+fn a_named_session_its_own_row_leaves_out_is_no_owner_whose_database_is_admitted() {
+    let world = World::new();
+    drop(world.shared(&[("a", "/w/a")]));
+    // `y` is named and held by no shared database. Its own database's row
+    // records `/w/own`, a folder the source leaves out.
+    world.owned("y");
+    let inventory = listed(&["agent.db", "own/y.db"]);
+    let take = TakeIn {
+        sessions: strings(&["a", "y"]),
+        projects: CwdExclusions::default(),
+        excluded_projects: CwdExclusions::new(["/w/own".to_owned()]).unwrap(),
+    };
+    let found = asked(&STORED, &world.root, &inventory, &take, &Instrument::new());
+    assert_eq!(found.left_out, strings(&["y"]));
+
+    // Its own row left it out, so its database is not kept, and its path is
+    // not one the names admit: a change of it starts no new pick.
+    assert!(!found.kept.contains_key("own/y.db"));
+    assert!(!keeps_database(&STORED, "own/y.db", &found));
+    // The session the shared database opens is still one whose own database
+    // the names admit.
+    assert!(keeps_database(&STORED, "own/a.db", &found));
+}
