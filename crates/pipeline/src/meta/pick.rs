@@ -41,6 +41,19 @@ const FOLDER_INDEX_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// is kept with the pick's names for as long as they are asked.
 const FOLDER_INDEX_MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 
+/// The most bytes of folder index files read: of one file, and of all.
+#[derive(Debug, Clone, Copy)]
+struct IndexBounds {
+    each: u64,
+    total: u64,
+}
+
+/// The bounds every pass reads its folder index files within.
+const FOLDER_INDEX_BOUNDS: IndexBounds = IndexBounds {
+    each: FOLDER_INDEX_MAX_BYTES,
+    total: FOLDER_INDEX_MAX_TOTAL_BYTES,
+};
+
 /// What one pass picked.
 #[derive(Debug)]
 pub(super) struct Pick {
@@ -305,7 +318,15 @@ pub(super) fn pick(
     if !take_in.projects.is_empty() {
         match adapter.project_take_in() {
             ProjectTakeIn::Names => {
-                match read_folder_index(adapter, root, inventory, truncated, opts, instrument)? {
+                match read_folder_index(
+                    adapter,
+                    root,
+                    inventory,
+                    truncated,
+                    opts,
+                    instrument,
+                    FOLDER_INDEX_BOUNDS,
+                )? {
                     Some(index) => {
                         names.folders = Some(Folders {
                             index,
@@ -398,9 +419,10 @@ pub(super) fn pick(
 /// missing from it, and part of an index could name the wrong folder), when
 /// the adapter asks for a file the walk did not list, when a file is over
 /// its bound or cannot be read, and when the files together are over theirs
-/// ([`FOLDER_INDEX_MAX_TOTAL_BYTES`]). The sizes the walk listed are held to
-/// both bounds before the first file is opened, and the bytes read to both
-/// as they are read, so a file that grew after the walk changes nothing.
+/// ([`FOLDER_INDEX_MAX_TOTAL_BYTES`]; every pass passes
+/// [`FOLDER_INDEX_BOUNDS`]). The sizes the walk listed are held to both
+/// bounds before the first file is opened, and the bytes read to both as
+/// they are read, so a file that grew after the walk changes nothing.
 fn read_folder_index(
     adapter: &dyn AgentAdapter,
     root: &Path,
@@ -408,6 +430,7 @@ fn read_folder_index(
     truncated: bool,
     opts: &IngestOptions,
     instrument: &Instrument,
+    bounds: IndexBounds,
 ) -> Result<Option<FolderIndex>, PipelineError> {
     if truncated {
         return Ok(None);
@@ -426,12 +449,12 @@ fn read_folder_index(
         let Some(size) = sizes.get(path.as_str()) else {
             return Ok(None);
         };
-        if *size > FOLDER_INDEX_MAX_BYTES {
+        if *size > bounds.each {
             return Ok(None);
         }
         listed_total = listed_total.saturating_add(*size);
     }
-    if listed_total > FOLDER_INDEX_MAX_TOTAL_BYTES {
+    if listed_total > bounds.total {
         return Ok(None);
     }
     let mut index = FolderIndex::new();
@@ -439,13 +462,13 @@ fn read_folder_index(
     for path in paths {
         opts.check_cancelled()?;
         let Some(bytes) = instrument.time(Metric::SkimNanos, || {
-            read_whole(&root.join(&path), FOLDER_INDEX_MAX_BYTES)
+            read_whole(&root.join(&path), bounds.each)
         }) else {
             return Ok(None);
         };
         instrument.add(Metric::BytesRead, bytes.len() as u64);
         read_total += bytes.len() as u64;
-        if read_total > FOLDER_INDEX_MAX_TOTAL_BYTES {
+        if read_total > bounds.total {
             return Ok(None);
         }
         index.insert(path, bytes);
@@ -918,6 +941,39 @@ mod tests {
         assert!(over.files.is_empty());
         assert!(over.names.index_paths().is_empty());
         assert_eq!(read, 0);
+
+        // The bytes read are held to the bound in all as well, so files that
+        // grew after the walk change nothing. Under bounds of 8 bytes a file
+        // and 12 in all, three files the walk listed at 4 bytes each are read
+        // whole; grown to 8 bytes each, every one still within its own bound,
+        // they pass the bound in all at the second, and nothing is kept.
+        let small = IndexBounds { each: 8, total: 12 };
+        let listed: Vec<ScannedFile> = names[..3]
+            .iter()
+            .map(|name| ScannedFile {
+                relative_path: name.clone(),
+                size: 4,
+                modified_ms: 0,
+                class: None,
+            })
+            .collect();
+        let read = |content: &[u8]| {
+            for name in &names[..3] {
+                std::fs::write(root.path().join(name), content).unwrap();
+            }
+            read_folder_index(
+                &BY_NAME,
+                root.path(),
+                &listed,
+                false,
+                &IngestOptions::default(),
+                &Instrument::new(),
+                small,
+            )
+            .unwrap()
+        };
+        assert_eq!(read(b"{}  ").map(|index| index.len()), Some(3));
+        assert!(read(b"{}      ").is_none());
     }
 
     /// [`Named`] by folder name, which raises a stop while the pick asks it
