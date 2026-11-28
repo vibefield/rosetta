@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use support::stores::{
     BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, projection_native_sessions,
-    request, store_members, succeeded, transcript,
+    request, status_of, store_members, succeeded, transcript,
 };
 
 const RELOAD: &str = "/api/enrollment/reload?wait_ms=2000";
@@ -688,28 +688,6 @@ fn a_moved_session_is_counted_once_in_its_projects_heatmap_and_usage() {
     assert_eq!(daemon.get(&heatmap), heatmap_before, "the heatmap moved");
     assert_eq!(daemon.get(&usage), usage_before, "the usage moved");
     drop(daemon);
-}
-
-/// The status `GET path` answers, whatever its body (a member's is no JSON).
-fn status_of(origin: &str, path: &str) -> u16 {
-    use std::io::{Read, Write};
-    let address = origin.strip_prefix("http://").unwrap();
-    let mut stream = std::net::TcpStream::connect(address).unwrap();
-    stream
-        .set_read_timeout(Some(support::stores::CEILING))
-        .unwrap();
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).unwrap();
-    String::from_utf8_lossy(&response)
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .unwrap_or_else(|| panic!("GET {path}: no status"))
 }
 
 /// A session that moves leaves no member behind in the store that lost it:

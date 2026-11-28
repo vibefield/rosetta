@@ -443,3 +443,22 @@ pub fn append_picture_and_long_text(transcript: &Path) {
     lines.push('\n');
     std::fs::write(transcript, lines).unwrap();
 }
+
+/// The status `GET path` answers, whatever its body (a member's is no JSON).
+pub fn status_of(origin: &str, path: &str) -> u16 {
+    let address = origin.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(CEILING)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    String::from_utf8_lossy(&response)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("GET {path}: no status"))
+}

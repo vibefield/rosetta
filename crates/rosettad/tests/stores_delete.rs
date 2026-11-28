@@ -7,7 +7,10 @@ mod support;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use support::stores::{BASIC_SESSION, Home, TOOL_SESSION, request, succeeded};
+use support::stores::{
+    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, request, status_of,
+    store_members, succeeded, transcript,
+};
 
 fn row<'a>(stores: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
     stores["stores"]
@@ -266,5 +269,50 @@ fn a_start_deletes_what_the_record_deletes_and_what_a_delete_left_before_it_answ
     assert_eq!(names(&stores), ["alpha"], "{stores}");
     assert_eq!(folders(&home), ["alpha"]);
     assert_eq!(natives(&daemon.get("/api/sessions")), [BASIC_SESSION]);
+    drop(daemon);
+}
+
+/// A picture a second store holds answers by address and as a rendition made
+/// from that store's folder; once the store is deleted both addresses answer
+/// 404, and no rendition of it is left on disk (renditions live and go with
+/// the store's own folder).
+#[test]
+fn a_deleted_stores_picture_and_its_rendition_answer_404_and_leave_nothing() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    append_picture_and_long_text(&transcript(&b, TOOL_SESSION));
+    let alpha = json!({ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] });
+    let beta = json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": b }] });
+    home.write_record(json!([alpha.clone(), beta]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both stores live", |stores| {
+        ["alpha", "beta"]
+            .iter()
+            .all(|name| row(stores, name).is_some_and(|row| row["state"] == "live"))
+    });
+    let picture = store_members(&home.store("beta"))
+        .into_iter()
+        .find(|name| name.ends_with(".png"))
+        .expect("beta holds the session's picture");
+    let member = format!("/api/assets/{picture}");
+    let rendition = format!("{member}?image=tile");
+    assert_eq!(status_of(&daemon.origin, &member), 200);
+    assert_eq!(status_of(&daemon.origin, &rendition), 200);
+    let digest = picture.split_once('.').unwrap().0;
+    let made = std::fs::read_dir(home.store("beta").join("store.db.assets"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .any(|name| name.starts_with(digest) && name.contains(".image-v"));
+    assert!(made, "the rendition was made in beta's own folder");
+
+    home.write_record(json!([alpha]));
+    let (status, answer) = daemon.post("/api/stores/beta/delete", &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["removed"], true, "{answer}");
+    assert_eq!(status_of(&daemon.origin, &member), 404);
+    assert_eq!(status_of(&daemon.origin, &rendition), 404);
+    assert_eq!(folders(&home), ["alpha"]);
     drop(daemon);
 }
