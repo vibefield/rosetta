@@ -73,11 +73,33 @@ pub(crate) fn rebuild_locked(
     instrument: &Instrument,
 ) -> Result<Rebuilt, String> {
     let paths = StorePaths::of(db, name);
+    // A projection that holds sessions is replaced only from a ledger that
+    // can give them back: with no ledger, no runtime ledger or an empty one
+    // the rebuild would install an empty projection over the only copy. It
+    // is refused before anything is made, and the projection stays as it is.
+    let holds = holds_a_session(&paths.db)
+        .map_err(|error| format!("store {name:?}: {error}; its projection is kept"))?;
     let runtimes = if paths.ledger.is_dir() {
         ledger_runtimes(&paths.ledger, &crate::registry(), None)?
     } else {
         Vec::new()
     };
+    if holds && !paths.ledger.is_dir() {
+        return Err(format!(
+            "store {name:?}: no ledger at {}; its projection is kept",
+            paths.ledger.display()
+        ));
+    }
+    if holds && runtimes.is_empty() {
+        return Err(format!(
+            "store {name:?}: no runtime ledgers at {}; its projection is kept",
+            paths.ledger.display()
+        ));
+    }
+    for entry in &runtimes {
+        crate::preflight_runtime_ledger(&entry.dir, holds)
+            .map_err(|error| format!("store {name:?}: {error}"))?;
+    }
     let parent = crate::projection_parent(&paths.db);
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("creating {}: {error}", parent.display()))?;
@@ -160,9 +182,38 @@ pub(crate) fn rebuild_locked(
     Ok(rebuilt)
 }
 
+/// Whether the projection at `db` holds any session. A missing file holds
+/// none; one that cannot be read is an error, never "none".
+fn holds_a_session(db: &Path) -> Result<bool, String> {
+    if !db.is_file() {
+        return Ok(false);
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("opening {}: {error}", db.display()))?;
+    let table: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("reading {}: {error}", db.display()))?;
+    if !table {
+        return Ok(false);
+    }
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM session LIMIT 1)", [], |row| {
+        row.get(0)
+    })
+    .map_err(|error| format!("reading the sessions of {}: {error}", db.display()))
+}
+
 /// The top-level sessions of store `name`'s projection (`conn`) that its
 /// selection no longer takes and that another store of the record takes and
-/// holds: each has moved, and the ledger's copy of it here is not read again.
+/// holds listed and published (its row there is past pending): each has
+/// moved, and the ledger's copy of it here is not read again. A session the
+/// other store holds only as pending is no copy yet, and stays.
 fn given_up(
     db: &Path,
     record: &Record,
@@ -214,7 +265,11 @@ fn given_up(
         let moved = others.iter().any(|(selection, other)| {
             selection.selects(&runtime, &native, cwd.as_deref())
                 && other
-                    .query_row("SELECT 1 FROM session WHERE id = ?1", [&id], |_| Ok(()))
+                    .query_row(
+                        "SELECT 1 FROM session WHERE id = ?1 AND stream_state <> 'pending'",
+                        [&id],
+                        |_| Ok(()),
+                    )
                     .is_ok()
         });
         if moved {

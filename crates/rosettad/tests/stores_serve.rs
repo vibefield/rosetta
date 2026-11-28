@@ -562,3 +562,42 @@ fn a_runtime_no_source_names_any_more_is_said_once_and_kept() {
     both.sort_unstable();
     assert_eq!(projection_native_sessions(&store), both);
 }
+
+/// A record that names no store runs no engine and still serves: the daemon
+/// stays up until it is stopped, lists each folder the record no longer names
+/// as retired, and serves what that folder holds, read-only.
+#[test]
+fn a_record_of_no_store_serves_its_retired_folders_until_it_is_stopped() {
+    let home = Home::new();
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    home.write_record(json!([]));
+
+    let daemon = home.spawn(&[]);
+    let stores = daemon.get("/api/stores");
+    assert_eq!(row(&stores, "alpha")["state"], "retired", "{stores}");
+    assert_eq!(row(&stores, "alpha")["named"], false, "{stores}");
+    assert_eq!(row(&stores, "alpha")["sessions"], 1, "{stores}");
+    // It is still there well after its ready line: nothing ended it.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let listed = daemon.get("/api/sessions");
+    let natives: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["native_session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(natives, [BASIC_SESSION], "{listed}");
+    let id = listed["sessions"][0]["id"].as_str().unwrap();
+    let timeline = daemon.get(&format!("/api/sessions/{id}/timeline"));
+    assert!(
+        timeline["entries"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty()),
+        "{timeline}"
+    );
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+}

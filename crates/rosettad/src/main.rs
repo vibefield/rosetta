@@ -2286,24 +2286,30 @@ fn rebuild_runtimes(
 
     if preflight {
         for entry in &chosen {
-            let scan = rosetta_capture::visit_ledger::<rosetta_capture::CaptureError, _>(
-                &entry.dir,
-                |_| Ok(()),
-            )
-            .map_err(|error| error.to_string())?;
-            if scan.entries == 0 {
-                return Err(format!("{} ledger is empty", entry.dir.display()));
-            }
-            if scan.torn_segments > 0 {
-                return Err(format!(
-                    "{} has {} torn/corrupt segment tails; refusing to replace the projection",
-                    entry.dir.display(),
-                    scan.torn_segments
-                ));
-            }
+            preflight_runtime_ledger(&entry.dir, true)?;
         }
     }
     Ok(chosen)
+}
+
+/// Whether the runtime ledger at `dir` may stand in for a projection a
+/// rebuild replaces: it is read end to end, and a torn or corrupt tail is
+/// refused. With `must_hold` a ledger that holds no entry is refused too: a
+/// projection that holds sessions is never replaced from nothing.
+fn preflight_runtime_ledger(dir: &std::path::Path, must_hold: bool) -> Result<(), String> {
+    let scan = rosetta_capture::visit_ledger::<rosetta_capture::CaptureError, _>(dir, |_| Ok(()))
+        .map_err(|error| error.to_string())?;
+    if must_hold && scan.entries == 0 {
+        return Err(format!("{} ledger is empty", dir.display()));
+    }
+    if scan.torn_segments > 0 {
+        return Err(format!(
+            "{} has {} torn/corrupt segment tails; refusing to replace the projection",
+            dir.display(),
+            scan.torn_segments
+        ));
+    }
+    Ok(())
 }
 
 fn projection_parent(db: &std::path::Path) -> &std::path::Path {

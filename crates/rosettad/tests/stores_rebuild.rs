@@ -314,3 +314,127 @@ fn rebuild_store_refuses_what_it_cannot_rebuild() {
         "{output:?}"
     );
 }
+
+/// A store that holds sessions and whose ledger is not there is not rebuilt:
+/// an empty projection would replace the only copy of what it held. The
+/// offline rebuild refuses and exits non-zero; the daemon lists the store
+/// `failed` with the refusal, goes on serving the other store, and the
+/// projection keeps every session.
+#[test]
+fn a_store_with_no_ledger_keeps_its_projection_and_reads_failed() {
+    let home = Home::new();
+    let root = home.root("other", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let folder = home.store("beta");
+    let db = folder.join("store.db");
+    assert_eq!(projection_native_sessions(&db), [TOOL_SESSION]);
+    // The store's ledger is gone, and so is the agent's own file.
+    std::fs::rename(
+        folder.join("store.ledger"),
+        home.path().join("ledger-aside"),
+    )
+    .unwrap();
+    std::fs::rename(&root, home.path().join("root-aside")).unwrap();
+    let current = schema_version(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", current - 1)
+        .unwrap();
+
+    let output = rebuild_store(&home, "beta");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no ledger at"),
+        "{output:?}"
+    );
+    assert_eq!(projection_native_sessions(&db), [TOOL_SESSION]);
+
+    let daemon = home.spawn(&[]);
+    let stores = daemon.wait_for("/api/stores", "beta failed, alpha live", |stores| {
+        state_of(stores, "beta") == "failed" && state_of(stores, "alpha") == "live"
+    });
+    let beta = stores["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "beta")
+        .unwrap();
+    assert!(
+        beta["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("no ledger at")),
+        "{stores}"
+    );
+    let listed = daemon.get("/api/sessions");
+    let natives: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["native_session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(natives, [BASIC_SESSION], "{listed}");
+    drop(daemon);
+    assert_eq!(projection_native_sessions(&db), [TOOL_SESSION]);
+    assert_eq!(schema_version(&db), current - 1);
+
+    // A runtime ledger that holds no entry is no ledger to rebuild from.
+    std::fs::rename(
+        home.path().join("ledger-aside"),
+        folder.join("store.ledger"),
+    )
+    .unwrap();
+    for runtime in std::fs::read_dir(folder.join("store.ledger")).unwrap() {
+        let runtime = runtime.unwrap().path();
+        if !runtime.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(&runtime).unwrap() {
+            let file = file.unwrap().path();
+            let segment = file
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(".rledger"));
+            if segment {
+                std::fs::rename(&file, home.path().join(file.file_name().unwrap())).unwrap();
+            }
+        }
+    }
+    let output = rebuild_store(&home, "beta");
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(projection_native_sessions(&db), [TOOL_SESSION]);
+}
+
+/// A session is given up only once the store that takes it holds it listed
+/// and published. One it holds only as pending (its read not finished) is not
+/// a copy yet, so the rebuild purges nothing and the session stays.
+#[test]
+fn a_session_the_other_store_holds_only_pending_is_not_given_up() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    home.write_record(json!([
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let alpha_db = home.store("alpha").join("store.db");
+    let beta_db = home.store("beta").join("store.db");
+    let changed = rusqlite::Connection::open(&beta_db)
+        .unwrap()
+        .execute(
+            "UPDATE session SET stream_state = 'pending' WHERE native_session_id = ?1",
+            [TOOL_SESSION],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let stdout = succeeded(&rebuild_store(&home, "alpha"));
+    assert!(stdout.contains("1 sessions; 1 given up"), "{stdout}");
+    assert_eq!(projection_native_sessions(&alpha_db), [TOOL_SESSION]);
+}

@@ -78,6 +78,9 @@ enum Word {
     Ended(String, Result<(), String>),
 }
 
+/// How often a daemon that waits for no engine looks at its stop signal.
+const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The stop flags one stop signal sets: every engine's that handed its parts,
 /// and every rebuild's.
 type StopFlags = Arc<Mutex<Vec<(Arc<AtomicBool>, Option<Arc<AtomicBool>>)>>>;
@@ -330,6 +333,7 @@ fn join(
     hub: &Hub,
     order: &[String],
     stop: &StopFlags,
+    stopping: &AtomicBool,
 ) -> Result<(), String> {
     let (served_now, handle) = served(&store.name, &store.parts);
     stores.serve(&store.name, served_now);
@@ -345,6 +349,14 @@ fn join(
     stop.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push((store.parts.stop.clone(), store.parts.cancel.clone()));
+    // A stop signal that came before this store's flags were listed set
+    // `stopping` first, so it is not missed: the engine stops at once.
+    if stopping.load(Ordering::SeqCst) {
+        store.parts.stop.store(true, Ordering::SeqCst);
+        if let Some(cancel) = &store.parts.cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
     let _ = store.go.send(Ok(()));
     Ok(())
 }
@@ -409,6 +421,9 @@ fn run_transport(
     let mut rebuilding: Vec<String> = Vec::new();
     let stop_flags: StopFlags = Arc::default();
     let mut failure: Option<String> = None;
+    // A store whose rebuild failed is failed alone: its projection stays as
+    // it was, it is listed with its error, and the others are served.
+    let mut rebuild_failure: Option<String> = None;
     while handed.len() + ended + rebuilding.len() < engines {
         match words.recv() {
             Ok(Word::Ready(store)) if rebuilding.contains(&store.name) => late.push(*store),
@@ -423,11 +438,17 @@ fn run_transport(
             }
             Ok(Word::Ended(name, outcome)) => {
                 ended += 1;
+                let rebuilt = rebuilding.contains(&name);
                 rebuilding.retain(|rebuilt| rebuilt != &name);
                 late.retain(|store| store.name != name);
                 if let Err(error) = outcome {
                     stores.set_life(&name, Life::Failed(error.clone()));
-                    failure.get_or_insert(error);
+                    if rebuilt {
+                        eprintln!("store {name:?}: {error}");
+                        rebuild_failure.get_or_insert(error);
+                    } else {
+                        failure.get_or_insert(error);
+                    }
                 }
             }
             Err(_) => break,
@@ -487,8 +508,13 @@ fn run_transport(
                 .map(|store| (store.parts.stop.clone(), store.parts.cancel.clone())),
         );
     let flags_to_stop = stop_flags.clone();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop_signal = stopping.clone();
     runtime.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
+            // Said first: a store that lists its flags after this copy reads
+            // it and stops itself.
+            stop_signal.store(true, Ordering::SeqCst);
             let flags = flags_to_stop
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -569,7 +595,7 @@ fn run_transport(
     let mut engines_left = engines - ended;
     for store in late {
         let name = store.name.clone();
-        if let Err(error) = join(store, stores, &set, hub, &order, &stop_flags) {
+        if let Err(error) = join(store, stores, &set, hub, &order, &stop_flags, &stopping) {
             eprintln!("store {name:?}: {error}");
             stores.set_life(&name, Life::Failed(error.clone()));
         }
@@ -581,10 +607,16 @@ fn run_transport(
     // The roll call: counts of every registered kind's own root, never armed.
     publish_roll_call(flags, record, &roll_call);
 
-    // Serve until every engine has ended.
-    let mut failure = None;
-    while engines_left > 0 {
-        match words.recv() {
+    // Serve until every engine has ended. A daemon that started no engine (a
+    // record that names no store: its folders are served read-only) serves
+    // until it is stopped, so it can be read and can take a reload.
+    let serves_alone = engines == 0 && flags.ticks.is_none();
+    let mut failure = rebuild_failure;
+    loop {
+        if engines_left == 0 && !(serves_alone && !stopping.load(Ordering::SeqCst)) {
+            break;
+        }
+        match words.recv_timeout(STOP_POLL) {
             Ok(Word::Ended(name, outcome)) => {
                 engines_left -= 1;
                 if let Err(error) = outcome {
@@ -595,7 +627,7 @@ fn run_transport(
             }
             Ok(Word::Ready(late)) => {
                 let name = late.name.clone();
-                if let Err(error) = join(*late, stores, &set, hub, &order, &stop_flags) {
+                if let Err(error) = join(*late, stores, &set, hub, &order, &stop_flags, &stopping) {
                     eprintln!("store {name:?}: {error}");
                     stores.set_life(&name, Life::Failed(error.clone()));
                     failure.get_or_insert(error);
@@ -606,7 +638,12 @@ fn run_transport(
                 stop.store(true, Ordering::SeqCst);
                 eprintln!("store {name:?}: a rebuild after the daemon served is not run");
             }
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // No engine is left to say a word: only the stop signal ends it.
+            Err(mpsc::RecvTimeoutError::Disconnected) if serves_alone => {
+                std::thread::sleep(STOP_POLL);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     let _ = shutdown.send(true);
