@@ -1380,6 +1380,7 @@ dependencies = [
 name = "rosetta-adapter-grok"
 version = "0.1.11"
 dependencies = [
+ "percent-encoding",
  "rosetta-adapter-support",
  "rosetta-core",
  "serde",
