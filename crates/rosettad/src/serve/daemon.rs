@@ -9,9 +9,12 @@
 //! 2. the record's deletions are swept and a single-store index is looked at,
 //!    before any engine starts (`stores::delete`, `stores::split`);
 //! 3. the hub learns every store it serves, in order (the record's stores,
-//!    then the folders it no longer names, which are served read-only);
+//!    then the folders it no longer names, which are served read-only; one
+//!    whose projection cannot be read is listed `failed` and serves nothing);
 //! 4. each named store's engine starts on its own thread, opens its store and
-//!    hands the transport its parts, then waits;
+//!    hands the transport its parts, then waits; a store whose folder cannot
+//!    be made or whose projection cannot be read is listed `failed` with its
+//!    error, and the others start;
 //! 5. once every engine has handed its parts the transport binds, ONCE, and
 //!    says ready; an engine that fails before that fails the daemon with its
 //!    own error; then every engine goes on, and a fresh build waits for the
@@ -182,8 +185,15 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
     let stores = Arc::new(Stores::new(&db, record.clone(), hub.clone()).with_home(&flags.home));
     let mut retired_handles = Vec::new();
     for name in &retired {
-        if let Some(handle) = serve_retired(&db, name, &hub, &stores)? {
-            retired_handles.push(Arc::new(handle));
+        match serve_retired(&db, name, &hub, &stores) {
+            Ok(Some(handle)) => retired_handles.push(Arc::new(handle)),
+            Ok(None) => {}
+            // A folder that cannot be read is failed alone: it is listed with
+            // its error and serves nothing, and the daemon starts.
+            Err(error) => {
+                eprintln!("rosettad: {error}");
+                stores.set_life(name, Life::Failed(error));
+            }
         }
     }
 
@@ -209,6 +219,7 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
             }
             let rebuild = crate::stores::rebuild::needed(&paths.db)?;
             stores.engine_started(&name);
+            let started_as = name.clone();
             let (hub, turns, ended) = (hub.clone(), turns.clone(), daemon_tx.clone());
             let (flags, db, live, opts) = (&flags, &db, live.clone(), opts.clone());
             let label = name.clone();
@@ -254,16 +265,30 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
                     .unwrap_or_else(|_| Err("its engine panicked".to_string()));
                     let _ = ended.send(Word::Ended(name, outcome));
                 })
-                .map_err(|error| format!("starting store {label:?}: {error}"))?;
+                .map_err(|error| {
+                    stores.engine_ended(&started_as);
+                    format!("starting store {label:?}: {error}")
+                })?;
             threads
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(thread);
             Ok(())
         };
+        // A store whose folder cannot be made, or whose projection cannot be
+        // read, is failed alone: it is listed with its error, and every other
+        // store starts and is served. (Leaving the scope here instead would
+        // wait for engines that were already spawned and wait for the bind.)
         let first = Arc::new(record.clone());
+        let mut engines = 0_usize;
         for store in &record.stores {
-            start(store.clone(), first.clone(), false)?;
+            match start(store.clone(), first.clone(), false) {
+                Ok(()) => engines += 1,
+                Err(error) => {
+                    eprintln!("store {:?}: {error}", store.name);
+                    stores.set_life(&store.name, Life::Failed(error));
+                }
+            }
         }
         let result = run_transport(
             &flags,
@@ -278,7 +303,7 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
             &words,
             &starts,
             &start,
-            record.stores.len(),
+            engines,
         );
         stores.close_starts();
         // Every engine ends before the transport and the lock go.

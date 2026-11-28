@@ -601,3 +601,72 @@ fn a_record_of_no_store_serves_its_retired_folders_until_it_is_stopped() {
     let status = daemon.interrupt();
     assert!(status.success(), "{status:?}");
 }
+
+/// A store folder holding a `store.db` that is not a database, as a crash or a
+/// copy can leave one.
+fn break_folder(home: &Home, name: &str) -> std::path::PathBuf {
+    let folder = home.store(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let db = folder.join("store.db");
+    std::fs::write(&db, vec![b'x'; 8192]).unwrap();
+    db
+}
+
+/// A named store whose projection cannot be opened is failed alone, wherever
+/// it stands in the record's order: it is listed `failed` with its own error,
+/// its folder is left as it was, and the daemon says ready and serves every
+/// other store.
+#[test]
+fn a_named_store_that_cannot_be_opened_is_failed_and_the_others_are_served() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    let broken = break_folder(&home, "gamma");
+    // gamma after alpha: alpha's engine has started when gamma is reached.
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] },
+        { "name": "gamma", "sources": [{ "kind": "claude-code", "root": b }] },
+    ]));
+    let daemon = home.spawn(&[]);
+    let stores = daemon.wait_for("/api/stores", "alpha live, gamma failed", |stores| {
+        row(stores, "alpha")["state"] == "live" && row(stores, "gamma")["state"] == "failed"
+    });
+    assert_eq!(row(&stores, "alpha")["canonical_ready"], true, "{stores}");
+    let error = row(&stores, "gamma")["error"].as_str().unwrap_or_default();
+    assert!(error.contains("not a database"), "{stores}");
+    let listed = daemon.get("/api/sessions");
+    let natives: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["native_session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(natives, [BASIC_SESSION], "{listed}");
+    assert_eq!(std::fs::read(&broken).unwrap(), vec![b'x'; 8192]);
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+}
+
+/// A folder the record no longer names whose projection cannot be read is
+/// listed `failed` and serves nothing; the daemon starts and serves the stores
+/// its record names.
+#[test]
+fn a_retired_folder_that_cannot_be_read_is_failed_and_the_daemon_serves() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    break_folder(&home, "gamma");
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] },
+    ]));
+    let daemon = home.spawn(&[]);
+    let stores = daemon.wait_for("/api/stores", "alpha live", |stores| {
+        row(stores, "alpha")["state"] == "live"
+    });
+    assert_eq!(row(&stores, "gamma")["state"], "failed", "{stores}");
+    assert_eq!(row(&stores, "gamma")["named"], false, "{stores}");
+    let error = row(&stores, "gamma")["error"].as_str().unwrap_or_default();
+    assert!(error.contains("not a database"), "{stores}");
+    assert_eq!(daemon.session_ids().len(), 1);
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+}

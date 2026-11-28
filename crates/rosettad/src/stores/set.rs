@@ -664,7 +664,12 @@ impl Stores {
         let state = if deleting || record.delete.iter().any(|deleted| deleted == name) {
             StoreState::Deleting
         } else if spec.is_none() && record.format != crate::enroll::ENROLLMENT_FORMAT {
-            StoreState::Retired
+            // A folder no engine reads: retired, or failed when it could not
+            // be read and so serves nothing.
+            match entry.map(|entry| &entry.life) {
+                Some(Life::Failed(_)) if served.is_none() => StoreState::Failed,
+                _ => StoreState::Retired,
+            }
         } else {
             match entry.map(|entry| &entry.life) {
                 None | Some(Life::Starting) => StoreState::Starting,
