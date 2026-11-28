@@ -487,6 +487,7 @@ pub(crate) fn plan_inventory(
         runtime,
         root,
         reading,
+        picked.as_ref().map(|picked| picked.names.db()),
         opts,
         instrument,
         threads,

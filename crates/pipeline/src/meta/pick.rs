@@ -162,6 +162,11 @@ impl PickNames {
         &self.ids
     }
 
+    /// What the databases answered the pick.
+    pub(crate) fn db(&self) -> &DbSelection {
+        &self.db
+    }
+
     /// Whether `native` was found under a taken-in project and named by
     /// nothing else, so that its folder is the only reason it was opened.
     pub(super) fn by_project_alone(&self, native: &str) -> bool {

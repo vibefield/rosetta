@@ -42,6 +42,12 @@
 //! A shared database whose adapter declares no bound statements for its
 //! stream is not opened at all. With nothing taken in, nothing is opened.
 //!
+//! One pass, one answer: each database is asked once, for the pick, and the
+//! pass's own read of it then reads exactly the sessions it opened then
+//! ([`taken_in_rows`]), never asking it again. A database that did not
+//! answer the pick (it was gone, or busy past the reader's bound) opened
+//! nothing, and nothing of it is read in that pass.
+//!
 //! A database glob also matches files that are no database: a lock or
 //! marker file an agent keeps beside its database, a database file still
 //! empty. Before a file is opened its header is read, and one that is no
@@ -85,10 +91,13 @@ pub(crate) struct DbSelection {
     /// the reader's bound. What the databases that did answer found by folder
     /// is still in `sessions`.
     pub project_unsupported: bool,
-    /// The databases the pass reads, by their paths relative to the root:
-    /// every shared database that was asked, and every database of a
-    /// session's own whose session the pass opens or names.
-    kept: BTreeSet<String>,
+    /// The databases the pass reads, by their paths relative to the root,
+    /// each with the native ids it opened when the pick asked it: every
+    /// shared database that answered, with what it opens, and every database
+    /// of a session's own that answered whose session the pass opens or
+    /// names, with its session where it lists that one alone and nothing
+    /// where it lists another (the pass then refuses it).
+    kept: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Ask the runtime's shared databases, in place, which of the taken-in
@@ -112,8 +121,18 @@ pub(crate) fn expand(
         take_in,
         opts,
         instrument,
-        Bounds::COPY,
+        pick_bounds(),
     )
+}
+
+/// The bound [`expand`] reads with: the copy's own, save where a test of
+/// what follows a busy database shortens it.
+fn pick_bounds() -> Bounds {
+    #[cfg(test)]
+    if let Some(bounds) = tests::PICK_BOUNDS.with(std::cell::Cell::get) {
+        return bounds;
+    }
+    Bounds::COPY
 }
 
 /// [`expand`], reading each database with `bounds`.
@@ -162,9 +181,8 @@ fn expand_bounded(
             continue;
         }
         shared += 1;
-        // Kept whether or not it answers now: it is a database the pass
-        // reads, by its bound statements alone.
-        selection.kept.insert(file.relative_path.clone());
+        // Asked once: what it opens now is what the pass reads of it. One
+        // that does not answer opens nothing and is not kept.
         let Some(found) = reading.ask_shared(file, stream, take_in)? else {
             continue;
         };
@@ -173,7 +191,10 @@ fn expand_bounded(
         held.extend(found.held);
         closed.extend(found.closed);
         selection.left_out.extend(found.left_out);
-        selection.sessions.extend(found.open);
+        selection.sessions.extend(found.open.iter().cloned());
+        selection
+            .kept
+            .insert(file.relative_path.clone(), found.open);
     }
 
     // A database of a session's own is read only for a session the pass
@@ -197,12 +218,17 @@ fn expand_bounded(
         if reading.is_no_database(&file.relative_path)? {
             continue;
         }
-        // Kept whether or not it confirms: the pass reads it by its name and
-        // refuses it there when it lists another session.
-        selection.kept.insert(file.relative_path.clone());
-        if reading.holds_only(file, stream, &owner)? {
+        // Kept once it answered, whether or not it confirms: the pass reads
+        // it by its name and refuses it there when it lists another session.
+        let Some(alone) = reading.holds_only(file, stream, &owner)? else {
+            continue;
+        };
+        let mut opens = BTreeSet::new();
+        if alone {
+            opens.insert(owner.clone());
             owned.insert(owner);
         }
+        selection.kept.insert(file.relative_path.clone(), opens);
     }
 
     selection.sessions.extend(owned.iter().cloned());
@@ -236,7 +262,7 @@ pub(crate) fn keeps_database(
         .iter()
         .find_map(|suffix| database.strip_suffix(suffix))
         .unwrap_or(database);
-    sel.kept.contains(database)
+    sel.kept.contains_key(database)
 }
 
 /// What a pass that opens only chosen sessions reads of one database for its
@@ -247,9 +273,11 @@ pub(super) enum TakenIn {
     /// Busy past the reader's bound: nothing was read, as a copy that stays
     /// unstable reads nothing.
     Busy,
-    /// Nothing of it is read: a shared database with no bound statements for
-    /// its tables, an empty set of ids, or a database of a session's own
-    /// whose session the pass does not take in.
+    /// Nothing of it is read: a database the pick did not keep, a shared one
+    /// that opened nothing or has no bound statements for its tables, or a
+    /// database of a session's own that listed another session when the
+    /// pick asked it and lists its own alone now (the pick's answer stands
+    /// for the pass).
     Unread,
     /// A database of a session's own that lists another session than its
     /// name gives (that session's native id). Nothing of it is kept.
@@ -259,23 +287,23 @@ pub(super) enum TakenIn {
     Rows(Vec<String>),
 }
 
-/// The session rows of one database for a pass over `take_in` that picked
-/// `ids`: from a shared database, its bound session statement over the
-/// picked ids it opens, as [`expand`] decides that, asked again in the same
-/// read; from a database of a session's own, the whole plan's rows, read in
-/// place, once every session it lists is its owner.
+/// The session rows of one database for a pass whose pick the databases
+/// answered with `db`: from a shared database, its bound session statement
+/// over exactly the ids it opened when the pick asked it; from a database of
+/// a session's own, the whole plan's rows, read in place, once every session
+/// it lists is its owner. The database is never asked again which sessions
+/// it opens, so what the pass reads of it is what [`expand`] said.
 ///
 /// A named id the shared database holds and does not open (its root is not
 /// taken in, or its folder is left out) is among the picked ids, and its row
 /// is still never read here: what is read of a shared database is what it
-/// opens, never more.
+/// opened, never more.
 pub(super) fn taken_in_rows(
     adapter: &dyn AgentAdapter,
     root: &Path,
     stream_id: &str,
     db_relative: &str,
-    ids: &BTreeSet<String>,
-    take_in: &TakeIn,
+    db: &DbSelection,
     instrument: &Instrument,
 ) -> Result<TakenIn, PipelineError> {
     let reading = Reading {
@@ -284,7 +312,7 @@ pub(super) fn taken_in_rows(
         instrument,
         bounds: Bounds::COPY,
     };
-    reading.taken_in_rows(stream_id, db_relative, ids, take_in)
+    reading.taken_in_rows(stream_id, db_relative, db)
 }
 
 /// What one shared database answered for a take-in.
@@ -317,15 +345,15 @@ impl Reading<'_> {
         &self,
         stream_id: &str,
         db_relative: &str,
-        ids: &BTreeSet<String>,
-        take_in: &TakeIn,
+        db: &DbSelection,
     ) -> Result<TakenIn, PipelineError> {
         let adapter = self.adapter;
+        let Some(opened) = db.kept.get(db_relative) else {
+            return Ok(TakenIn::Unread);
+        };
         let owner = adapter.database_owner(stream_id, db_relative);
-        match &owner {
-            Some(owner) if !ids.contains(owner) => return Ok(TakenIn::Unread),
-            None if ids.is_empty() => return Ok(TakenIn::Unread),
-            _ => {}
+        if owner.is_none() && opened.is_empty() {
+            return Ok(TakenIn::Unread);
         }
         let Some(reader) = self.open(db_relative)? else {
             return Ok(TakenIn::Missing);
@@ -348,22 +376,17 @@ impl Reading<'_> {
                             return Ok(TakenIn::Refused(native));
                         }
                     }
+                    if !opened.contains(owner) {
+                        return Ok(TakenIn::Unread);
+                    }
                     Ok(TakenIn::Rows(rows))
                 }
                 None => {
                     let Some(plan) = adapter.bound_plan(stream_id, &tables) else {
                         return Ok(TakenIn::Unread);
                     };
-                    // What this database opens, asked again in this read,
-                    // and of that only what the pick took: a session the
-                    // database came to open after the pick is not read.
-                    let opens = found_in(adapter, txn, &plan, stream_id, take_in)?.open;
-                    let open: Vec<&String> = opens.iter().filter(|id| ids.contains(*id)).collect();
-                    if open.is_empty() {
-                        return Ok(TakenIn::Rows(Vec::new()));
-                    }
                     Ok(TakenIn::Rows(
-                        txn.query_rows(&plan.sessions_sql, Some(&json_ids(open)))?,
+                        txn.query_rows(&plan.sessions_sql, Some(&json_ids(opened)))?,
                     ))
                 }
             }
@@ -394,16 +417,16 @@ impl Reading<'_> {
     }
 
     /// Whether a database of `owner`'s own lists `owner` and no other
-    /// session.
+    /// session. `None`: it is gone, or busy past the bound.
     fn holds_only(
         &self,
         file: &ScannedFile,
         stream: &StreamSpec,
         owner: &str,
-    ) -> Result<bool, PipelineError> {
+    ) -> Result<Option<bool>, PipelineError> {
         let adapter = self.adapter;
         let Some(reader) = self.open(&file.relative_path)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let holds = self.read(&reader, |txn| {
             let tables = txn.tables()?;
@@ -419,7 +442,7 @@ impl Reading<'_> {
             }
             Ok(listed.len() == 1 && listed.contains(owner))
         })?;
-        Ok(holds.unwrap_or(false))
+        Ok(holds)
     }
 
     /// Whether the file at `relative`, which a database glob matched, is
@@ -466,8 +489,8 @@ impl Reading<'_> {
 /// What one shared database opens for `take_in`, in the read `txn`: the
 /// sessions it records under a taken-in project, the named sessions it
 /// holds, where the roots of both are, and the descendants of what it opens.
-/// [`expand`] asks it for the pick, and the pass's own read of the database
-/// asks it again, so that both read one rule.
+/// [`expand`] asks it once, for the pick; the pass's own read of the
+/// database then reads what it opened.
 fn found_in(
     adapter: &dyn AgentAdapter,
     txn: &ReadTxn<'_>,

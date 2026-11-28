@@ -277,6 +277,7 @@ impl AdmissionSources {
                 runtime,
                 root,
                 &batch,
+                by_name.then(|| self.pick_names().unwrap_or(&no_names).db()),
                 opts,
                 instrument,
                 1,

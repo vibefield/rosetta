@@ -52,12 +52,16 @@ fn classify<'a>(
     }
 }
 
+/// `db` is what the databases answered the pick of a pass that opens only
+/// chosen sessions; such a pass reads of a database exactly what it opened
+/// then.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_inventory(
     adapter: &dyn AgentAdapter,
     runtime: &RuntimeRow,
     root: &Path,
     inventory: &[rosetta_capture::ScannedFile],
+    db: Option<&super::bound_db::DbSelection>,
     opts: &IngestOptions,
     instrument: &Instrument,
     threads: usize,
@@ -145,7 +149,7 @@ pub(super) fn read_inventory(
                             &file.relative_path,
                             file.size,
                             file.modified_ms,
-                            opts,
+                            db,
                             report,
                             output,
                             instrument,
@@ -216,11 +220,11 @@ pub(super) fn read_inventory(
 ///
 /// A pass that opens only chosen sessions (`output.take_in`) never copies
 /// the database: it reads it in place, a shared database by its bound
-/// session statement over the picked sessions it opens alone, a database of
-/// a session's own whole, refused, by its member's own key
-/// (`<db-path>#<owner>`), when it lists another session than its name gives
-/// ([`super::bound_db::taken_in_rows`]). Every other pass copies it whole,
-/// as always.
+/// session statement over exactly the sessions it opened when the pick asked
+/// it (`db`), a database of a session's own whole, refused, by its member's
+/// own key (`<db-path>#<owner>`), when it lists another session than its
+/// name gives ([`super::bound_db::taken_in_rows`]). Every other pass copies
+/// it whole, as always.
 #[allow(clippy::too_many_arguments)]
 fn admit_database(
     adapter: &dyn AgentAdapter,
@@ -231,7 +235,7 @@ fn admit_database(
     db_relative: &str,
     size: u64,
     modified_ms: i64,
-    opts: &IngestOptions,
+    db: Option<&super::bound_db::DbSelection>,
     report: &mut MetaReport,
     output: &mut MetaOutput,
     instrument: &Instrument,
@@ -244,11 +248,11 @@ fn admit_database(
         )));
     };
     let rows = match &output.take_in {
-        Some(ids) => {
+        Some(_) => {
             use super::bound_db::TakenIn;
-            // Picked ids are set only by a pass that opens chosen sessions.
-            // Anything else reads nothing of the database.
-            let Pass::Selected(_, take_in) = Pass::of(opts, &runtime.id) else {
+            // Picked ids come with the databases' answer to the pick. Without
+            // it, nothing of the database is read.
+            let Some(db) = db else {
                 report.files_inventory_only += 1;
                 return Ok(());
             };
@@ -257,8 +261,7 @@ fn admit_database(
                 root,
                 &stream.id,
                 db_relative,
-                ids,
-                &take_in,
+                db,
                 instrument,
             )? {
                 TakenIn::Rows(rows) => rows,

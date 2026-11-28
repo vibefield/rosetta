@@ -3,9 +3,10 @@
 //! in-place reader with a bound of a few milliseconds, so a database another
 //! connection holds exclusively is "busy past the bound" at once.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rosetta_adapter_support::{
@@ -29,6 +30,11 @@ const SHORT: Bounds = Bounds {
     stalls: 1,
     pause: Duration::from_millis(1),
 };
+
+thread_local! {
+    /// The bound the pick reads with on this thread, where a case sets one.
+    pub(super) static PICK_BOUNDS: Cell<Option<Bounds>> = const { Cell::new(None) };
+}
 
 const SESSIONS: &str = "SELECT id AS native_session_id, parent AS parent_native_session_id,
        root AS root_native_session_id, cwd, title FROM sessions";
@@ -303,15 +309,15 @@ fn a_shared_database_busy_past_the_bound_opens_nothing_and_says_the_clause_was_n
     assert!(found.project_unsupported);
     assert!(found.sessions.is_empty() && found.confirmed.is_empty());
     assert!(found.not_found.is_empty(), "nobody was asked");
-    // The shared database is still one the pass reads. The named session's
-    // own database is not: the shared one may hold it under a root that is
-    // not taken in, and it could not say.
-    assert!(keeps_database(&STORED, "agent.db", &found));
-    assert!(keeps_database(&STORED, "agent.db-wal", &found));
+    // It opened nothing, so the pass reads nothing of it in this pass, nor
+    // of the named session's own database: the shared one may hold it under
+    // a root that is not taken in, and it could not say.
+    assert!(!keeps_database(&STORED, "agent.db", &found));
+    assert!(!keeps_database(&STORED, "agent.db-wal", &found));
     assert!(!keeps_database(&STORED, "own/x.db", &found));
     assert_eq!(reads(), 1, "the one read that stayed busy");
 
-    // The meta phase's own read of it answers busy, never an empty list.
+    // The pass's own read of it does not ask it again, busy or not.
     let reading = Reading {
         adapter: &STORED,
         root: &world.root,
@@ -319,11 +325,10 @@ fn a_shared_database_busy_past_the_bound_opens_nothing_and_says_the_clause_was_n
         bounds: SHORT,
     };
     assert!(matches!(
-        reading
-            .taken_in_rows("db", "agent.db", &strings(&["a"]), &take_in(&["a"], &[]))
-            .unwrap(),
-        TakenIn::Busy
+        reading.taken_in_rows("db", "agent.db", &found).unwrap(),
+        TakenIn::Unread
     ));
+    assert_eq!(reads(), 1);
 
     // Once it answers, the folder is applied and the named session's own
     // database is read.
@@ -332,7 +337,62 @@ fn a_shared_database_busy_past_the_bound_opens_nothing_and_says_the_clause_was_n
     assert!(!found.project_unsupported);
     assert_eq!(found.sessions, strings(&["a", "x"]));
     assert_eq!(found.confirmed, strings(&["a", "x"]));
+    assert!(keeps_database(&STORED, "agent.db", &found));
     assert!(keeps_database(&STORED, "own/x.db", &found));
+
+    // The pass's own read of a database that answered, then held past the
+    // bound, answers busy, never an empty list.
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(matches!(
+        reading.taken_in_rows("db", "agent.db", &found).unwrap(),
+        TakenIn::Busy
+    ));
+    holder.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn the_pass_reads_of_a_shared_database_what_it_opened_for_the_pick() {
+    let world = World::new();
+    let conn = world.shared(&[("r", "/w/app")]);
+    conn.execute_batch(
+        "INSERT INTO sessions VALUES ('k', 'r', 'r', '/w/app', 'k');
+         INSERT INTO sessions VALUES ('c', 'r', 'r', '/w/app/secret', 'c');",
+    )
+    .unwrap();
+    let inventory = listed(&["agent.db"]);
+    let instrument = Instrument::new();
+    let take = TakeIn {
+        sessions: strings(&["r"]),
+        projects: CwdExclusions::default(),
+        excluded_projects: CwdExclusions::new(["/w/app/secret".to_owned()]).unwrap(),
+    };
+    let found = asked(&STORED, &world.root, &inventory, &take, &instrument);
+    assert_eq!(found.sessions, strings(&["k", "r"]));
+
+    // Between the pick and the pass's own read, the left-out child moves out
+    // of the left-out folder, the kept one into it, and a new child comes.
+    conn.execute_batch(
+        "UPDATE sessions SET cwd = '/w/app' WHERE id = 'c';
+         UPDATE sessions SET cwd = '/w/app/secret' WHERE id = 'k';
+         INSERT INTO sessions VALUES ('n', 'r', 'r', '/w/app', 'n');",
+    )
+    .unwrap();
+    let reading = Reading {
+        adapter: &STORED,
+        root: &world.root,
+        instrument: &instrument,
+        bounds: SHORT,
+    };
+    let TakenIn::Rows(rows) = reading.taken_in_rows("db", "agent.db", &found).unwrap() else {
+        panic!("the database answers");
+    };
+    // It reads exactly what it opened for the pick, so the door's answer
+    // and what the pass rosters are one.
+    let read: BTreeSet<String> = rows
+        .iter()
+        .filter_map(|row| native_of(&STORED, "db", row).unwrap())
+        .collect();
+    assert_eq!(read, found.sessions);
 }
 
 #[test]
@@ -732,4 +792,116 @@ fn a_member_of_a_file_refused_by_its_own_path_is_not_considered() {
         .refused(BTreeSet::from(["agent.db".to_owned()]));
     assert!(!report.considered(&STORED, "agent.db"));
     assert!(!report.considered(&STORED, "agent.db#a"));
+}
+
+/// The test agent, holding its shared database's writer until the pass's own
+/// read of a database begins (the first plan it is asked for): busy when the
+/// pick asks the database, free by the time the pass would read it again.
+struct Releasing {
+    holder: Mutex<Option<rusqlite::Connection>>,
+}
+
+impl AgentAdapter for Releasing {
+    fn kind(&self) -> &'static str {
+        STORED.kind()
+    }
+
+    fn layout(&self) -> &GroundTruthDoc {
+        STORED.layout()
+    }
+
+    fn stream_driver(&self, stream_id: &str) -> Option<StreamDriver> {
+        STORED.stream_driver(stream_id)
+    }
+
+    fn normalizer_version(&self) -> u32 {
+        STORED.normalizer_version()
+    }
+
+    fn snapshot_plan(&self, stream_id: &str) -> Option<SnapshotPlan> {
+        drop(self.holder.lock().unwrap().take());
+        STORED.snapshot_plan(stream_id)
+    }
+
+    fn bound_plan(&self, stream_id: &str, tables: &BTreeSet<String>) -> Option<BoundPlan> {
+        STORED.bound_plan(stream_id, tables)
+    }
+
+    fn database_owner(&self, stream_id: &str, relative_path: &str) -> Option<String> {
+        STORED.database_owner(stream_id, relative_path)
+    }
+
+    fn project_take_in(&self) -> ProjectTakeIn {
+        STORED.project_take_in()
+    }
+
+    fn skim(&self, stream_id: &str, stat: &FileStat, head: &[u8], tail: &[u8]) -> SkimResult {
+        STORED.skim(stream_id, stat, head, tail)
+    }
+
+    fn ingest_line(&self, ctx: &mut NormalizeCtx, stream_id: &str, line: &[u8]) -> LineOutcome {
+        STORED.ingest_line(ctx, stream_id, line)
+    }
+}
+
+#[test]
+fn a_database_busy_when_the_pick_asks_it_is_not_read_in_that_pass() {
+    let world = World::new();
+    let holder = world.shared(&[("a", "/w/a"), ("b", "/w/b")]);
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let adapter = Releasing {
+        holder: Mutex::new(Some(holder)),
+    };
+    let runtime = runtime();
+    let selection = EffectiveSelection {
+        own: SourceFilters {
+            include: Some(FilterSet {
+                projects: CwdExclusions::new(["/w".to_owned()]).unwrap(),
+                sessions: strings(&["a"]),
+            }),
+            exclude: FilterSet::default(),
+        },
+        shadowed_by: Vec::new(),
+        root_read_whole: false,
+    };
+    let opts = IngestOptions {
+        selections: Some(Arc::new(
+            [(runtime.id.clone(), Arc::new(selection))]
+                .into_iter()
+                .collect::<Selections>(),
+        )),
+        ..IngestOptions::default()
+    };
+    let instrument = Instrument::new();
+    let mut store = Store::open_in_memory().unwrap();
+
+    PICK_BOUNDS.with(|bounds| bounds.set(Some(SHORT)));
+    let (report, files) = crate::meta_ingest_into(
+        &adapter,
+        &runtime,
+        &world.root,
+        &mut store,
+        &opts,
+        &instrument,
+        None,
+    )
+    .unwrap();
+    PICK_BOUNDS.with(|bounds| bounds.set(None));
+
+    // Busy when the pick asked it, it opened nothing in this pass: nothing
+    // of it is rostered, though its writer let go before the pass could have
+    // read it again, the named session is not found, and the project clause
+    // is said not to have been applied.
+    assert!(files.is_empty(), "{files:?}");
+    assert_eq!(report.sessions_not_found, 1);
+    assert!(report.project_clause_skipped);
+    assert_eq!(
+        instrument.snapshot().get(Metric::SqliteInPlaceReads),
+        1,
+        "the pick's one read"
+    );
+    // No member of it is one the pass considered.
+    for path in ["agent.db", "agent.db#a", "agent.db#b"] {
+        assert!(!report.considered(&adapter, path), "{path}");
+    }
 }
