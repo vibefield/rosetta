@@ -34,8 +34,8 @@
 //! confirms its session only when every session it lists is that one. For a
 //! named session no shared database opened, that database's row is the one
 //! that gives its folder: the database is read to learn it, and where the
-//! source leaves that folder out the session is left out as above, and
-//! nothing else of it is opened.
+//! source leaves that folder out the session is left out as above, whatever
+//! else the database lists, and nothing else of it is opened.
 //!
 //! A project clause is never left unapplied without saying so: whenever
 //! projects are taken in and a shared database could not be asked for its
@@ -104,8 +104,9 @@ pub(crate) struct DbSelection {
     /// each with the native ids it opened when the pick asked it: every
     /// shared database that answered, with what it opens, and every database
     /// of a session's own that answered whose session the pass opens or
-    /// names, with its session where it lists that one alone and nothing
-    /// where it lists another (the pass then refuses it).
+    /// names (save a named one its own row leaves out), with its session
+    /// where it lists that one alone and nothing where it lists another (the
+    /// pass then refuses it).
     kept: BTreeMap<String, BTreeSet<String>>,
     /// The take-in named a session or a project, so the pass asked this
     /// runtime's shared databases: every shared database the adapter reads
@@ -238,9 +239,10 @@ fn expand_bounded(
         };
         // A named session no shared database opened is known by this row
         // alone, and so is its folder: one the source leaves out leaves the
-        // session out, and nothing more of it is opened. (A session a shared
-        // database opened was judged by that row's folder.)
-        if own.alone && own.left_out && !selection.sessions.contains(&owner) {
+        // session out, whatever else the database lists, and nothing more of
+        // it is opened or refused. (A session a shared database opened was
+        // judged by that row's folder.)
+        if own.left_out && !selection.sessions.contains(&owner) {
             selection.left_out.insert(owner);
             continue;
         }
