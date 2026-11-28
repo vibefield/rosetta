@@ -16,7 +16,8 @@
 //! no time: each wait's ceiling means broken, never slow. A second judges the
 //! count of `turns-open-one-request` in any build, and records the request's
 //! time without judging it. The timed legs are ignored, refuse a debug build,
-//! run the count's leg too, and print their records under `--nocapture`:
+//! run the count's leg too, and print their records under `--nocapture`; the
+//! snapshot leg prints a `skip` record and passes when no snapshot is named:
 //!
 //! ```sh
 //! cargo test -p rosettad --release --test live_budgets -- --ignored --nocapture --test-threads=1
@@ -38,7 +39,7 @@ mod legs;
 #[path = "live_budgets/turns.rs"]
 mod turns;
 
-use budgets::Recorder;
+use budgets::{Recorder, SkipRecord};
 use legs::{History, Leg};
 
 const CLAUDE: &[&str] = &["claude-code"];
@@ -129,8 +130,14 @@ fn budgets_on_a_history_whose_children_arrived_after_its_first_import() {
 #[test]
 #[ignore = "release-only timed budget gate; needs ROSETTA_BUDGET_SNAPSHOT"]
 fn budgets_on_the_macbook_shaped_snapshot() {
-    let snapshot = std::env::var_os("ROSETTA_BUDGET_SNAPSHOT")
-        .expect("ROSETTA_BUDGET_SNAPSHOT names a bench-corpus snapshot");
+    let Some(snapshot) = std::env::var_os("ROSETTA_BUDGET_SNAPSHOT") else {
+        budgets::begin();
+        Recorder::default().skip(SkipRecord::new(
+            "macbook-shape-v1",
+            "ROSETTA_BUDGET_SNAPSHOT names no bench-corpus snapshot",
+        ));
+        return;
+    };
     timed(&Leg {
         name: "macbook-shape-v1",
         history: History::Snapshot(snapshot.into()),

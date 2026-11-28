@@ -71,7 +71,8 @@ pub struct Leg {
     pub timed: bool,
 }
 
-/// The five stops a leg records, in the order it sends them.
+/// The six stops a leg records, in the order it sends them. A leg that could
+/// not send one records that as a miss.
 pub const STOPS: [&str; 6] = [
     "first-import",
     "quiet-live",
@@ -144,6 +145,7 @@ struct Run<'a> {
 /// Run `leg` and return its recorder: a timed leg's caller fails it once with
 /// every miss ([`Recorder::finish`]).
 pub fn run(leg: &Leg) -> Recorder {
+    super::budgets::begin();
     let work = Work::from_env();
     let dir = work.leg(leg.name);
     eprintln!("# {}: {}", leg.name, dir.display());
@@ -241,11 +243,17 @@ impl Run<'_> {
                 );
                 self.stop(&mut daemon, Some("warm-skim"));
             }
-            None => eprintln!(
-                "# {}: the warm-skim stop cannot be placed black-box: the measured restart printed no \
-                 warm-skim and no live-catch-up stage line",
-                self.leg.name
-            ),
+            None => {
+                // Not sent is not honoured: a timed leg records it, and an
+                // untimed one stops here.
+                let what = "the warm-skim stop cannot be placed black-box: the measured restart \
+                            printed no warm-skim and no live-catch-up stage line";
+                if self.leg.timed {
+                    self.recorder.miss(what.to_owned());
+                } else {
+                    panic!("{}: broken: {what}", self.leg.name);
+                }
+            }
         }
         let mut daemon = self.start(&native);
         let token = self.token("restart-stop");
@@ -317,9 +325,14 @@ impl Run<'_> {
         self.recorder.budget(record);
         let named: Vec<&str> = self.stops.iter().map(|stop| stop.at).collect();
         if named != STOPS {
-            // Only a timed leg goes on past a stop it could not place, and
-            // it has recorded that miss already.
-            eprintln!("# {}: stops sent {named:?} of {STOPS:?}", self.leg.name);
+            // A stop that was never sent was never judged: a miss of its own,
+            // beside whichever miss kept it from being sent.
+            let what = format!("stops sent {named:?} of {STOPS:?}");
+            if self.leg.timed {
+                self.recorder.miss(what);
+            } else {
+                panic!("{}: {what}", self.leg.name);
+            }
         }
 
         // Budget 5 rides every timed leg, on its own history.
@@ -367,7 +380,7 @@ impl Run<'_> {
         // The warm start's own account, once every runtime has reported its
         // catch-up (its first tick) and then one tick more, so the tick that
         // carried the line has reported too. A stage the daemon does not
-        // print is left out of the record, never counted as 0.
+        // print is recorded null, never counted as 0.
         let runtimes = self.leg.kinds.len();
         let ticks = |status: &Value| -> u64 {
             runtime_rows(status)
@@ -632,9 +645,7 @@ impl Run<'_> {
 
     fn counters(&self, daemon: &mut Daemon, runtime: &str) -> (u64, u64) {
         let status = self.wait_status(daemon, "the runtime's counters", |status| {
-            runtime_rows(status)
-                .iter()
-                .any(|row| row["runtime_id"] == runtime)
+            runtime_row(status, ONE_STORE, runtime).is_some()
         });
         (
             runtime_counter(&status, runtime, "events"),
@@ -811,10 +822,21 @@ fn runtime_rows(status: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn runtime_counter(status: &Value, runtime: &str, counter: &str) -> u64 {
+/// The store the leg's rows carry: a daemon of one store tags no row with its
+/// store, and a daemon of several tags each (`RuntimeIngestStatus::store`).
+/// Every enrollment the leg writes is format 1, one store.
+const ONE_STORE: Option<&str> = None;
+
+/// The status row of one runtime of one store: rows are keyed by (store,
+/// runtime id), since one runtime id appears once per store that reads it.
+fn runtime_row(status: &Value, store: Option<&str>, runtime: &str) -> Option<Value> {
     runtime_rows(status)
-        .iter()
-        .find(|row| row["runtime_id"] == runtime)
+        .into_iter()
+        .find(|row| row["runtime_id"] == runtime && row["store"].as_str() == store)
+}
+
+fn runtime_counter(status: &Value, runtime: &str, counter: &str) -> u64 {
+    runtime_row(status, ONE_STORE, runtime)
         .and_then(|row| row[counter].as_u64())
         .unwrap_or(0)
 }
@@ -826,4 +848,27 @@ fn splitmix(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_runtime_row_is_keyed_by_store_and_runtime() {
+        let status = json!({"daemon": {"runtimes": [
+            {"runtime_id": "r1", "store": "work", "events": 9},
+            {"runtime_id": "r2", "events": 7},
+            {"runtime_id": "r1", "events": 4},
+        ]}});
+        assert_eq!(runtime_counter(&status, "r1", "events"), 4);
+        assert_eq!(
+            runtime_row(&status, Some("work"), "r1").unwrap()["events"],
+            9
+        );
+        assert!(runtime_row(&status, Some("work"), "r2").is_none());
+        assert!(runtime_row(&status, Some("other"), "r1").is_none());
+    }
 }

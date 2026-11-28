@@ -4,7 +4,8 @@
 //! per budget it measures, one `warm-start` record for its measured restart,
 //! and one `stop` record per stop it sends, one JSON object per line on
 //! stdout (seen under `--nocapture`). A budget that is a count, not a time,
-//! prints its limit and figure as `limit` and `measured`, never `_ms`. A
+//! prints its limit and figure as `limit` and `measured`, never `_ms`. A leg
+//! that cannot run where it is asked prints one `skip` record and passes. A
 //! timed leg collects every miss and fails once at its end, listing them all,
 //! so one red budget hides no other.
 
@@ -237,6 +238,24 @@ impl CountRecord {
     }
 }
 
+/// A leg that cannot run here, and why: it passes, and says so.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SkipRecord {
+    pub event: &'static str,
+    pub leg: String,
+    pub reason: String,
+}
+
+impl SkipRecord {
+    pub fn new(leg: &str, reason: &str) -> Self {
+        Self {
+            event: "skip",
+            leg: leg.to_owned(),
+            reason: reason.to_owned(),
+        }
+    }
+}
+
 /// End the line libtest leaves open (`test <name> ... `) before a leg's first
 /// record, so every record is a line of its own under `--nocapture`.
 pub fn begin() {
@@ -294,6 +313,11 @@ impl Recorder {
                 }
             ));
         }
+        record
+    }
+
+    pub fn skip(&mut self, record: SkipRecord) -> SkipRecord {
+        println!("{}", line(&record));
         record
     }
 
@@ -361,6 +385,13 @@ mod tests {
                 true
             )),
             r#"{"event":"budget","budget":"turns-open-one-request","leg":"turns-10000","limit":1,"measured":1,"samples":2,"request_ms":12.3,"pass":true}"#
+        );
+        assert_eq!(
+            line(&SkipRecord::new(
+                "macbook-shape-v1",
+                "ROSETTA_BUDGET_SNAPSHOT is not set"
+            )),
+            r#"{"event":"skip","leg":"macbook-shape-v1","reason":"ROSETTA_BUDGET_SNAPSHOT is not set"}"#
         );
     }
 
