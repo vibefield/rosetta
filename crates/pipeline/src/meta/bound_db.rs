@@ -31,7 +31,11 @@
 //! A database of a session's own ([`AgentAdapter::database_owner`]) is read
 //! whole, in place, only when its session is one of those, or a named one no
 //! shared database holds once every shared database has answered; and it
-//! confirms its session only when every session it lists is that one.
+//! confirms its session only when every session it lists is that one. For a
+//! named session no shared database opened, that database's row is the one
+//! that gives its folder: the database is read to learn it, and where the
+//! source leaves that folder out the session is left out as above, and
+//! nothing else of it is opened.
 //!
 //! A project clause is never left unapplied without saying so: whenever
 //! projects are taken in and a shared database could not be asked for its
@@ -83,7 +87,9 @@ pub(crate) struct DbSelection {
     /// Named ids no database holds.
     pub not_found: BTreeSet<String>,
     /// Named ids a database holds and closed because their recorded folder
-    /// is one the source leaves out. None of them is opened.
+    /// is one the source leaves out: by a shared database's row, or, for a
+    /// session no shared database opened, by its own database's. Nothing
+    /// more of them is opened.
     pub left_out: BTreeSet<String>,
     /// Projects were taken in and the pass could not find every session of
     /// this runtime by folder through a database: no shared database is
@@ -218,13 +224,21 @@ fn expand_bounded(
         if reading.is_no_database(&file.relative_path)? {
             continue;
         }
-        // Kept once it answered, whether or not it confirms: the pass reads
-        // it by its name and refuses it there when it lists another session.
-        let Some(alone) = reading.holds_only(file, stream, &owner)? else {
+        let Some(own) = reading.holds_only(file, stream, &owner, take_in)? else {
             continue;
         };
+        // A named session no shared database opened is known by this row
+        // alone, and so is its folder: one the source leaves out leaves the
+        // session out, and nothing more of it is opened. (A session a shared
+        // database opened was judged by that row's folder.)
+        if own.alone && own.left_out && !selection.sessions.contains(&owner) {
+            selection.left_out.insert(owner);
+            continue;
+        }
+        // Kept once it answered, whether or not it confirms: the pass reads
+        // it by its name and refuses it there when it lists another session.
         let mut opens = BTreeSet::new();
-        if alone {
+        if own.alone {
             opens.insert(owner.clone());
             owned.insert(owner);
         }
@@ -237,7 +251,9 @@ fn expand_bounded(
         selection.not_found = take_in
             .sessions
             .iter()
-            .filter(|id| !held.contains(*id) && !owned.contains(*id))
+            .filter(|id| {
+                !held.contains(*id) && !owned.contains(*id) && !selection.left_out.contains(*id)
+            })
             .cloned()
             .collect();
     }
@@ -331,6 +347,15 @@ struct Found {
     by_folder: bool,
 }
 
+/// What a database of a session's own lists.
+#[derive(Default)]
+struct Own {
+    /// Its owner, and no other session.
+    alone: bool,
+    /// A row of its owner's records a folder the source leaves out.
+    left_out: bool,
+}
+
 /// One runtime's databases, read in place with one bound.
 struct Reading<'a> {
     adapter: &'a dyn AgentAdapter,
@@ -416,14 +441,17 @@ impl Reading<'_> {
         Ok(found.flatten())
     }
 
-    /// Whether a database of `owner`'s own lists `owner` and no other
-    /// session. `None`: it is gone, or busy past the bound.
+    /// What a database of `owner`'s own lists: whether it lists `owner` and
+    /// no other session, and whether a row of `owner`'s there records a
+    /// folder `take_in` leaves out. `None`: it is gone, or busy past the
+    /// bound.
     fn holds_only(
         &self,
         file: &ScannedFile,
         stream: &StreamSpec,
         owner: &str,
-    ) -> Result<Option<bool>, PipelineError> {
+        take_in: &TakeIn,
+    ) -> Result<Option<Own>, PipelineError> {
         let adapter = self.adapter;
         let Some(reader) = self.open(&file.relative_path)? else {
             return Ok(None);
@@ -434,13 +462,23 @@ impl Reading<'_> {
                 .snapshot_plan_for_tables(&stream.id, &tables)
                 .or_else(|| adapter.snapshot_plan(&stream.id))
             else {
-                return Ok(false);
+                return Ok(Own::default());
             };
             let mut listed = BTreeSet::new();
+            let mut left_out = false;
             for row in txn.query_rows(&plan.sessions_sql, None)? {
-                listed.extend(native_of(adapter, &stream.id, &row)?);
+                let skim = adapter.snapshot_session(&stream.id, &parse(&row)?);
+                left_out |= skim.session_id.as_deref() == Some(owner)
+                    && skim
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|cwd| take_in.excluded_projects.excludes(cwd));
+                listed.extend(skim.session_id);
             }
-            Ok(listed.len() == 1 && listed.contains(owner))
+            Ok(Own {
+                alone: listed.len() == 1 && listed.contains(owner),
+                left_out,
+            })
         })?;
         Ok(holds)
     }
