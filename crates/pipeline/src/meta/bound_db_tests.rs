@@ -311,9 +311,11 @@ fn a_shared_database_busy_past_the_bound_opens_nothing_and_says_the_clause_was_n
     assert!(found.not_found.is_empty(), "nobody was asked");
     // It opened nothing, so the pass reads nothing of it in this pass, nor
     // of the named session's own database: the shared one may hold it under
-    // a root that is not taken in, and it could not say.
-    assert!(!keeps_database(&STORED, "agent.db", &found));
-    assert!(!keeps_database(&STORED, "agent.db-wal", &found));
+    // a root that is not taken in, and it could not say. Its path is still
+    // one the names admit, so that a later change of it asks it again.
+    assert!(!found.kept.contains_key("agent.db"));
+    assert!(keeps_database(&STORED, "agent.db", &found));
+    assert!(keeps_database(&STORED, "agent.db-wal", &found));
     assert!(!keeps_database(&STORED, "own/x.db", &found));
     assert_eq!(reads(), 1, "the one read that stayed busy");
 
@@ -419,11 +421,11 @@ fn a_file_a_database_glob_matches_that_is_no_database_is_not_asked_kept_or_count
     assert!(found.not_found.is_empty());
     assert!(!found.project_unsupported);
     assert!(keeps_database(&STORED, "agent.db", &found));
-    assert!(!keeps_database(
-        &STORED,
-        "agent.db.fts_rebuild.lock",
-        &found
-    ));
+    // The lock file is not kept, so nothing of it is read. Its path, under
+    // the shared database's glob, is one the names admit, and the inventory
+    // leaves it alone by its header, as a pass that reads everything does.
+    assert!(!found.kept.contains_key("agent.db.fts_rebuild.lock"));
+    assert!(keeps_database(&STORED, "agent.db.fts_rebuild.lock", &found));
     assert!(!keeps_database(&STORED, "own/a.db", &found));
     assert_eq!(
         instrument.snapshot().get(Metric::SqliteInPlaceReads),
@@ -442,11 +444,7 @@ fn a_file_a_database_glob_matches_that_is_no_database_is_not_asked_kept_or_count
     );
     assert!(found.project_unsupported);
     assert!(found.sessions.is_empty());
-    assert!(!keeps_database(
-        &STORED,
-        "agent.db.fts_rebuild.lock",
-        &found
-    ));
+    assert!(!found.kept.contains_key("agent.db.fts_rebuild.lock"));
 }
 
 fn runtime() -> RuntimeRow {
@@ -900,8 +898,14 @@ fn a_database_busy_when_the_pick_asks_it_is_not_read_in_that_pass() {
         1,
         "the pick's one read"
     );
-    // No member of it is one the pass considered.
-    for path in ["agent.db", "agent.db#a", "agent.db#b"] {
+    // No member of it is one the pass considered. The database's own path
+    // is still one the names admit, so that a later change of it asks it
+    // again; that path is never rostered, its members are.
+    for path in ["agent.db#a", "agent.db#b"] {
         assert!(!report.considered(&adapter, path), "{path}");
     }
+    assert!(report.considered(&adapter, "agent.db"));
 }
+
+#[path = "bound_db_live_tests.rs"]
+mod live;

@@ -50,7 +50,10 @@
 //! pass's own read of it then reads exactly the sessions it opened then
 //! ([`taken_in_rows`]), never asking it again. A database that did not
 //! answer the pick (it was gone, or busy past the reader's bound) opened
-//! nothing, and nothing of it is read in that pass.
+//! nothing, and nothing of it is read in that pass. Its path is still one
+//! the pass's names admit ([`keeps_database`]), as is that of a shared
+//! database made after the pick: a later change of either asks the
+//! databases again, and what they open then is read.
 //!
 //! A database glob also matches files that are no database: a lock or
 //! marker file an agent keeps beside its database, a database file still
@@ -104,6 +107,11 @@ pub(crate) struct DbSelection {
     /// names, with its session where it lists that one alone and nothing
     /// where it lists another (the pass then refuses it).
     kept: BTreeMap<String, BTreeSet<String>>,
+    /// The take-in named a session or a project, so the pass asked this
+    /// runtime's shared databases: every shared database the adapter reads
+    /// bound is then one its names admit, whether or not it answered
+    /// ([`keeps_database`]).
+    asked: bool,
 }
 
 /// Ask the runtime's shared databases, in place, which of the taken-in
@@ -155,6 +163,7 @@ fn expand_bounded(
     if take_in.sessions.is_empty() && take_in.projects.is_empty() {
         return Ok(selection);
     }
+    selection.asked = true;
     let databases = databases(adapter, inventory);
     let reading = Reading {
         adapter,
@@ -265,11 +274,17 @@ fn expand_bounded(
 }
 
 /// Whether a pass that opens only chosen sessions keeps the database at
-/// `relative_path` among the files it reads. A sidecar (`-wal`, `-shm`,
-/// `-journal`) goes with its database, and a member (`<db>#<native id>`) is
-/// asked about by its database. Pure: nothing is opened.
+/// `relative_path` among the files its names admit: a database the pick
+/// kept, and, once the pass asked the databases at all, every shared
+/// database the adapter reads bound, whether or not it answered the pick or
+/// was there to ask, so that a later change of it asks the databases again.
+/// What the pass reads of a database is only what it opened for the pick
+/// ([`taken_in_rows`]): nothing, of one that did not answer. A sidecar
+/// (`-wal`, `-shm`, `-journal`) goes with its database, and a member
+/// (`<db>#<native id>`) is asked about by its database. Pure: nothing is
+/// opened.
 pub(crate) fn keeps_database(
-    _adapter: &dyn AgentAdapter,
+    adapter: &dyn AgentAdapter,
     relative_path: &str,
     sel: &DbSelection,
 ) -> bool {
@@ -278,7 +293,22 @@ pub(crate) fn keeps_database(
         .iter()
         .find_map(|suffix| database.strip_suffix(suffix))
         .unwrap_or(database);
-    sel.kept.contains_key(database)
+    sel.kept.contains_key(database) || (sel.asked && is_bound_shared(adapter, database))
+}
+
+/// Whether the file at `relative_path` is, by its path, a shared database
+/// the adapter reads bound: of a stream it drives as a database, of no
+/// session's own, with bound statements for that stream. Pure: nothing is
+/// opened.
+fn is_bound_shared(adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
+    adapter
+        .layout()
+        .matching_stream(relative_path)
+        .is_some_and(|stream| {
+            is_database_stream(adapter, stream)
+                && adapter.database_owner(&stream.id, relative_path).is_none()
+                && adapter.bound_plan(&stream.id, &BTreeSet::new()).is_some()
+        })
 }
 
 /// What a pass that opens only chosen sessions reads of one database for its
@@ -664,12 +694,16 @@ fn databases<'a>(
         .filter(|file| !rosetta_capture::is_db_sidecar(&file.relative_path))
         .filter_map(|file| {
             let stream = crate::discover::inventory_stream(layout, file)?;
-            (adapter.stream_driver(&stream.id) == Some(StreamDriver::SqliteSnapshot)
-                && stream.file_format == FileFormat::Sqlite
-                && stream.discipline == FileDiscipline::Database)
-                .then_some((file, stream))
+            is_database_stream(adapter, stream).then_some((file, stream))
         })
         .collect()
+}
+
+/// Whether the adapter drives `stream` as a database.
+fn is_database_stream(adapter: &dyn AgentAdapter, stream: &StreamSpec) -> bool {
+    adapter.stream_driver(&stream.id) == Some(StreamDriver::SqliteSnapshot)
+        && stream.file_format == FileFormat::Sqlite
+        && stream.discipline == FileDiscipline::Database
 }
 
 /// A set of native ids as the bound statements' `?1`: a JSON array.
