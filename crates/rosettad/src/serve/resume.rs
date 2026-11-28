@@ -298,6 +298,156 @@ mod tests {
         std::fs::read_to_string(path).unwrap()
     }
 
+    /// The fixture's working folder.
+    const FOLDER: &str = "/private/tmp/rosetta-farm/tool-use/project";
+    /// The file that names a project folder's working folder, for [`Indexed`].
+    const INDEX: &str = "sessions-index.json";
+
+    /// Claude Code's names, with a project folder told by an index file in it
+    /// (`projects/<dir>/sessions-index.json`, `{"folder": <working folder>}`),
+    /// as an agent that names its folders by an index does. Every other
+    /// answer is Claude Code's own.
+    struct Indexed;
+
+    static INDEXED: Indexed = Indexed;
+
+    impl AgentAdapter for Indexed {
+        fn kind(&self) -> &'static str {
+            ClaudeCodeAdapter.kind()
+        }
+
+        fn layout(&self) -> &rosetta_adapter_support::GroundTruthDoc {
+            ClaudeCodeAdapter.layout()
+        }
+
+        fn stream_driver(&self, stream_id: &str) -> Option<rosetta_adapter_support::StreamDriver> {
+            ClaudeCodeAdapter.stream_driver(stream_id)
+        }
+
+        fn census_session_streams(&self) -> Option<&'static [&'static str]> {
+            ClaudeCodeAdapter.census_session_streams()
+        }
+
+        fn cold_admission(&self) -> rosetta_adapter_support::ColdAdmission {
+            ClaudeCodeAdapter.cold_admission()
+        }
+
+        fn normalizer_version(&self) -> u32 {
+            ClaudeCodeAdapter.normalizer_version()
+        }
+
+        fn named_path(&self, relative_path: &str) -> Option<rosetta_adapter_support::NamedPath> {
+            ClaudeCodeAdapter.named_path(relative_path)
+        }
+
+        fn project_take_in(&self) -> rosetta_adapter_support::ProjectTakeIn {
+            rosetta_adapter_support::ProjectTakeIn::Names
+        }
+
+        fn folder_index_paths(&self, names: &[&str]) -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| {
+                    name.strip_prefix("projects/")
+                        .and_then(|rest| rest.split_once('/'))
+                        .is_some_and(|(_, file)| file == INDEX)
+                })
+                .map(|name| (*name).to_owned())
+                .collect()
+        }
+
+        fn folder_of_path(
+            &self,
+            relative_path: &str,
+            index: &rosetta_adapter_support::FolderIndex,
+        ) -> Option<String> {
+            let dir = relative_path.strip_prefix("projects/")?.split('/').next()?;
+            let bytes = index.get(&format!("projects/{dir}/{INDEX}"))?;
+            let document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+            document["folder"].as_str().map(str::to_owned)
+        }
+
+        fn html_artifact_hints(
+            &self,
+            ctx: &rosetta_adapter_support::NormalizeCtx,
+            publication: &rosetta_core::html_artifacts::HtmlArtifactPublication,
+            root: &str,
+        ) -> rosetta_adapter_support::html_artifacts::CaptureHints {
+            ClaudeCodeAdapter.html_artifact_hints(ctx, publication, root)
+        }
+
+        fn html_artifact_record(&self, record: &[u8], path: &str) -> Option<Vec<u8>> {
+            ClaudeCodeAdapter.html_artifact_record(record, path)
+        }
+
+        fn init_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+            ClaudeCodeAdapter.init_state()
+        }
+
+        fn checkpoint_state(
+            &self,
+            state: Option<&(dyn std::any::Any + Send)>,
+        ) -> Result<Option<serde_json::Value>, String> {
+            ClaudeCodeAdapter.checkpoint_state(state)
+        }
+
+        fn restore_state(
+            &self,
+            checkpoint: Option<&serde_json::Value>,
+        ) -> Result<Option<Box<dyn std::any::Any + Send>>, String> {
+            ClaudeCodeAdapter.restore_state(checkpoint)
+        }
+
+        fn skim(
+            &self,
+            stream_id: &str,
+            stat: &rosetta_adapter_support::FileStat,
+            head: &[u8],
+            tail: &[u8],
+        ) -> rosetta_adapter_support::SkimResult {
+            ClaudeCodeAdapter.skim(stream_id, stat, head, tail)
+        }
+
+        fn wants_skim_fallback(
+            &self,
+            stream_id: &str,
+            skim: &rosetta_adapter_support::SkimResult,
+        ) -> bool {
+            ClaudeCodeAdapter.wants_skim_fallback(stream_id, skim)
+        }
+
+        fn absorb_skim_fallback_record(
+            &self,
+            stream_id: &str,
+            record: &[u8],
+            skim: &mut rosetta_adapter_support::SkimResult,
+        ) -> bool {
+            ClaudeCodeAdapter.absorb_skim_fallback_record(stream_id, record, skim)
+        }
+
+        fn ingest_line(
+            &self,
+            ctx: &mut rosetta_adapter_support::NormalizeCtx,
+            stream_id: &str,
+            line: &[u8],
+        ) -> rosetta_adapter_support::LineOutcome {
+            ClaudeCodeAdapter.ingest_line(ctx, stream_id, line)
+        }
+
+        fn document_size_limit(&self, stream_id: &str, pipeline_limit: usize) -> usize {
+            ClaudeCodeAdapter.document_size_limit(stream_id, pipeline_limit)
+        }
+
+        fn document_records(
+            &self,
+            stream_id: &str,
+            native_session_id: &str,
+            document: &[u8],
+        ) -> Vec<Vec<u8>> {
+            ClaudeCodeAdapter.document_records(stream_id, native_session_id, document)
+        }
+    }
+
     /// An interrupted build of one Claude Code root (the kind's own, under a
     /// temporary home), whose ledger is store `alpha`'s, as a resume finds it.
     struct Interrupted {
@@ -305,10 +455,16 @@ mod tests {
         root: std::path::PathBuf,
         db: std::path::PathBuf,
         runtime: RuntimeRow,
+        /// Claude Code, or [`Indexed`] (its names, folders by an index file).
+        adapter: &'static dyn AgentAdapter,
     }
 
     impl Interrupted {
         fn new() -> Self {
+            Self::of(&ClaudeCodeAdapter)
+        }
+
+        fn of(adapter: &'static dyn AgentAdapter) -> Self {
             let home = tempfile::tempdir().unwrap();
             let root = home.path().join(".claude");
             let db = home.path().join("rosetta.db");
@@ -317,6 +473,7 @@ mod tests {
                 root,
                 db,
                 runtime: crate::runtime_ledger::layout_runtime(&ClaudeCodeAdapter),
+                adapter,
             }
         }
 
@@ -341,12 +498,21 @@ mod tests {
 
         /// A pass that takes in `sessions` alone, or a plain pass.
         fn options(&self, sessions: Option<&[&str]>) -> IngestOptions {
+            self.options_by(sessions.map(|sessions| (sessions, &[][..])))
+        }
+
+        /// A pass that takes in `sessions` and the sessions of `projects`
+        /// (working folders), or a plain pass.
+        fn options_by(&self, chosen: Option<(&[&str], &[&str])>) -> IngestOptions {
             use rosetta_pipeline::{EffectiveSelection, FilterSet, Selections, SourceFilters};
-            let selections = sessions.map(|sessions| {
+            let selections = chosen.map(|(sessions, projects)| {
                 let selection = EffectiveSelection {
                     own: SourceFilters {
                         include: Some(FilterSet {
-                            projects: rosetta_pipeline::CwdExclusions::default(),
+                            projects: rosetta_pipeline::CwdExclusions::new(
+                                projects.iter().map(|folder| (*folder).to_owned()),
+                            )
+                            .unwrap(),
                             sessions: sessions.iter().map(|id| (*id).to_owned()).collect(),
                         }),
                         exclude: FilterSet::default(),
@@ -371,17 +537,21 @@ mod tests {
         /// file, the sources at `sealed` read to their end and sealed, and the
         /// one at `raw_only` captured whole at generation 1 and never sealed.
         fn capture(&self, sealed: &[&str], raw_only: &str) {
+            self.capture_under(&self.options(None), sealed, raw_only);
+        }
+
+        /// [`Self::capture`] by a pass under `opts`, which picks `raw_only`.
+        fn capture_under(&self, opts: &IngestOptions, sealed: &[&str], raw_only: &str) {
             let mut ledger =
                 crate::runtime_ledger::open_runtime_ledger(&self.ledgers(), &self.runtime).unwrap();
             let mut store = Store::open_in_memory().unwrap();
             let instrument = Instrument::new();
-            let opts = self.options(None);
             let (_, files) = rosetta_pipeline::meta_ingest_into(
-                &ClaudeCodeAdapter,
+                self.adapter,
                 &self.runtime,
                 &self.root,
                 &mut store,
-                &opts,
+                opts,
                 &instrument,
                 Some(&mut ledger),
             )
@@ -393,12 +563,12 @@ mod tests {
                 .collect();
             assert_eq!(read.len(), sealed.len());
             rosetta_pipeline::stream_backfill_into(
-                &ClaudeCodeAdapter,
+                self.adapter,
                 &self.runtime,
                 &self.root,
                 &mut store,
                 &read,
-                &opts,
+                opts,
                 &instrument,
                 Some(&mut ledger),
             )
@@ -435,7 +605,7 @@ mod tests {
             let mut store = Store::open_in_memory().unwrap();
             let instrument = Instrument::new();
             let report = rosetta_pipeline::rebuild_runtime_with_options(
-                &ClaudeCodeAdapter,
+                self.adapter,
                 &self.runtime,
                 &self.ledger_dir(),
                 &mut store,
@@ -454,7 +624,7 @@ mod tests {
             let mut ledger =
                 crate::runtime_ledger::open_runtime_ledger(&self.ledgers(), &self.runtime).unwrap();
             let (meta, roster) = rosetta_pipeline::meta_ingest_into(
-                &ClaudeCodeAdapter,
+                self.adapter,
                 &self.runtime,
                 &self.root,
                 &mut store,
@@ -465,7 +635,7 @@ mod tests {
             .unwrap();
             let missing = settle_interrupted_sources(
                 "claude-code",
-                &ClaudeCodeAdapter,
+                self.adapter,
                 &self.runtime,
                 &self.ledger_dir(),
                 &mut store,
@@ -595,6 +765,38 @@ mod tests {
         let session = rosetta_core::ids::session_id(&run.runtime.id, OTHER);
         assert_left_as_it_was(&run, &resumed, &other, &session);
         // Its session is still held, as replay left it.
+        assert!(resumed.after.sessions[&other].0.is_some());
+    }
+
+    /// Case 1, by folder. A session the interrupted pass took in by its
+    /// project folder, which an index file names; at the resume that file is
+    /// over the bound a pass reads an index file within, so the folder clause
+    /// is skipped and the session is not picked, while the pass still opens
+    /// the session it takes in by id. Its interrupted first capture is on
+    /// disk, not in the roster, and not considered: it is retired, not closed
+    /// as vanished.
+    #[test]
+    fn a_resume_retires_the_capture_of_a_session_its_pass_no_longer_picks_by_folder() {
+        let run = Interrupted::of(&INDEXED);
+        let chosen = run.write(CHOSEN, CHOSEN);
+        let other = run.write(OTHER, OTHER);
+        let index = run.root.join(format!("projects/{PROJECT}/{INDEX}"));
+        std::fs::write(&index, serde_json::json!({ "folder": FOLDER }).to_string()).unwrap();
+        let opts = run.options_by(Some((&[CHOSEN], &[FOLDER])));
+        // The interrupted pass picks the other session by its folder alone
+        // (`capture_under` finds it among the files the pass picked).
+        run.capture_under(&opts, &[&chosen], &other);
+
+        // One byte over the 4 MiB an index file is read within.
+        let padding = " ".repeat(4 * 1024 * 1024);
+        std::fs::write(
+            &index,
+            serde_json::json!({ "folder": FOLDER, "padding": padding }).to_string(),
+        )
+        .unwrap();
+        let resumed = run.resume(&opts);
+        let session = rosetta_core::ids::session_id(&run.runtime.id, OTHER);
+        assert_left_as_it_was(&run, &resumed, &other, &session);
         assert!(resumed.after.sessions[&other].0.is_some());
     }
 
