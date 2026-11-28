@@ -30,6 +30,7 @@ pub(crate) fn run_fresh(
     control: &ColdControl,
     commands: &commands::LedgerCommandReader,
     turn: &super::turn::Turn,
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<(Store, u64), String> {
     let public_ledgers = ledger_root(flags, db);
     let mut next_store = Some((store, temp));
@@ -73,6 +74,7 @@ pub(crate) fn run_fresh(
                 control,
                 attempt > 0,
                 turn,
+                reselects,
             )
         } else {
             run_fresh_fast_serve(
@@ -95,6 +97,7 @@ pub(crate) fn run_fresh(
                 started,
                 control,
                 turn,
+                reselects,
             )
         };
         match outcome {

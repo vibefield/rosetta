@@ -134,12 +134,17 @@ pub(crate) struct StartRequest {
     pub(crate) reply: std::sync::mpsc::Sender<Result<(), String>>,
 }
 
+/// What a store's start answers once the daemon has begun to stop.
+pub(crate) const STOPPING: &str = "the daemon is stopping";
+
 /// How the daemon stops one store's engine: its stop flag, and cold
-/// control's cancel flag with it.
+/// control's cancel flag with it; and where its engine takes a reload's new
+/// selection while it runs live (`None` while it rebuilds).
 #[derive(Clone)]
 pub(crate) struct Running {
     pub(crate) stop: Arc<AtomicBool>,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
+    pub(crate) reselect: Option<std::sync::mpsc::Sender<crate::stores::reselect::ReselectRequest>>,
 }
 
 impl Running {
@@ -204,6 +209,9 @@ pub(crate) struct Stores {
     starts: Mutex<Option<std::sync::mpsc::Sender<StartRequest>>>,
     /// Held by a reload and a delete for as long as they change the set.
     enrollment: Mutex<()>,
+    /// The daemon was asked to stop: a reload or a delete that has not begun
+    /// answers `shutting_down`, and no store starts any more.
+    stopping: AtomicBool,
     /// A daemon of one store: what its engine reads, which its one row lists
     /// as its sources. `None` for a record of stores, whose rows list the
     /// record's sources.
@@ -249,6 +257,7 @@ impl Stores {
             set: Mutex::new(None),
             starts: Mutex::new(None),
             enrollment: Mutex::new(()),
+            stopping: AtomicBool::new(false),
             reading: None,
         }
     }
@@ -295,9 +304,23 @@ impl Stores {
         *lock(&self.starts) = None;
     }
 
+    /// The daemon was asked to stop.
+    pub(crate) fn raise_stopping(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the daemon was asked to stop.
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     /// Ask the daemon to start `store`'s engine under `record`, and wait for
-    /// its answer.
+    /// its answer. Once the daemon stops taking starts the answer is
+    /// [`STOPPING`].
     pub(crate) fn start_engine(&self, store: StoreSpec, record: Arc<Record>) -> Result<(), String> {
+        if self.is_stopping() {
+            return Err(STOPPING.to_string());
+        }
         let (reply, answer) = std::sync::mpsc::channel();
         let sent = lock(&self.starts).as_ref().is_some_and(|starts| {
             starts
@@ -309,11 +332,86 @@ impl Stores {
                 .is_ok()
         });
         if !sent {
-            return Err("the daemon is stopping".to_string());
+            return Err(STOPPING.to_string());
         }
-        answer
-            .recv()
-            .unwrap_or_else(|_| Err("the daemon is stopping".to_string()))
+        answer.recv().unwrap_or_else(|_| Err(STOPPING.to_string()))
+    }
+
+    /// Whether `name`'s engine runs and reads live: it serves, it handed how
+    /// it is stopped and reselected, and its ingest is past its first reading.
+    pub(crate) fn engine_live(&self, name: &str) -> bool {
+        lock(&self.entries).get(name).is_some_and(|entry| {
+            entry.engine
+                && entry.life == Life::Serving
+                && entry
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.reselect.is_some())
+                && entry
+                    .served
+                    .as_ref()
+                    .and_then(|served| served.health.as_ref())
+                    .is_some_and(|health| {
+                        health.snapshot(&self.hub, now_ms()).ingest.phase == IngestPhase::Live
+                    })
+        })
+    }
+
+    /// Whether `name`'s engine runs (it may still be starting).
+    pub(crate) fn engine_running(&self, name: &str) -> bool {
+        lock(&self.entries)
+            .get(name)
+            .is_some_and(|entry| entry.engine)
+    }
+
+    /// Whether `name` failed by an error of its own.
+    pub(crate) fn failed(&self, name: &str) -> bool {
+        lock(&self.entries)
+            .get(name)
+            .is_some_and(|entry| matches!(entry.life, Life::Failed(_)))
+    }
+
+    /// A start of `name` the controller asked failed: it is listed `failed`
+    /// with `error`, unless its own engine already said why.
+    pub(crate) fn start_failed(&self, name: &str, error: &str) {
+        let mut entries = lock(&self.entries);
+        let entry = entries
+            .entry(name.to_string())
+            .or_insert_with(|| Entry::new(Life::Starting));
+        if !matches!(entry.life, Life::Failed(_)) {
+            entry.life = Life::Failed(error.to_string());
+        }
+    }
+
+    /// Hand `name`'s running engine `selections` and wait, at most `wait`,
+    /// for what each of its runners found. An engine that does not answer in
+    /// time, or that ended, is an error: the caller starts it again.
+    pub(crate) fn reselect_engine(
+        &self,
+        name: &str,
+        selections: rosetta_pipeline::Selections,
+        wait: Duration,
+    ) -> crate::stores::reselect::Answer {
+        let inbox = lock(&self.entries)
+            .get(name)
+            .and_then(|entry| entry.running.as_ref())
+            .and_then(|running| running.reselect.clone())
+            .ok_or_else(|| format!("store {name:?}: its engine does not run live"))?;
+        let (reply, answer) = std::sync::mpsc::channel();
+        inbox
+            .send(crate::stores::reselect::ReselectRequest { selections, reply })
+            .map_err(|_| format!("store {name:?}: its engine ended"))?;
+        answer.recv_timeout(wait).map_err(|_| {
+            format!("store {name:?}: its engine did not take the new selection in time")
+        })?
+    }
+
+    /// The inventory a reload owed `name` is done: its engine read what the
+    /// reload added before it answered.
+    pub(crate) fn settle_owed(&self, name: &str) {
+        if let Some(entry) = lock(&self.entries).get_mut(name) {
+            entry.owed = None;
+        }
     }
 
     /// Wait, at most until `deadline`, for `name`'s engine to join the served

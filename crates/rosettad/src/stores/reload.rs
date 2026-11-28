@@ -52,14 +52,46 @@ use rosetta_store::Store;
 use crate::enroll::ENROLLMENT_FORMAT_2;
 use crate::stores::Record;
 use crate::stores::paths::StorePaths;
-use crate::stores::set::{Served, Stores};
+use crate::stores::set::{STOPPING, Served, Stores};
 
 /// How long a reload waits for one store's engine to stop, or to join.
 const ENGINE_WAIT: Duration = Duration::from_secs(60);
 
 /// Apply the record `stores` was started from, as it now reads on disk.
+///
+/// A reload never leaves a store it stopped without an engine: when it fails
+/// part way, every store it stopped that the running record still names
+/// starts again under that record before the error is answered, and a store
+/// whose start failed is listed `failed` with its error. A later reload of
+/// the same record starts again a named store whose engine is not running
+/// (one failed by its own error excepted).
 pub(crate) fn apply(stores: &Stores, wait: Duration) -> Result<ReloadResponse, ControlError> {
     let _enrollment = stores.enrollment();
+    if stores.is_stopping() {
+        return Err(ControlError::ShuttingDown);
+    }
+    let mut stopped = BTreeSet::new();
+    let applied = apply_locked(stores, wait, &mut stopped);
+    if applied.is_err() {
+        let running = Arc::new(stores.record());
+        for name in &stopped {
+            if running.store(name).is_some()
+                && !stores.engine_running(name)
+                && !stores.is_deleting(name)
+                && let Err(error) = start(stores, &running, name)
+            {
+                eprintln!("store {name:?}: starting again after a failed reload: {error:?}");
+            }
+        }
+    }
+    applied
+}
+
+fn apply_locked(
+    stores: &Stores,
+    wait: Duration,
+    stopped: &mut BTreeSet<String>,
+) -> Result<ReloadResponse, ControlError> {
     let deadline = Instant::now() + wait;
     let old = stores.record();
     let new = stores.reread().map_err(ControlError::Invalid)?;
@@ -72,7 +104,9 @@ pub(crate) fn apply(stores: &Stores, wait: Duration) -> Result<ReloadResponse, C
     let new = Arc::new(new);
     let internal = ControlError::Internal;
 
-    // What changed, store by store.
+    // What changed, store by store. A store the record names whose engine is
+    // not running (a reload that failed part way left it so) starts again,
+    // unless it failed by an error of its own.
     let mut changes: Vec<ReloadedStore> = Vec::new();
     let mut started: Vec<String> = Vec::new();
     for store in &new.stores {
@@ -81,25 +115,47 @@ pub(crate) fn apply(stores: &Stores, wait: Duration) -> Result<ReloadResponse, C
             Some(before) if changed(&old, before, &new, store) => StoreChange::Updated,
             Some(_) => StoreChange::Unchanged,
         };
-        if change != StoreChange::Unchanged {
+        let idle = change == StoreChange::Unchanged
+            && !stores.engine_running(&store.name)
+            && !stores.failed(&store.name)
+            && !stores.is_deleting(&store.name);
+        if change != StoreChange::Unchanged || idle {
             started.push(store.name.clone());
         }
         changes.push(row(&store.name, change));
     }
 
-    // 1 and 2. Changed stores stop; the new record stands; added and changed
-    // stores start under it and join.
+    // 1 and 2. A store whose sources stay and whose runtimes are read by
+    // chosen sessions before and after takes its new selection in while its
+    // engine runs; any other changed store stops. The new record stands;
+    // added and stopped stores start under it and join.
     let db = stores.root_db();
+    let mut reselected = Vec::new();
+    let mut restarted = Vec::new();
     for name in &started {
+        // A store the record names again over a folder that holds a
+        // projection (a retired one) is not canonical until its engine has
+        // read under the new record: what it holds was read under another.
+        if old.store(name).is_none() && StorePaths::of(&db, name).db.is_file() {
+            stores.owe_inventory(name);
+        }
         if old.store(name).is_some() {
-            // A store that now takes in more is not canonical again until the
-            // engine that starts under the new record has listed it.
+            // A store that now takes in more is not canonical again until it
+            // has read what it takes in under the new record.
             if widens(&old, &new, name) {
                 stores.owe_inventory(name);
             }
-            hold_reads(stores, &db, name);
-            stores.stop_engine(name, ENGINE_WAIT).map_err(internal)?;
+            if crate::stores::reselect::reselectable(&old, &new, name) && stores.engine_live(name) {
+                reselected.push(name.clone());
+                continue;
+            }
+            if stores.engine_running(name) {
+                hold_reads(stores, &db, name);
+                stopped.insert(name.clone());
+                stores.stop_engine(name, ENGINE_WAIT).map_err(internal)?;
+            }
         }
+        restarted.push(name.clone());
     }
     let mut running = (*new).clone();
     // A store the record no longer names stays in the running record until it
@@ -111,20 +167,48 @@ pub(crate) fn apply(stores: &Stores, wait: Duration) -> Result<ReloadResponse, C
             .cloned(),
     );
     stores.replace_record(running);
-    for name in &started {
+    let mut absent = BTreeSet::new();
+    for name in &reselected {
+        match stores.reselect_engine(name, new.selections(name), ENGINE_WAIT) {
+            Ok(found) => {
+                for (_, runner) in found {
+                    absent.extend(
+                        runner
+                            .absent
+                            .into_iter()
+                            .map(|native| (name.clone(), native)),
+                    );
+                }
+                stores.settle_owed(name);
+            }
+            // An engine that could not take it in starts again under the new
+            // record, as any other changed store does.
+            Err(error) => {
+                eprintln!("store {name:?}: starting its engine again: {error}");
+                hold_reads(stores, &db, name);
+                stopped.insert(name.clone());
+                stores.stop_engine(name, ENGINE_WAIT).map_err(internal)?;
+                restarted.push(name.clone());
+            }
+        }
+    }
+    for name in &restarted {
         start(stores, &new, name)?;
+        stopped.remove(name);
     }
 
-    // 3. Every newly named session, listed by the store that names it.
+    // 3. Every newly named session, listed by the store that names it, or
+    // found absent by it.
     let named = newly_named(&old, &new);
     loop {
-        if named
-            .iter()
-            .all(|(store, _, id)| holds_listed(&StorePaths::of(&db, store).db, id))
-        {
+        if named.iter().all(|(store, source, id)| {
+            absent.contains(&(store.clone(), source.native.clone()))
+                || holds_listed(&StorePaths::of(&db, store).db, id)
+        }) {
             break;
         }
-        if Instant::now() >= deadline {
+        // A stop ends the wait: the daemon answers what it has.
+        if Instant::now() >= deadline || stores.is_stopping() {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -134,7 +218,9 @@ pub(crate) fn apply(stores: &Stores, wait: Duration) -> Result<ReloadResponse, C
     let mut removed_sessions = 0_u64;
     for store in &new.stores {
         let paths = StorePaths::of(&db, &store.name);
-        if !paths.db.is_file() {
+        // A store that failed by an error of its own runs no engine and may
+        // hold no readable projection: nothing is purged from it now.
+        if !paths.db.is_file() || stores.failed(&store.name) {
             continue;
         }
         let ids = {
@@ -153,11 +239,19 @@ pub(crate) fn apply(stores: &Stores, wait: Duration) -> Result<ReloadResponse, C
         last.push(store.name.clone());
         stores.hub().set_stores(last);
         hold_reads(stores, &db, &store.name);
-        let stopped = stores.stop_engine(&store.name, ENGINE_WAIT);
-        let purged = stopped.and_then(|()| purge(stores, &store.name, &paths.db, &ids));
+        stopped.insert(store.name.clone());
+        let purged = stores
+            .stop_engine(&store.name, ENGINE_WAIT)
+            .and_then(|()| purge(stores, &store.name, &paths.db, &ids));
         stores.hub().set_stores(stores.served_order());
+        // The engine starts again whether or not the purge stood, before its
+        // error is answered: a store is never left without one.
+        let restarted = start(stores, &new, &store.name);
+        if restarted.is_ok() {
+            stopped.remove(&store.name);
+        }
         removed_sessions += purged.map_err(internal)?;
-        start(stores, &new, &store.name)?;
+        restarted?;
     }
 
     // 5. Stores the record no longer names.
@@ -213,18 +307,22 @@ pub(crate) fn apply(stores: &Stores, wait: Duration) -> Result<ReloadResponse, C
     let selected = named
         .into_iter()
         .map(|(store, source, id)| {
-            let listed = holds_listed(&StorePaths::of(&db, &store).db, &id);
+            let state = if holds_listed(&StorePaths::of(&db, &store).db, &id) {
+                SelectionState::Listed
+            } else if absent.contains(&(store.clone(), source.native.clone()))
+                && !held_anywhere(stores, &db, &id)
+            {
+                SelectionState::Absent
+            } else {
+                SelectionState::Pending
+            };
             SelectedSession {
                 store,
                 kind: source.kind,
                 root: source.root,
                 native_session_id: source.native,
                 session_id: id,
-                state: if listed {
-                    SelectionState::Listed
-                } else {
-                    SelectionState::Pending
-                },
+                state,
             }
         })
         .collect();
@@ -307,20 +405,31 @@ fn names_within(small: &FilterSet, large: &FilterSet) -> bool {
 }
 
 /// Start `name`'s engine under `record` on the daemon, and wait until it
-/// joins the served set.
+/// joins the served set. A start that fails leaves the store listed `failed`
+/// with its error; one refused because the daemon is stopping is
+/// `shutting_down`.
 fn start(stores: &Stores, record: &Arc<Record>, name: &str) -> Result<(), ControlError> {
     let spec = record
         .store(name)
         .cloned()
         .ok_or_else(|| ControlError::Internal(format!("store {name:?} is not in the record")))?;
-    stores
-        .start_engine(spec, record.clone())
-        .map_err(ControlError::Internal)?;
+    if let Err(error) = stores.start_engine(spec, record.clone()) {
+        if error == STOPPING {
+            return Err(ControlError::ShuttingDown);
+        }
+        stores.start_failed(name, &error);
+        return Err(ControlError::Internal(error));
+    }
     if !stores.wait_joined(name, Instant::now() + ENGINE_WAIT) {
-        return Err(ControlError::Internal(format!(
+        if stores.is_stopping() {
+            return Err(ControlError::ShuttingDown);
+        }
+        let error = format!(
             "store {name:?}: its engine did not join within {} s",
             ENGINE_WAIT.as_secs()
-        )));
+        );
+        stores.start_failed(name, &error);
+        return Err(ControlError::Internal(error));
     }
     Ok(())
 }
@@ -374,6 +483,18 @@ fn read_only(db: &Path) -> Result<rusqlite::Connection, String> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|error| format!("opening {}: {error}", db.display()))
+}
+
+/// Whether any store folder's projection holds a row of session `id`, in any
+/// state: such a session is not absent though the store that names it has
+/// none (its file is gone and another store holds what was read of it).
+fn held_anywhere(stores: &Stores, db: &Path, id: &str) -> bool {
+    Stores::folders(stores.root()).iter().any(|name| {
+        read_only(&StorePaths::of(db, name).db).is_ok_and(|conn| {
+            conn.query_row("SELECT 1 FROM session WHERE id = ?1", [id], |_| Ok(()))
+                .is_ok()
+        })
+    })
 }
 
 /// Whether the projection at `db` holds session `id` listed and published:

@@ -116,6 +116,9 @@ pub(crate) struct EngineParts {
     /// The runtimes the engine reads, said once its consent is settled: a
     /// daemon of one store lists them as its store's sources.
     pub(crate) reading: Arc<crate::stores::set::Reading>,
+    /// Where a reload hands the engine a new selection, which its live loop
+    /// takes in (`stores::reselect`).
+    pub(crate) reselect: std::sync::mpsc::Sender<crate::stores::reselect::ReselectRequest>,
 }
 
 /// The daemon's side of an engine.
@@ -351,6 +354,7 @@ pub(crate) fn run(
         public_ledgers.clone(),
         crate::registry(),
     ));
+    let (reselect, reselects) = std::sync::mpsc::channel();
     let parts = EngineParts {
         db: db.clone(),
         projection: projection_reader.clone(),
@@ -364,6 +368,7 @@ pub(crate) fn run(
         cancel: control.as_ref().map(|control| control.cancel()),
         footprint: footprint.source(),
         reading: Arc::default(),
+        reselect,
     };
     // Bound before any ingest work, and ready before control waits or
     // discovery runs. Closed when this returns, from wherever it returns.
@@ -654,6 +659,7 @@ pub(crate) fn run(
             control.as_ref().expect("cold serve owns a controller"),
             &commands,
             &turn,
+            Some(&reselects),
         );
         let (mut store, absorbed) = match outcome {
             Ok(done) => done,
@@ -697,6 +703,7 @@ pub(crate) fn run(
             &search_worker,
             &search,
             &stop,
+            Some(&reselects),
         )?;
         transport.stop()?;
         acknowledge_search(&mut store, &search_worker)?;
@@ -979,6 +986,19 @@ pub(crate) fn run(
                 wake.wait(live.tick);
             }
             more_hints = false;
+            while let Some(request) = crate::stores::reselect::take(Some(&reselects)) {
+                let runners = runners
+                    .iter_mut()
+                    .map(|(identity, runner, _)| (&*identity, runner));
+                crate::stores::reselect::answer(
+                    request,
+                    runners,
+                    &mut store,
+                    &instrument,
+                    &health,
+                    hub,
+                )?;
+            }
             for (identity, runner, _) in &mut runners {
                 if stop.load(Ordering::SeqCst) {
                     break;

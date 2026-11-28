@@ -47,6 +47,9 @@ const REMOVE_WAIT: Duration = Duration::from_secs(5);
 /// names it in `stores`.
 pub(crate) fn delete(stores: &Stores, name: &str) -> Result<DeleteStoreResponse, ControlError> {
     let _enrollment = stores.enrollment();
+    if stores.is_stopping() {
+        return Err(ControlError::ShuttingDown);
+    }
     if name == HOME {
         return Err(ControlError::Invalid(
             "the home store is deleted with its data root, never alone".to_string(),

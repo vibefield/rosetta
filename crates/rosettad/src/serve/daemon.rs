@@ -125,6 +125,7 @@ impl Transport for StoreTransport {
                 cancel: parts.cancel.clone(),
                 footprint: parts.footprint.clone(),
                 reading: parts.reading.clone(),
+                reselect: parts.reselect.clone(),
             },
             go,
         };
@@ -376,6 +377,7 @@ fn join(
         Running {
             stop: store.parts.stop.clone(),
             cancel: store.parts.cancel.clone(),
+            reselect: Some(store.parts.reselect.clone()),
         },
     );
     let (served_now, handle) = served(&store.name, &store.parts);
@@ -490,6 +492,7 @@ fn run_transport(
                     Running {
                         stop: stop.clone(),
                         cancel: None,
+                        reselect: None,
                     },
                 );
                 rebuilding.push(name);
@@ -608,6 +611,7 @@ fn run_transport(
             Running {
                 stop: store.parts.stop.clone(),
                 cancel: store.parts.cancel.clone(),
+                reselect: Some(store.parts.reselect.clone()),
             },
         );
         handles.push(Arc::new(handle));
@@ -683,6 +687,11 @@ fn run_transport(
         !(stopping.load(Ordering::SeqCst) || flags.ticks.is_some() || ended_by_itself)
     };
     loop {
+        // Once a stop is asked, a reload or a delete that has not begun
+        // answers `shutting_down` and no store starts any more.
+        if stopping.load(Ordering::SeqCst) {
+            stores.raise_stopping();
+        }
         // A reload's new or changed store: its engine starts here, on the
         // daemon's own scope, and joins once it hands its parts.
         while let Ok(request) = starts.try_recv() {
@@ -729,6 +738,15 @@ fn run_transport(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    // No start is served from here on: a reload waiting on one hears that
+    // the daemon is stopping, so its request ends and the server can stop.
+    stores.raise_stopping();
+    stores.close_starts();
+    while let Ok(request) = starts.try_recv() {
+        let _ = request
+            .reply
+            .send(Err(crate::stores::set::STOPPING.to_string()));
     }
     let _ = shutdown.send(true);
     let stopped = match runtime.block_on(server) {

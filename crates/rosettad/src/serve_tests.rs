@@ -175,6 +175,7 @@ fn live_commit_reaches_subscribers_before_eight_quiet_runtimes_are_polled() {
         &worker,
         &search,
         &AtomicBool::new(false),
+        None,
     );
     worker.stop();
     result.unwrap();
@@ -253,6 +254,7 @@ fn a_stop_raised_between_two_runtimes_first_tails_is_honoured() {
         &worker,
         &search,
         &stop,
+        None,
     );
     STOP_AFTER_FIRST_TAIL.with(|armed| armed.set(false));
     worker.stop();

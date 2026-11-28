@@ -557,7 +557,7 @@ fn a_store_a_reload_widens_is_not_canonical_until_its_inventory_ends() {
     );
 
     // Narrowed: alpha keeps what it holds (no store takes the other session)
-    // and stays canonical while its engine starts again.
+    // and stays canonical while it takes its new selection in.
     let watch = Watch::start(&daemon.origin, "alpha");
     home.write_record(json!([
         { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] },
@@ -702,6 +702,95 @@ fn a_daemon_of_one_store_says_on_its_status_what_its_row_says_after_a_reload() {
     );
     assert_eq!(daemon.get("/api/status")["canonical_ready"], true);
     drop(daemon);
+}
+
+/// A session newly named by id that no file under the root carries is
+/// answered `absent`, and the reload does not wait out its wait for it: the
+/// store's engine took the new selection in while it ran and found no such
+/// session. The session it does carry is listed.
+#[test]
+fn a_named_session_no_file_carries_is_absent_and_the_reload_answers_at_once() {
+    const NO_FILE: &str = "00000000-0000-4000-8000-00000000dead";
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    home.write_record(json!([{ "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] }]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live", |stores| {
+        live(stores, &["alpha"])
+    });
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION, TOOL_SESSION, NO_FILE])] },
+    ]));
+    let started = Instant::now();
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    let took = started.elapsed();
+    assert_eq!(status, 200, "{answer}");
+    assert!(took < Duration::from_secs(5), "{took:?}: {answer}");
+    let state = |native: &str| {
+        answer["selected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["native_session_id"] == native)
+            .unwrap_or_else(|| panic!("{native} not answered: {answer}"))["state"]
+            .clone()
+    };
+    assert_eq!(state(TOOL_SESSION), "listed", "{answer}");
+    assert_eq!(state(NO_FILE), "absent", "{answer}");
+    assert_eq!(
+        natives(&daemon.get("/api/sessions")),
+        sorted(vec![BASIC_SESSION, TOOL_SESSION])
+    );
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+}
+
+/// A reload that narrows a store and one that widens it back to what it
+/// already holds read nothing new: the store's ledger keeps its byte count
+/// across both, and across the start after them. Red: each reselect's
+/// admission journals its metadata batch again (about 800 bytes a reload,
+/// no raw record), as the first warm start of the case above does.
+#[test]
+#[ignore = "a reselect's admission journals its metadata batch again"]
+fn a_reload_that_reads_nothing_new_writes_nothing_to_the_ledger() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    let both =
+        json!([{ "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION, TOOL_SESSION])] }]);
+    home.write_record(both.clone());
+    let ledger = home.store("alpha").join("store.ledger");
+    // Two starts first: the first warm start writes once more
+    // (`a_store_of_chosen_sessions_reads_nothing_again_at_a_warm_start`).
+    succeeded(&home.serve_once(&[]));
+    succeeded(&home.serve_once(&[]));
+    let settled = bytes_under(&ledger);
+
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live", |stores| {
+        live(stores, &["alpha"])
+    });
+    home.write_record(json!([{ "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] }]));
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    home.write_record(both);
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    daemon.wait_for("/api/stores", "alpha live and canonical", |stores| {
+        live(stores, &["alpha"]) && canonical(stores, "alpha")
+    });
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+    assert_eq!(
+        bytes_under(&ledger),
+        settled,
+        "a reload wrote to the ledger"
+    );
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(
+        bytes_under(&ledger),
+        settled,
+        "the start after it wrote to the ledger"
+    );
 }
 
 /// A session that moves is counted once in its project's heatmap and usage

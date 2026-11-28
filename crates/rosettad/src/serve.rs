@@ -565,6 +565,7 @@ fn run_resumed_fresh_serve(
     control: &ColdControl,
     retain_view: bool,
     turn: &turn::Turn,
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<(Store, u64), String> {
     let cold_cancel = control.cancel();
     let restoring_hub = Hub::new(HubConfig::default(), now_ms() as u64);
@@ -894,6 +895,7 @@ fn run_resumed_fresh_serve(
         search_worker,
         search,
         stop,
+        reselects,
     )?;
     Ok((store, absorbed))
 }
@@ -938,6 +940,7 @@ fn run_fresh_fast_serve(
     started: Instant,
     control: &ColdControl,
     turn: &turn::Turn,
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<(Store, u64), String> {
     let cold_cancel = control.cancel();
     store
@@ -1112,6 +1115,7 @@ fn run_fresh_fast_serve(
         search_worker,
         search,
         stop,
+        reselects,
     )?;
     Ok((store, absorbed))
 }
@@ -1131,6 +1135,9 @@ pub(crate) fn run_warm_live_serve(
     search_worker: &Fts5SearchWorker,
     search: &Fts5SidecarSearch,
     stop: &Arc<AtomicBool>,
+    // A store's engine takes a reload's new selection here once it is live;
+    // a daemon of one store passes none.
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<(Store, u64), String> {
     let wake = SourceWake::default();
     let mut runners = Vec::new();
@@ -1355,6 +1362,7 @@ pub(crate) fn run_warm_live_serve(
         search_worker,
         search,
         stop,
+        reselects,
     )?;
     Ok((store, metadata_absorbed + first_absorbed + absorbed))
 }
@@ -1471,6 +1479,7 @@ fn drive_live_runners(
     search_worker: &Fts5SearchWorker,
     search: &Fts5SidecarSearch,
     stop: &AtomicBool,
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<u64, String> {
     // A stop that arrived on the way here is honoured before the mirror
     // absorbs whatever the caller last committed.
@@ -1564,6 +1573,13 @@ fn drive_live_runners(
             wake.wait(idle_wait);
         }
         more_hints = false;
+        // A reload's new selection for this store, taken in at once.
+        while let Some(request) = crate::stores::reselect::take(reselects) {
+            let runners = runners
+                .iter_mut()
+                .map(|(identity, runner)| (&*identity, runner));
+            crate::stores::reselect::answer(request, runners, store, instrument, health, hub)?;
+        }
         for (identity, runner) in runners.iter_mut() {
             if stop.load(Ordering::SeqCst) {
                 break;

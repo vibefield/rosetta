@@ -15,6 +15,7 @@ pub(crate) mod engine;
 pub(crate) mod paths;
 pub(crate) mod rebuild;
 pub(crate) mod reload;
+pub(crate) mod reselect;
 pub(crate) mod selection_impl;
 pub(crate) mod set;
 pub(crate) mod sources;
