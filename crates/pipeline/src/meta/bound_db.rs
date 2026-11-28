@@ -36,6 +36,12 @@
 //!
 //! A shared database whose adapter declares no bound statements for its
 //! stream is not opened at all. With nothing taken in, nothing is opened.
+//!
+//! A database glob also matches files that are no database: a lock or
+//! marker file an agent keeps beside its database, a database file still
+//! empty. Before a file is opened its header is read, and one that is no
+//! database is not opened, kept or counted as a database that failed to
+//! answer, as a pass that reads everything leaves it alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -43,7 +49,9 @@ use std::path::Path;
 use rosetta_adapter_support::{
     AgentAdapter, BoundPlan, FileDiscipline, FileFormat, StreamDriver, StreamSpec,
 };
-use rosetta_capture::{Bounds, CaptureError, DbReader, InPlaceOutcome, ReadTxn, ScannedFile};
+use rosetta_capture::{
+    Bounds, CaptureError, DbReader, InPlaceOutcome, ReadTxn, ScannedFile, SqliteFileStatus,
+};
 use serde_json::Value;
 
 use crate::instrument::{Instrument, Metric};
@@ -142,6 +150,9 @@ fn expand_bounded(
             continue;
         }
         opts.check_cancelled()?;
+        if reading.is_no_database(&file.relative_path)? {
+            continue;
+        }
         shared += 1;
         // Kept whether or not it answers now: it is a database the pass
         // reads, by its bound statements alone.
@@ -174,6 +185,9 @@ fn expand_bounded(
             continue;
         }
         opts.check_cancelled()?;
+        if reading.is_no_database(&file.relative_path)? {
+            continue;
+        }
         // Kept whether or not it confirms: the pass reads it by its name and
         // refuses it there when it lists another session.
         selection.kept.insert(file.relative_path.clone());
@@ -395,6 +409,19 @@ impl Reading<'_> {
             Ok(listed.len() == 1 && listed.contains(owner))
         })?;
         Ok(holds.unwrap_or(false))
+    }
+
+    /// Whether the file at `relative`, which a database glob matched, is
+    /// there and is no database: a lock or marker file an agent keeps beside
+    /// its database, or a database file still empty. Such a file is not
+    /// opened, kept or counted, as the inventory leaves it alone. Only the
+    /// file's header is read, and only of a file the pass is about to open:
+    /// a database the pass does not open is not touched to answer this.
+    fn is_no_database(&self, relative: &str) -> Result<bool, PipelineError> {
+        let status = self.instrument.time(Metric::SkimNanos, || {
+            rosetta_capture::sqlite_file_status(&self.root.join(relative))
+        })?;
+        Ok(status == SqliteFileStatus::NotDatabase)
     }
 
     /// Open the database at `relative` in place. `None`: it is gone.

@@ -124,8 +124,9 @@ fn opencode_reads_one_session_and_its_child_in_place() {
     assert!(!text.contains("citlali"), "{text}");
 }
 
-#[test]
-fn hermes_reads_one_session_and_its_child_in_place() {
+/// Hermes' home: its 0.20.5 fixture's database, with two roots and a child
+/// of the first added.
+fn hermes_home() -> (tempfile::TempDir, PathBuf) {
     let (home, root) = agent_home(&HermesAdapter);
     let db = root.join("state.db");
     std::fs::copy(
@@ -155,7 +156,23 @@ fn hermes_reads_one_session_and_its_child_in_place() {
         .unwrap();
     }
     drop(conn);
+    (home, root)
+}
 
+#[test]
+fn hermes_reads_one_session_and_its_child_in_place() {
+    let (home, root) = hermes_home();
+    let picked = read_through(&HermesAdapter, home.path(), &root, &["r1", "c1"]);
+    let text = picked.ledger_text();
+    assert!(text.contains("tonatiuh") && text.contains("metztli"));
+    assert!(!text.contains("citlali"), "{text}");
+}
+
+#[test]
+fn hermes_reads_one_session_beside_a_lock_file_its_database_glob_matches() {
+    let (home, root) = hermes_home();
+    // Hermes' database glob is `state.db*`, and its lock file matches it.
+    std::fs::write(root.join("state.db.fts_rebuild.lock"), b"locked").unwrap();
     let picked = read_through(&HermesAdapter, home.path(), &root, &["r1", "c1"]);
     let text = picked.ledger_text();
     assert!(text.contains("tonatiuh") && text.contains("metztli"));

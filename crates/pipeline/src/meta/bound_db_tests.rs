@@ -335,6 +335,60 @@ fn a_shared_database_busy_past_the_bound_opens_nothing_and_says_the_clause_was_n
     assert!(keeps_database(&STORED, "own/x.db", &found));
 }
 
+#[test]
+fn a_file_a_database_glob_matches_that_is_no_database_is_not_asked_kept_or_counted() {
+    let world = World::new();
+    drop(world.shared(&[("a", "/w/a")]));
+    // A lock file the shared database's glob matches, and a database of the
+    // chosen session's own that is still empty.
+    std::fs::write(world.root.join("agent.db.fts_rebuild.lock"), b"locked").unwrap();
+    std::fs::write(world.root.join("own/a.db"), b"").unwrap();
+    let inventory = listed(&["agent.db", "agent.db.fts_rebuild.lock", "own/a.db"]);
+    let instrument = Instrument::new();
+
+    // Neither is opened or kept, and the lock file is no shared database
+    // that failed to answer for its folders: the clause is applied.
+    let found = asked(
+        &STORED,
+        &world.root,
+        &inventory,
+        &take_in(&["a"], &["/w"]),
+        &instrument,
+    );
+    assert_eq!(found.sessions, strings(&["a"]));
+    assert!(found.not_found.is_empty());
+    assert!(!found.project_unsupported);
+    assert!(keeps_database(&STORED, "agent.db", &found));
+    assert!(!keeps_database(
+        &STORED,
+        "agent.db.fts_rebuild.lock",
+        &found
+    ));
+    assert!(!keeps_database(&STORED, "own/a.db", &found));
+    assert_eq!(
+        instrument.snapshot().get(Metric::SqliteInPlaceReads),
+        1,
+        "the shared database alone"
+    );
+
+    // Alone, the lock file is no shared database to ask: the clause was not
+    // applied, and the answer says so.
+    let found = asked(
+        &STORED,
+        &world.root,
+        &listed(&["agent.db.fts_rebuild.lock"]),
+        &take_in(&[], &["/w"]),
+        &instrument,
+    );
+    assert!(found.project_unsupported);
+    assert!(found.sessions.is_empty());
+    assert!(!keeps_database(
+        &STORED,
+        "agent.db.fts_rebuild.lock",
+        &found
+    ));
+}
+
 fn runtime() -> RuntimeRow {
     RuntimeRow {
         id: ids::runtime_id("stored", "~/.stored"),

@@ -977,6 +977,47 @@ fn a_recheck_that_refuses_a_database_of_a_sessions_own_asks_for_a_full_admission
 }
 
 #[test]
+fn a_file_a_database_glob_matches_that_is_no_database_is_never_opened_as_one() {
+    let world = World::new();
+    drop(world.shared(&[
+        ("a", None, None, "/w/a", "alpha body"),
+        ("b", None, None, "/w/b", "beta body"),
+    ]));
+    // The agent's lock file beside its database, and a database of the
+    // chosen session's own that is still empty. Each matches a database
+    // glob; neither is a database.
+    std::fs::write(world.root.join("agent.db.fts_rebuild.lock"), b"locked").unwrap();
+    std::fs::write(world.root.join("own/a.db"), b"").unwrap();
+
+    // A whole read leaves both alone, as it always has.
+    let mut whole = Run::new();
+    let (report, _) = whole.keeper(&world, &plain()).unwrap();
+    assert_eq!(report.files_inventory_only, 2);
+    assert_eq!(whole.natives(), natives(&["a", "b"]));
+
+    // So does a pass that opens only the chosen session, named or found by
+    // its folder: neither file is opened as a database, the session is read
+    // from the shared database, and the lock file is no database that
+    // failed to answer for its folders.
+    let id = world.id("a");
+    for take in [taking_in(&[], &["a"]), taking_in(&["/w/a"], &[])] {
+        let mut picked = Run::new();
+        let (report, files) = picked.keeper(&world, &world.options(take)).unwrap();
+        let rostered: Vec<&str> = files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect();
+        assert_eq!(rostered, ["agent.db#a"]);
+        assert_eq!((report.files_mismatched, report.sessions_not_found), (0, 0));
+        assert!(!report.project_clause_skipped);
+        assert_eq!(picked.metric(Metric::SqliteCopies), 0);
+        assert_eq!(picked.natives(), natives(&["a"]));
+        assert_eq!(picked.identity(&id), whole.identity(&id));
+        assert!(!picked.ledger_text().contains("beta"));
+    }
+}
+
+#[test]
 fn a_live_writer_never_waits_on_the_take_in_and_the_chosen_rows_are_read() {
     let world = World::new();
     let conn = world.shared(&[
