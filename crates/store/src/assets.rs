@@ -13,9 +13,11 @@
 
 mod image_gc;
 pub mod image_refs;
+mod member_gc;
 mod place;
 pub mod renditions;
 pub use image_gc::prune_unreferenced_images;
+pub use member_gc::prune_unreferenced_members;
 pub use place::{PlaceError, Placed, VerifiedMember, place_bytes};
 
 use std::collections::{BTreeMap, BTreeSet};
