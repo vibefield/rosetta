@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rosetta_bench_corpus::{Agent, CorpusSpec, generate};
 use serde_json::Value;
 
-use super::budgets::{CountRecord, Recorder, TURNS_OPEN_ONE_REQUEST, tenths};
+use super::budgets::{CountRecord, Recorder, SkipRecord, TURNS_OPEN_ONE_REQUEST, tenths};
 use super::corpus::{self, Home};
 use super::daemon::Daemon;
 
@@ -103,6 +103,19 @@ pub fn measure(leg: &str, dir: &Path, timed: bool, recorder: &mut Recorder) {
         broken(&daemon, leg, "the import of the two sessions never settled");
     }
     let sessions = listed(&mut daemon, leg, written);
+    // A daemon before the read by turns answers its route with a bare 404,
+    // no error code: a control build can be one, and then there is nothing
+    // here to judge.
+    if let Some((404, body)) = daemon.get(&format!("/api/sessions/{}/turns", sessions[0].id))
+        && !body.contains("not_found")
+    {
+        recorder.skip(SkipRecord::new(
+            leg,
+            "the daemon under test has no read by turns",
+        ));
+        stop(&mut daemon, leg);
+        return;
+    }
 
     // The open: one request of the newest page each, judged.
     let mut slowest = 0f64;

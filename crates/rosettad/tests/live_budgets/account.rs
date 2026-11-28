@@ -1,0 +1,247 @@
+//! Each append's own account, read from the live path in this process.
+//!
+//! The daemon prints its counters (`--profile`) at a stage's end, never per
+//! append, so a slow append cannot be told apart from outside. Here the same
+//! runner the daemon runs ([`LiveRunner`]) takes over the projection and raw
+//! ledger the daemon built, once the daemon has stopped, with an instrument
+//! of its own read before and after each append: how long the watcher's hint
+//! took to map and how many sources it nominated, how long the stream took,
+//! and, inside the stream, the raw ledger's durable sync, which is said apart
+//! from the rest.
+//!
+//! It is the daemon's live loop less three things it cannot reach from here:
+//! the hub's absorb of each commit, the search sidecar's acknowledgement and
+//! the HTTP read. A black-box append less the same append here is theirs; the
+//! watcher's own delay is in both.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rosetta_adapter_claude_code::ClaudeCodeAdapter;
+use rosetta_bench_corpus::claude_code::append_assistant_line;
+use rosetta_capture::{Ledger, NotifyEvents, SourceWake};
+use rosetta_core::ids;
+use rosetta_pipeline::{
+    IngestOptions, Instrument, InstrumentSnapshot, LiveOptions, LiveRunner, Metric,
+};
+use rosetta_store::{Store, queries};
+
+use super::budgets::{APPEND_READABLE_P99, nearest_rank};
+use super::corpus::Home;
+
+/// One append, as the live path accounts for it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Account {
+    /// From the write's end until the row is committed.
+    pub wall_ms: f64,
+    pub hint_ms: f64,
+    /// Sources the hints nominated, summed over hints.
+    pub nominated: u64,
+    pub hints: u64,
+    pub stream_ms: f64,
+    /// The raw ledger's durable sync, inside the stream.
+    pub sync_ms: f64,
+    pub syncs: u64,
+    pub commit_ms: f64,
+    pub poll_ms: f64,
+}
+
+impl Account {
+    fn of(delta: &InstrumentSnapshot, wall: Duration, hints: u64) -> Self {
+        let ms = |metric| delta.get(metric) as f64 / 1e6;
+        Self {
+            wall_ms: wall.as_secs_f64() * 1_000.0,
+            hint_ms: ms(Metric::LiveHintNanos),
+            nominated: delta.get(Metric::LiveHintSources),
+            hints,
+            stream_ms: ms(Metric::LiveStreamNanos),
+            sync_ms: ms(Metric::LedgerSyncNanos),
+            syncs: delta.get(Metric::LedgerSyncs),
+            commit_ms: ms(Metric::SqliteCommitNanos),
+            poll_ms: ms(Metric::LivePollNanos),
+        }
+    }
+
+    /// What is left once the hint's mapping and the stream are taken out: the
+    /// watcher's delay, the runner's other passes, and the tick's wait.
+    fn rest_ms(&self) -> f64 {
+        (self.wall_ms - self.hint_ms - self.stream_ms - self.poll_ms).max(0.0)
+    }
+}
+
+/// A conversation an append goes to: its role in the notes, its session id
+/// and its transcript.
+pub struct Aim<'a> {
+    pub role: &'static str,
+    pub native: &'a str,
+    pub id: &'a str,
+    pub path: &'a Path,
+}
+
+/// `appends` appends to `aims`, 50 ms apart, each accounted for, over the
+/// stopped daemon's projection under `home`. The leg's name leads every note;
+/// `ceiling` is how long one append may take before it is called lost.
+pub fn appends(
+    leg: &str,
+    home: &Home,
+    aims: &[Aim<'_>],
+    appends: usize,
+    ceiling: Duration,
+    nonce: &str,
+) -> Result<Vec<Account>, String> {
+    let instrument = Instrument::new();
+    let mut store =
+        Store::open(&home.db).map_err(|error| format!("opening the projection: {error}"))?;
+    let runtime_id = ids::runtime_id("claude-code", "~/.claude");
+    let runtime = queries::runtime(store.conn(), &runtime_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("the projection holds no Claude Code runtime")?;
+    let root = home.claude();
+    // The daemon's own ledger for this runtime (`<db>.ledger/<kind>` for a
+    // root under the home), so what is appended here is in its record too.
+    let ledger = Ledger::open(&home.db.with_extension("ledger").join("claude-code"))
+        .map_err(|error| format!("opening the raw ledger: {error}"))?;
+    let wake = SourceWake::default();
+    let events = NotifyEvents::watch_with_wake(&root, &wake)
+        .map_err(|error| format!("watching the root: {error}"))?;
+    let live = LiveOptions::default();
+    let adapter = ClaudeCodeAdapter;
+    let mut runner = LiveRunner::start_with_ledger(
+        &adapter,
+        runtime,
+        root,
+        Box::new(events),
+        &mut store,
+        IngestOptions::default(),
+        live.clone(),
+        Some(ledger),
+        &instrument,
+    )
+    .map_err(|error| format!("starting the live runner: {error}"))?;
+    runner
+        .catch_up(&mut store, &instrument)
+        .map_err(|error| format!("the runner's catch-up: {error}"))?;
+
+    let mut accounts = Vec::with_capacity(appends);
+    let mut more = false;
+    for n in 0..appends {
+        let aim = &aims[n % aims.len()];
+        let token = format!("budget-account-{n}-{nonce}");
+        let started = Instant::now();
+        let before = instrument.snapshot();
+        let events_before = runner.report().events;
+        append_assistant_line(aim.path, &token).map_err(|error| error.to_string())?;
+        let wrote = Instant::now();
+        loop {
+            if !more {
+                wake.wait(live.tick);
+            }
+            more = runner
+                .tick_ready(&mut store, &instrument)
+                .map_err(|error| format!("a live tick: {error}"))?;
+            if holds(&store, aim.id, &token)? {
+                break;
+            }
+            if wrote.elapsed() > ceiling {
+                return Err(format!("append {n} to {} was never committed", aim.native));
+            }
+        }
+        let wall = wrote.elapsed();
+        let delta = instrument.snapshot().delta_since(&before);
+        accounts.push(Account::of(
+            &delta,
+            wall,
+            runner.report().events - events_before,
+        ));
+        if let Some(rest) = Duration::from_millis(50).checked_sub(started.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
+    note(leg, &accounts, aims);
+    Ok(accounts)
+}
+
+/// The session's newest rows hold `token`.
+fn holds(store: &Store, session: &str, token: &str) -> Result<bool, String> {
+    let rows = queries::timeline_page(store.conn(), session, None, 5)
+        .map_err(|error| error.to_string())?;
+    Ok(rows
+        .iter()
+        .any(|row| serde_json::to_string(row).is_ok_and(|text| text.contains(token))))
+}
+
+/// The accounts on stderr: their spread, the sync said apart, and each
+/// append over the budget's limit with its parts.
+fn note(leg: &str, accounts: &[Account], aims: &[Aim<'_>]) {
+    if accounts.is_empty() {
+        return;
+    }
+    let spread = |pick: fn(&Account) -> f64| {
+        let values: Vec<f64> = accounts.iter().map(pick).collect();
+        format!(
+            "p50 {:.1}, p90 {:.1}, p99 {:.1}, max {:.1}",
+            nearest_rank(&values, 50),
+            nearest_rank(&values, 90),
+            nearest_rank(&values, 99),
+            nearest_rank(&values, 100)
+        )
+    };
+    eprintln!(
+        "# {leg}: in process, each append's own account (the daemon's live loop less the hub, the \
+         search acknowledgement and the HTTP read), {} appends:",
+        accounts.len()
+    );
+    eprintln!("# {leg}:   committed {} ms", spread(|a| a.wall_ms));
+    eprintln!(
+        "# {leg}:   committed less the raw ledger's sync {} ms",
+        spread(|a| (a.wall_ms - a.sync_ms).max(0.0))
+    );
+    eprintln!(
+        "# {leg}:   the raw ledger's sync {} ms",
+        spread(|a| a.sync_ms)
+    );
+    eprintln!("# {leg}:   the stream {} ms", spread(|a| a.stream_ms));
+    eprintln!("# {leg}:   the hint's mapping {} ms", spread(|a| a.hint_ms));
+    eprintln!(
+        "# {leg}:   sources nominated per append {}",
+        spread(|a| a.nominated as f64)
+    );
+    eprintln!(
+        "# {leg}:   the rest (the watcher's delay, the runner's other passes, the tick) {} ms",
+        spread(Account::rest_ms)
+    );
+    let limit = APPEND_READABLE_P99.limit_ms as f64;
+    let slow: Vec<String> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, account)| account.wall_ms > limit)
+        .map(|(n, a)| {
+            let aim = &aims[n % aims.len()];
+            format!(
+                "#{n} {:.1} ms ({} {}): hint {:.1} ms over {} hint(s) nominating {}, stream {:.1} ms of which \
+                 sync {:.1} ms ({} sync(s)) and commit {:.1} ms, poll {:.1} ms, rest {:.1} ms",
+                a.wall_ms,
+                aim.role,
+                &aim.native[..aim.native.len().min(8)],
+                a.hint_ms,
+                a.hints,
+                a.nominated,
+                a.stream_ms,
+                a.sync_ms,
+                a.syncs,
+                a.commit_ms,
+                a.poll_ms,
+                a.rest_ms()
+            )
+        })
+        .collect();
+    eprintln!(
+        "# {leg}:   {} over {limit} ms{}",
+        slow.len(),
+        if slow.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", slow.join("; "))
+        }
+    );
+}

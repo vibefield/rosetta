@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 use rosetta_bench_corpus::{Agent, CorpusSpec, generate};
 
@@ -232,6 +233,170 @@ pub fn writable(path: &Path) {
         permissions.set_readonly(false);
         std::fs::set_permissions(path, permissions).expect("making a transcript writable");
     }
+}
+
+/// The statements over `ingest_cursor` a warm start's catch-up and a
+/// timeline read run, as the store writes them, each with the plan it had
+/// before the table's session index (`ingest_cursor_session`) where the
+/// planner could now take that index.
+const CURSOR_STATEMENTS: [(&str, &str, Option<&str>); 6] = [
+    (
+        "session_watermark",
+        "SELECT COUNT(*), COALESCE(SUM(active_generation), 0), COALESCE(MAX(id), 0)
+         FROM ingest_cursor WHERE session_id = ?1",
+        Some(
+            "SELECT COUNT(*), COALESCE(SUM(active_generation), 0), COALESCE(MAX(id), 0)
+             FROM ingest_cursor NOT INDEXED WHERE session_id = ?1",
+        ),
+    ),
+    (
+        "cursor_state",
+        "SELECT c.id, c.checkpoint, c.active_generation, c.highest_generation, c.session_id
+         FROM ingest_cursor c WHERE c.runtime_id = ?2 AND c.path = ?3",
+        None,
+    ),
+    (
+        "unfinished_runtime_sessions",
+        "SELECT id FROM session WHERE runtime_id = ?2 AND stream_state IN ('pending', 'streaming')",
+        None,
+    ),
+    (
+        "unfinished_session_sources",
+        "SELECT c.session_id, c.path FROM ingest_cursor c
+         JOIN session s ON s.id = c.session_id
+         WHERE c.runtime_id = ?2 AND s.stream_state IN ('pending', 'streaming')",
+        Some(
+            "SELECT c.session_id, c.path FROM ingest_cursor c
+             INDEXED BY sqlite_autoindex_ingest_cursor_1
+             JOIN session s ON s.id = c.session_id
+             WHERE c.runtime_id = ?2 AND s.stream_state IN ('pending', 'streaming')",
+        ),
+    ),
+    (
+        "incomplete_cursors",
+        "SELECT id, session_id, checkpoint FROM ingest_cursor
+         WHERE runtime_id = ?2 AND active_generation != highest_generation",
+        None,
+    ),
+    (
+        "runtime_cursor_ids",
+        "SELECT id, path FROM ingest_cursor WHERE runtime_id = ?2",
+        None,
+    ),
+];
+
+/// What the planner makes of the cursor table's statements, read from a
+/// stopped daemon's file and never written: the statistics it reads, each
+/// statement's plan and one execution's time here (as written, and as it was
+/// planned before the session index where that differs), and every source's
+/// cursor read once, as a warm start's catch-up reads them. A line each.
+pub fn cursor_plans(db: &Path, runtime_id: &str) -> Vec<String> {
+    use rusqlite::OpenFlags;
+    let uri = format!("file:{}?immutable=1", db.display());
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    ) else {
+        return vec!["the projection is unreadable".into()];
+    };
+    let mut out = Vec::new();
+    let stats: Vec<String> = conn
+        .prepare(
+            "SELECT tbl || '.' || ifnull(idx, '-') || ' ' || quote(stat) FROM sqlite_stat1
+             WHERE tbl IN ('ingest_cursor', 'session') ORDER BY tbl, idx",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })
+        .unwrap_or_default();
+    out.push(format!("statistics: {}", stats.join(" · ")));
+    let Ok((session, path)) = conn.query_row(
+        "SELECT session_id, path FROM ingest_cursor
+         WHERE runtime_id = ?1 AND session_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+        [runtime_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    ) else {
+        out.push("no source of the runtime is bound to a session".into());
+        return out;
+    };
+    let binds = [session.as_str(), runtime_id, path.as_str()];
+    for (name, written, before) in CURSOR_STATEMENTS {
+        for (how, sql) in [
+            ("as written", Some(written)),
+            ("as before the index", before),
+        ] {
+            let Some(sql) = sql else { continue };
+            out.push(format!(
+                "{name} {how}: {}",
+                plan_and_time(&conn, sql, &binds)
+            ));
+        }
+    }
+    let paths: Vec<String> = conn
+        .prepare("SELECT path FROM ingest_cursor WHERE runtime_id = ?1")
+        .and_then(|mut statement| {
+            statement
+                .query_map([runtime_id], |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })
+        .unwrap_or_default();
+    let started = Instant::now();
+    let mut bytes = 0usize;
+    if let Ok(mut statement) = conn.prepare(CURSOR_STATEMENTS[1].1) {
+        for path in &paths {
+            bytes += statement
+                .query_row(rusqlite::params![session, runtime_id, path], |row| {
+                    row.get::<_, String>(1).map(|checkpoint| checkpoint.len())
+                })
+                .unwrap_or(0);
+        }
+    }
+    out.push(format!(
+        "every source's cursor read once, as a catch-up's poll reads them: {} reads, {:.1} MiB of \
+         checkpoints, in {:.1} ms",
+        paths.len(),
+        bytes as f64 / 1_048_576.0,
+        started.elapsed().as_secs_f64() * 1_000.0
+    ));
+    out
+}
+
+/// A statement's plan, its steps joined by ` / `, and how many rows one
+/// execution returned in how long; or why it could not be prepared.
+fn plan_and_time(conn: &rusqlite::Connection, sql: &str, binds: &[&str; 3]) -> String {
+    // Each statement names the leading binds it uses: ?1 the session, ?2
+    // the runtime, ?3 the path.
+    let plan: Result<Vec<String>, _> =
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .and_then(|mut statement| {
+                let used = &binds[..statement.parameter_count()];
+                statement
+                    .query_map(rusqlite::params_from_iter(used), |row| row.get(3))?
+                    .collect()
+            });
+    let plan = match plan {
+        Ok(plan) => plan.join(" / "),
+        Err(error) => return format!("not prepared ({error})"),
+    };
+    let started = Instant::now();
+    let rows = conn
+        .prepare(sql)
+        .and_then(|mut statement| {
+            let used = &binds[..statement.parameter_count()];
+            let mut rows = statement.query(rusqlite::params_from_iter(used))?;
+            let mut count = 0usize;
+            while rows.next()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        })
+        .unwrap_or(0);
+    format!(
+        "{plan}; {rows} rows in {:.1} ms",
+        started.elapsed().as_secs_f64() * 1_000.0
+    )
 }
 
 /// What the projection's statistics say of the parent index, and how many

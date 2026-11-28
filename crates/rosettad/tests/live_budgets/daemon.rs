@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -32,6 +32,21 @@ pub struct Stopped {
     pub status: Option<ExitStatus>,
 }
 
+/// The rosettad a leg serves with: the one `ROSETTA_BUDGET_DAEMON` names (a
+/// control, another build of the daemon run by this harness), else the binary
+/// this test was built with.
+pub fn binary() -> PathBuf {
+    std::env::var_os("ROSETTA_BUDGET_DAEMON").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rosettad")),
+        PathBuf::from,
+    )
+}
+
+/// Whether the daemon under test is a control rather than this build.
+pub fn is_control() -> bool {
+    std::env::var_os("ROSETTA_BUDGET_DAEMON").is_some()
+}
+
 pub struct Daemon {
     pid: u32,
     lines: mpsc::Receiver<Line>,
@@ -46,7 +61,7 @@ impl Daemon {
     /// `rosettad serve` over `home` and `db` with `enroll`, printing JSON
     /// events and stage profiles.
     pub fn start(home: &Path, db: &Path, enroll: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rosettad"))
+        let mut child = Command::new(binary())
             .args(["serve", "--db"])
             .arg(db)
             .args(["--addr", "127.0.0.1:0", "--json", "--profile", "--home"])
@@ -249,6 +264,28 @@ impl Daemon {
             .collect()
     }
 
+    /// Every `stage-profile` event of `serve` named `stage`: its agent, its
+    /// `wallMs` and the counters it reports.
+    pub fn stage_reports(&mut self, stage: &str) -> Vec<(String, f64, String)> {
+        self.drain();
+        self.log
+            .iter()
+            .filter_map(|line| {
+                let json = line.json.as_ref()?;
+                (json["event"] == "stage-profile"
+                    && json["command"] == "serve"
+                    && json["stage"] == stage)
+                    .then(|| {
+                        (
+                            json["agent"].as_str().unwrap_or("every agent").to_owned(),
+                            json["wallMs"].as_f64().unwrap_or(0.0),
+                            json["report"].as_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+            })
+            .collect()
+    }
+
     /// SIGINT, then wait up to `ceiling` for the process to end; past it,
     /// SIGKILL. The exit is timed from just before the signal is sent.
     pub fn interrupt(&mut self, ceiling: Duration) -> Stopped {
@@ -307,6 +344,28 @@ impl Drop for Daemon {
             let _ = self.exited.recv_timeout(Duration::from_secs(10));
         }
     }
+}
+
+/// The counters of a profile report that moved, `name value` each, joined by
+/// ` · `. A report is a counter a line, `name value` or `name value ms`, as
+/// `--profile` prints it; the derived rates (`… /s`) are left out.
+pub fn counters_moved(report: &str) -> String {
+    report
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_end();
+            if line.ends_with("/s") {
+                return None;
+            }
+            let (rest, unit) = line
+                .strip_suffix(" ms")
+                .map_or((line, ""), |rest| (rest, " ms"));
+            let (name, value) = rest.trim_end().rsplit_once(' ')?;
+            let figure: f64 = value.parse().ok()?;
+            (figure != 0.0).then(|| format!("{} {value}{unit}", name.trim()))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The cold build's stop barrier, as serve reports it on stderr:
@@ -422,5 +481,27 @@ impl Http {
             self.stream = None;
         }
         Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::counters_moved;
+
+    #[test]
+    fn a_report_says_the_counters_that_moved() {
+        let report = "live poll time                       4200.1 ms\n\
+                      live poll files                       30000\n\
+                      live hint mapping time                   0.0 ms\n\
+                      batches applied                           0\n\
+                      publication RAM release and reopen time      2.5 ms\n\
+                      read throughput                        12.0 MiB/s\n\
+                      apply throughput                          0 ops/s\n";
+        assert_eq!(
+            counters_moved(report),
+            "live poll time 4200.1 ms · live poll files 30000 · publication RAM release and \
+             reopen time 2.5 ms"
+        );
+        assert_eq!(counters_moved(""), "");
     }
 }

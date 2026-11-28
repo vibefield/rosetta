@@ -34,13 +34,14 @@ use rosetta_bench_corpus::claude_code::{add_subagents, append_assistant_line};
 use rosetta_core::ids;
 use serde_json::Value;
 
+use super::account::{self, Aim};
 use super::budgets::{
     ADDED_ROOT_LISTED, APPEND_READABLE_P99, BudgetRecord, RESTART_APPEND_READABLE,
     RESTART_KNOWN_SESSION_READABLE, Recorder, STOP_HONOURED, StopRecord, WarmStartRecord,
     nearest_rank,
 };
 use super::corpus::{self, Home, Work};
-use super::daemon::{Daemon, Stopped};
+use super::daemon::{self as serve, Daemon, Stopped, counters_moved};
 
 /// Where a leg's history comes from.
 pub enum History {
@@ -140,6 +141,8 @@ struct Run<'a> {
     stops: Vec<StopRecord>,
     nonce: String,
     tokens: usize,
+    /// The daemon's own memory at each point the leg reads it.
+    footprints: Vec<String>,
 }
 
 /// Run `leg` and return its recorder: a timed leg's caller fails it once with
@@ -149,6 +152,13 @@ pub fn run(leg: &Leg) -> Recorder {
     let work = Work::from_env();
     let dir = work.leg(leg.name);
     eprintln!("# {}: {}", leg.name, dir.display());
+    if serve::is_control() {
+        eprintln!(
+            "# {}: the daemon under test is {}, a control",
+            leg.name,
+            serve::binary().display()
+        );
+    }
     let home = match &leg.history {
         History::Generated {
             sessions,
@@ -171,6 +181,7 @@ pub fn run(leg: &Leg) -> Recorder {
         stops: Vec::new(),
         nonce,
         tokens: 0,
+        footprints: Vec::new(),
     };
     run.all();
     run.recorder
@@ -207,15 +218,21 @@ impl Run<'_> {
         }
 
         // 2. Appends to known conversations.
+        self.footprint(daemon.status(), "after the import settled");
         let targets = self.targets(&mut daemon);
         let newest = targets[0].clone();
         self.appends(&mut daemon, &targets);
+        self.footprint(daemon.status(), "live after the appends");
         self.stop(&mut daemon, Some("quiet-live"));
         eprintln!(
             "# {}: {}",
             self.leg.name,
             corpus::parent_statistic(&self.home.db)
         );
+        let runtime = ids::runtime_id("claude-code", "~/.claude");
+        for line in corpus::cursor_plans(&self.home.db, &runtime) {
+            eprintln!("# {}: the cursor table: {line}", self.leg.name);
+        }
 
         // 3. Restarts.
         let mut daemon = self.start(&native);
@@ -290,6 +307,7 @@ impl Run<'_> {
             }
         }
         self.settle(&mut daemon, self.leg.kinds.len() + 1, "the added root");
+        self.footprint(daemon.status(), "with the added root");
         self.stop(&mut daemon, None);
 
         let (second, _) = self.home.extra_root("extra-2", 5, self.leg.seed + 2);
@@ -333,6 +351,24 @@ impl Run<'_> {
             } else {
                 panic!("{}: {what}", self.leg.name);
             }
+        }
+
+        eprintln!(
+            "# {}: the daemon's own footprint: {}",
+            self.leg.name,
+            self.footprints.join(" · ")
+        );
+
+        // Each append's own account, in this process, once the daemon is
+        // stopped: this build's live path over the projection the daemon
+        // built, so not over a control's.
+        if serve::is_control() {
+            eprintln!(
+                "# {}: no account in process: the daemon under test is a control",
+                self.leg.name
+            );
+        } else {
+            self.account(&targets);
         }
 
         // Budget 5 rides every timed leg, on its own history.
@@ -413,6 +449,20 @@ impl Run<'_> {
             sum(&catch_up),
         );
         self.recorder.warm_start(record);
+        self.footprint(
+            Some(settled),
+            "at the measured restart, a tick past its line",
+        );
+        // Where each stage's time went, as the daemon counted it.
+        for stage in ["warm-tail", "warm-skim", "live-catch-up"] {
+            for (agent, wall, report) in daemon.stage_reports(stage) {
+                eprintln!(
+                    "# {}: the measured restart's {stage} ({agent}) took {wall:.1} ms: {}",
+                    self.leg.name,
+                    counters_moved(&report)
+                );
+            }
+        }
         // Where the restart's time went, as far as the daemon says: the last
         // catch-up's line arrives when the runners start to tick.
         if let (Some(ready), Some((ended, _))) =
@@ -451,6 +501,50 @@ impl Run<'_> {
         });
         self.stop(&mut daemon, None);
         skimming
+    }
+
+    /// The daemon's own memory, as the status it answered says it.
+    fn footprint(&mut self, status: Option<Value>, at: &str) {
+        let said = status
+            .and_then(|status| status["daemon"]["memory"]["footprint_bytes"].as_f64())
+            .map_or("unknown".to_owned(), |bytes| {
+                format!("{:.1} MiB", bytes / 1_048_576.0)
+            });
+        self.footprints.push(format!("{said} {at}"));
+    }
+
+    /// The appends again, each accounted for by the live path in this
+    /// process. An untimed leg holds that every append was committed and that
+    /// its hints nominated its source.
+    fn account(&mut self, targets: &[Target]) {
+        let aims: Vec<Aim<'_>> = targets
+            .iter()
+            .map(|target| Aim {
+                role: target.role,
+                native: &target.native,
+                id: &target.id,
+                path: &target.path,
+            })
+            .collect();
+        match account::appends(
+            self.leg.name,
+            &self.home,
+            &aims,
+            self.leg.appends,
+            self.ceilings.measure,
+            &self.nonce,
+        ) {
+            Ok(accounts) => {
+                if !self.leg.timed {
+                    assert!(
+                        accounts.iter().all(|account| account.nominated >= 1),
+                        "an append's hints nominated no source: {accounts:?}"
+                    );
+                }
+            }
+            Err(what) if self.leg.timed => self.recorder.miss(format!("the account: {what}")),
+            Err(what) => panic!("{}: the account: {what}", self.leg.name),
+        }
     }
 
     /// Ten conversations the daemon knows: the newest it lists, the largest

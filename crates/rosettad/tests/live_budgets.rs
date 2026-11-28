@@ -26,8 +26,17 @@
 //! Knobs: `ROSETTA_BUDGET_WORK` (the work folder; a temporary one by
 //! default), `ROSETTA_BUDGET_KEEP=1` (keep the temporary one),
 //! `ROSETTA_BUDGET_SNAPSHOT` (a `bench-corpus snapshot --shape
-//! macbook-shape-v1` output, for the snapshot leg).
+//! macbook-shape-v1` output, for the snapshot leg), `ROSETTA_BUDGET_DAEMON`
+//! (another rosettad build to serve the legs with, as a control).
+//!
+//! Beside the records, each leg says on stderr, in lines led by `# `, what the
+//! daemon told it of where the time went: every counter a measured restart's
+//! stages moved, the daemon's own memory, the cursor table's plans and
+//! statistics, and each append's own account from the live path run in this
+//! process ([`account`]), with the raw ledger's durable sync said apart.
 
+#[path = "live_budgets/account.rs"]
+mod account;
 #[path = "live_budgets/budgets.rs"]
 mod budgets;
 #[path = "live_budgets/corpus.rs"]
