@@ -106,9 +106,10 @@ struct Owed {
 }
 
 impl Owed {
-    /// Whether the engine serving now started after the reload and has
-    /// finished its inventory. A store held read-only between two engines has
-    /// no health, so it has not.
+    /// Whether the engine serving now started after the reload, has
+    /// finished its inventory and reads live: until then the store reads
+    /// `live` and not canonical. A store held read-only between two engines
+    /// has no health, so it has not.
     fn settled(&self, served: Option<&Served>, hub: &Hub) -> bool {
         let Some(health) = served.and_then(|served| served.health.as_ref()) else {
             return false;
@@ -120,11 +121,8 @@ impl Owed {
         {
             return false;
         }
-        health
-            .snapshot(hub, now_ms())
-            .ingest
-            .metadata_ready_at
-            .is_some()
+        let ingest = health.snapshot(hub, now_ms()).ingest;
+        ingest.metadata_ready_at.is_some() && ingest.phase == IngestPhase::Live
     }
 }
 
@@ -559,6 +557,12 @@ impl Stores {
         let entry = entries.get(name);
         let served = entry.and_then(|entry| entry.served.as_ref());
         let deleting = entry.is_some_and(|entry| entry.life == Life::Deleting);
+        // A store the record names that a reload owes an inventory is not
+        // canonical yet: a source it added or widened is still being listed.
+        let owes = spec.is_some()
+            && entry
+                .and_then(|entry| entry.owed.as_ref())
+                .is_some_and(|owed| !owed.settled(served, &self.hub));
         let state = if deleting || record.delete.iter().any(|deleted| deleted == name) {
             StoreState::Deleting
         } else if spec.is_none() && record.format != crate::enroll::ENROLLMENT_FORMAT {
@@ -569,6 +573,10 @@ impl Stores {
                 Some(Life::Rebuilding) => StoreState::Rebuilding,
                 Some(Life::Deleting) => StoreState::Deleting,
                 Some(Life::Failed(_)) => StoreState::Failed,
+                // A store a reload owes an inventory stays live while it reads
+                // what the reload added: its `canonical_ready` says the reading
+                // is under way.
+                Some(Life::Serving) if owes => StoreState::Live,
                 Some(Life::Serving) => match served.and_then(|served| served.health.as_ref()) {
                     Some(health)
                         if health.snapshot(&self.hub, now_ms()).ingest.phase
@@ -606,12 +614,6 @@ impl Stores {
         let storage = served
             .and_then(|served| served.footprint.as_ref())
             .and_then(|footprint| footprint().storage);
-        // A store the record names that a reload owes an inventory is not
-        // canonical yet: a source it added or widened is still being listed.
-        let owes = spec.is_some()
-            && entry
-                .and_then(|entry| entry.owed.as_ref())
-                .is_some_and(|owed| !owed.settled(served, &self.hub));
         StoreRow {
             name: name.to_string(),
             state,

@@ -944,11 +944,25 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         Ok((schema_version, canonical_ready, artifacts_revision))
     })
     .await;
+    // A store control speaks for the one store too: its row is not canonical
+    // while a reload that added or widened a source waits for that source's
+    // first inventory, as over several stores (`health::across`).
+    let row_ready = match (state.control.clone(), state.stores.all().first()) {
+        (Some(control), Some(store)) => {
+            let name = store.name.clone();
+            tokio::task::spawn_blocking(move || control.list())
+                .await
+                .ok()
+                .and_then(|rows| rows.stores.into_iter().find(|row| row.name == name))
+                .is_none_or(|row| row.canonical_ready)
+        }
+        _ => true,
+    };
     let response = match projection {
         Ok((schema_version, canonical_ready, artifacts_revision)) => StatusResponse {
             protocol_version: PROTOCOL_VERSION,
             schema_version,
-            canonical_ready: canonical_ready && state.projection.is_published(),
+            canonical_ready: canonical_ready && row_ready && state.projection.is_published(),
             search: if schema_version == schema::SCHEMA_VERSION {
                 search_state
             } else {

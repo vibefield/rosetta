@@ -580,9 +580,9 @@ fn a_store_a_reload_widens_is_not_canonical_until_its_inventory_ends() {
 
 /// A reload that adds a source over another root to a live store: the store
 /// is not canonical, on both routes, until that source's inventory under the
-/// new record has finished, and then lists its session. The first reading of
-/// a runtime the store never read is a backfill, as it is at a start, so the
-/// row may say `building` while that reading runs.
+/// new record has finished, and then lists its session. It stays `live`
+/// throughout, though the first reading of a runtime it never read is a
+/// backfill, as it is at a start.
 #[test]
 fn a_source_a_reload_adds_keeps_its_store_not_canonical_until_its_inventory_ends() {
     let home = Home::new();
@@ -629,10 +629,78 @@ fn a_source_a_reload_adds_keeps_its_store_not_canonical_until_its_inventory_ends
         "/api/status did not follow: {seen:?}"
     );
     assert!(
-        seen.iter()
-            .all(|seen| seen.state == "live" || seen.state == "building"),
-        "{seen:?}"
+        seen.iter().all(|seen| seen.state == "live"),
+        "alpha left live: {seen:?}"
     );
+    drop(daemon);
+}
+
+/// The same with a daemon of ONE store: its `/api/status` says what its row
+/// says. While the row is not canonical, neither is the status, and the row
+/// stays `live` though the added root's first reading (300 sessions here)
+/// is a backfill.
+#[test]
+fn a_daemon_of_one_store_says_on_its_status_what_its_row_says_after_a_reload() {
+    use rosetta_bench_corpus::{Agent, CorpusSpec, generate};
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.path().join("roots/b");
+    std::fs::create_dir_all(&b).unwrap();
+    generate(&CorpusSpec::new(Agent::ClaudeCode, 300, 3000, 7), &b).unwrap();
+    home.write_record(
+        json!([{ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] }]),
+    );
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live and canonical", |stores| {
+        live(stores, &["alpha"]) && canonical(stores, "alpha")
+    });
+    let going = Arc::new(AtomicBool::new(true));
+    let watch = std::thread::spawn({
+        let (origin, going) = (daemon.origin.clone(), going.clone());
+        move || {
+            let mut seen = Vec::new();
+            while going.load(Ordering::SeqCst) {
+                // The status first: once it says canonical, the row (read
+                // after) says so too, the mark being settled for good.
+                let (_, status) = request(&origin, "GET", "/api/status", None);
+                let (_, stores) = request(&origin, "GET", "/api/stores", None);
+                if let Some(row) = row(&stores, "alpha") {
+                    seen.push((
+                        row["state"].as_str().unwrap_or_default().to_string(),
+                        row["canonical_ready"] == true,
+                        status["canonical_ready"] == true,
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            seen
+        }
+    });
+    home.write_record(json!([{ "name": "alpha", "sources": [
+        { "kind": "claude-code", "root": a },
+        { "kind": "claude-code", "root": b },
+    ] }]));
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    daemon.wait_for("/api/stores", "alpha live and canonical again", |stores| {
+        live(stores, &["alpha"]) && canonical(stores, "alpha")
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    going.store(false, Ordering::SeqCst);
+    let seen = watch.join().unwrap();
+    assert!(
+        seen.iter().any(|(_, stores, _)| !stores),
+        "the row never said alpha was not canonical: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(_, stores, status)| *stores || !status),
+        "/api/status said canonical while the row did not: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|(state, ..)| state == "live"),
+        "alpha left live: {seen:?}"
+    );
+    assert_eq!(daemon.get("/api/status")["canonical_ready"], true);
     drop(daemon);
 }
 
