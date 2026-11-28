@@ -669,3 +669,76 @@ fn a_child_whose_parents_conversation_is_gone_is_judged_on_what_the_rows_link() 
     assert!(report.excluded_sessions.is_empty());
     assert_eq!(report.sessions_not_found, 0);
 }
+
+/// The same selection read with its root read whole: what a selected pass
+/// must equal.
+fn read_whole(selection: EffectiveSelection) -> EffectiveSelection {
+    EffectiveSelection {
+        root_read_whole: true,
+        ..selection
+    }
+}
+
+/// A subagent's conversation sits in a folder named after the subagent's own
+/// working folder. A child goes where its root goes: under a take-in by
+/// project, a child of a taken-in root whose own folder is left out is read
+/// with its root, as the same filters read whole read it, and is not
+/// reported left out.
+#[test]
+fn a_child_in_a_left_out_folder_of_a_taken_in_root_is_read_with_its_root() {
+    let world = World::new();
+    let root = world.session(CHOSEN, APP);
+    let record = world.subagent_record(APP, CHOSEN, "kid", "/w/app/wt/kid");
+    let kid = world.session_at(
+        "kid",
+        &encoded("/w/app/wt/kid"),
+        "/w/app/wt/kid",
+        Some(CHOSEN),
+    );
+    let selection = taking_in_leaving_out(&[APP], &[], &["/w/app/wt"]);
+    let mut run = Run::new();
+    let (report, files) = run
+        .ingest(&world, &world.options(selection.clone()))
+        .unwrap();
+    let mut whole = Run::new();
+    let (whole_report, _) = whole
+        .ingest(&world, &world.options(read_whole(selection)))
+        .unwrap();
+    let id = world.id("kid");
+    let expected: Vec<String> = root.iter().chain(&kid).cloned().chain([record]).collect();
+    assert_eq!(files_of(&files), set(&expected));
+    assert!(!whole_report.excluded_sessions.contains(&id));
+    assert!(!report.excluded_sessions.contains(&id), "{report:?}");
+    assert!(!whole.message_ids(&id).is_empty());
+    assert_eq!(run.message_ids(&id), whole.message_ids(&id));
+    assert_eq!(run.natives(), whole.natives());
+    assert_eq!(run.identity(&id), whole.identity(&id));
+}
+
+/// The other side: a root whose folder is left out keeps its child out, even
+/// where the child's own folder is taken in. Nothing of the child is opened.
+#[test]
+fn a_child_in_a_taken_in_folder_of_a_left_out_root_is_never_opened() {
+    let world = World::new();
+    let root = world.session(CHOSEN, "/w/app/wt");
+    let record = world.subagent_record("/w/app/wt", CHOSEN, "kid", "/w/app/kid");
+    let kid = world.session_at("kid", &encoded("/w/app/kid"), "/w/app/kid", Some(CHOSEN));
+    let locked_list = locked_paths(&[&root, &kid]);
+    let locked = Locked::new(
+        &world.root,
+        &locked_list.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    a_whole_read_fails(&world, &locked);
+    let selection = taking_in_leaving_out(&[APP], &[], &["/w/app/wt"]);
+    let mut run = Run::new();
+    let (report, files) = run.ingest(&world, &world.options(selection)).unwrap();
+    drop(locked);
+    assert!(
+        files_of(&files).is_disjoint(&set(&locked_list)),
+        "{files:?}"
+    );
+    assert!(!files_of(&files).contains(&record));
+    assert!(run.natives().is_empty(), "{:?}", run.natives());
+    assert!(!run.ledger_text().contains("kid"));
+    assert!(report.excluded_sessions.contains(&world.id(CHOSEN)));
+}

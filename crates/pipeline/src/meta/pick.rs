@@ -204,11 +204,24 @@ impl PickNames {
         if name.confirm && !self.db.confirmed.contains(&name.owner) {
             return false;
         }
+        // A child is judged on its root, as Select judges it: an agent that
+        // names a child's own files by the child's working folder would
+        // otherwise read less of a taken-in root's child than the same
+        // filters read whole, or open a left-out root's child.
+        if self.is_linked(&name.owner) {
+            return self.root_is_picked(&name.owner);
+        }
         match self.place(adapter, relative_path) {
             Place::LeftOut => false,
             Place::TakenIn => !self.left_out.contains(&name.owner),
             Place::Elsewhere => self.root_is_picked(&name.owner),
         }
+    }
+
+    /// Whether the names link `owner` to a root session: some name puts it
+    /// under another session, and no two names disagree about which.
+    fn is_linked(&self, owner: &str) -> bool {
+        matches!(self.roots.get(owner), Some(Some(_)))
     }
 
     /// Whether the root of `owner`'s tree, as the names teach it, was picked:
@@ -346,6 +359,12 @@ pub(super) fn pick(
                             let Some(name) = name else {
                                 continue;
                             };
+                            // A path of a child the names link to its root
+                            // goes where that root goes, whatever folder the
+                            // child's own name gives.
+                            if names.is_linked(&name.owner) {
+                                continue;
+                            }
                             match names.place(adapter, &file.relative_path) {
                                 Place::LeftOut => {
                                     names.left_out.insert(name.owner.clone());
