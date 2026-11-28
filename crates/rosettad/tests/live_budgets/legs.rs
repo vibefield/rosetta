@@ -34,7 +34,7 @@ use rosetta_bench_corpus::claude_code::{add_subagents, append_assistant_line};
 use rosetta_core::ids;
 use serde_json::Value;
 
-use super::account::{self, Aim};
+use super::account::{self, Aim, FileMark};
 use super::budgets::{
     ADDED_ROOT_LISTED, APPEND_READABLE_P99, BudgetRecord, RESTART_APPEND_READABLE,
     RESTART_KNOWN_SESSION_READABLE, Recorder, STOP_HONOURED, StopRecord, WarmStartRecord,
@@ -633,19 +633,29 @@ impl Run<'_> {
         // How long the read that found each append took: the part of each
         // sample that is the timeline read itself.
         let mut reads = Vec::with_capacity(self.leg.appends);
+        // The projection file as each write finds it (and once more after
+        // the last append) and as the read that found the append leaves it.
+        // Only a checkpoint of the log writes the file, so these say whether
+        // one ran inside an append's timed window, or after its row was
+        // readable and before the next write.
+        let mut marks_before = Vec::with_capacity(self.leg.appends + 1);
+        let mut marks_found = Vec::with_capacity(self.leg.appends);
         for n in 0..self.leg.appends {
             let target = &targets[n % targets.len()];
             let (events, polls) = self.counters(daemon, &runtime);
             polls_before.push(polls);
             let token = self.token("append");
             let started = Instant::now();
+            marks_before.push(FileMark::of(&self.home.db));
             let wrote = self.append(target, &token);
             match self.readable(daemon, target, &token) {
                 Some(found) => {
+                    marks_found.push(FileMark::of(&self.home.db));
                     samples.push(found.at.saturating_duration_since(wrote).as_secs_f64() * 1_000.0);
                     reads.push(found.read_ms);
                 }
                 None => {
+                    marks_found.push(FileMark::of(&self.home.db));
                     self.miss_or_break(
                         daemon,
                         &format!("append {n} to {} was never readable", target.native),
@@ -679,7 +689,11 @@ impl Run<'_> {
             );
         }
         polls_before.push(self.counters(daemon, &runtime).1);
+        marks_before.push(FileMark::of(&self.home.db));
         self.append_note(&samples, &polls_before, targets);
+        for line in written_lines(self.leg.name, &samples, &marks_before, &marks_found) {
+            eprintln!("{line}");
+        }
         if !reads.is_empty() {
             eprintln!(
                 "# {}: the read that found each append took p50 {:.1}, p90 {:.1}, max {:.1} ms",
@@ -930,6 +944,103 @@ impl Run<'_> {
     }
 }
 
+/// Which appends wrote the projection file, a checkpoint of its log:
+/// inside the timed window (between the write and the read that found
+/// the row), or after it (before the next write). Each append over the
+/// limit is said either way, with the log's length before and after it.
+fn written_lines(
+    leg: &str,
+    samples: &[f64],
+    before: &[FileMark],
+    found: &[FileMark],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let inside = |n: usize| found[n].file_written_since(&before[n]);
+    let after = |n: usize| before[n + 1].file_written_since(&found[n]);
+    let list = |hit: &dyn Fn(usize) -> bool| -> Vec<String> {
+        (0..samples.len())
+            .filter(|n| hit(*n))
+            .map(|n| format!("#{n} {:.1} ms", samples[n]))
+            .collect()
+    };
+    let spread = |values: Vec<f64>| {
+        if values.is_empty() {
+            "none".to_owned()
+        } else {
+            format!(
+                "p50 {:.1}, max {:.1} ms",
+                nearest_rank(&values, 50),
+                nearest_rank(&values, 100)
+            )
+        }
+    };
+    let within = list(&inside);
+    let later = list(&after);
+    lines.push(format!(
+        "# {leg}: {} append(s) wrote the projection file (a checkpoint of its log) between \
+         the write and the read that found the row{}; {} more after that read, before the \
+         next write{}; the appends that wrote it {}, the others {}",
+        within.len(),
+        if within.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", within.join(", "))
+        },
+        later.len(),
+        if later.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", later.join(", "))
+        },
+        spread(
+            (0..samples.len())
+                .filter(|n| inside(*n))
+                .map(|n| samples[n])
+                .collect()
+        ),
+        spread(
+            (0..samples.len())
+                .filter(|n| !inside(*n))
+                .map(|n| samples[n])
+                .collect()
+        ),
+    ));
+    let limit = APPEND_READABLE_P99.limit_ms as f64;
+    let mib = |len: Option<u64>| {
+        len.map_or("none".to_owned(), |len| {
+            format!("{:.1} MiB", len as f64 / 1_048_576.0)
+        })
+    };
+    let slow: Vec<String> = (0..samples.len())
+        .filter(|n| samples[*n] > limit)
+        .map(|n| {
+            format!(
+                "#{n} {:.1} ms ({}{}, its log {} before, {} when found)",
+                samples[n],
+                if inside(n) {
+                    "the file was written"
+                } else {
+                    "the file was not written"
+                },
+                if after(n) {
+                    "; written after it was found"
+                } else {
+                    ""
+                },
+                mib(before[n].log),
+                mib(found[n].log)
+            )
+        })
+        .collect();
+    if !slow.is_empty() {
+        lines.push(format!(
+            "# {leg}: the appends over {limit} ms and the projection file: {}",
+            slow.join("; ")
+        ));
+    }
+    lines
+}
+
 /// The status's live runtime rows.
 fn runtime_rows(status: &Value) -> Vec<Value> {
     status["daemon"]["runtimes"]
@@ -971,6 +1082,52 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_slow_append_says_whether_the_projection_file_was_written() {
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+        let mark = |len: u64, secs: u64, log: u64| FileMark {
+            file: Some((len, at(secs))),
+            log: Some(log),
+        };
+        // #0 fast, nothing written; #1 slow, written inside; #2 slow, not
+        // written inside but after it was found.
+        let samples = [40.0, 190.6, 138.2];
+        let before = [
+            mark(10, 1, 4 << 20),
+            mark(10, 1, 4 << 20),
+            mark(12, 2, 4 << 20),
+            mark(14, 3, 4 << 20),
+        ];
+        let found = [
+            mark(10, 1, 4 << 20),
+            mark(12, 2, 4 << 20),
+            mark(12, 2, 4 << 20),
+        ];
+        let lines = written_lines("l", &samples, &before, &found);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "# l: 1 append(s) wrote the projection file (a checkpoint of its log) between the \
+                 write and the read that found the row: #1 190.6 ms; 1 more after that read, \
+                 before the next write: #2 138.2 ms;"
+            ),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("#1 190.6 ms (the file was written, its log 4.0 MiB before")
+                && lines[1]
+                    .contains("#2 138.2 ms (the file was not written; written after it was found"),
+            "{}",
+            lines[1]
+        );
+        // Nothing slow: no second line.
+        assert_eq!(
+            written_lines("l", &[40.0], &before[..2], &found[..1]).len(),
+            1
+        );
+    }
 
     #[test]
     fn a_runtime_row_is_keyed_by_store_and_runtime() {

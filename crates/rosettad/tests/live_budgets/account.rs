@@ -19,7 +19,8 @@
 //! whose commit carried a checkpoint of the log, and the note says those
 //! apart.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use rosetta_adapter_claude_code::ClaudeCodeAdapter;
@@ -138,7 +139,7 @@ pub fn appends(
         let started = Instant::now();
         let before = instrument.snapshot();
         let events_before = runner.report().events;
-        let file_before = written_at(&home.db);
+        let file_before = FileMark::of(&home.db);
         append_assistant_line(aim.path, &token).map_err(|error| error.to_string())?;
         let wrote = Instant::now();
         loop {
@@ -157,7 +158,7 @@ pub fn appends(
         }
         let wall = wrote.elapsed();
         let delta = instrument.snapshot().delta_since(&before);
-        let checkpointed = written_at(&home.db) != file_before;
+        let checkpointed = FileMark::of(&home.db).file_written_since(&file_before);
         accounts.push(Account::of(
             &delta,
             wall,
@@ -172,10 +173,38 @@ pub fn appends(
     Ok(accounts)
 }
 
-/// When, and to what length, the projection file was last written.
-fn written_at(db: &Path) -> Option<(u64, SystemTime)> {
-    let meta = std::fs::metadata(db).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+/// The projection file as one moment finds it: when and to what length the
+/// file itself was last written, and its write-ahead log's length. In WAL
+/// mode only a checkpoint writes the file, so two marks that differ in it
+/// have a checkpoint between them. The log's length is its high-water mark,
+/// not the frames left to fold: SQLite starts the log over without
+/// shortening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMark {
+    pub file: Option<(u64, SystemTime)>,
+    pub log: Option<u64>,
+}
+
+impl FileMark {
+    pub fn of(db: &Path) -> Self {
+        let file = std::fs::metadata(db)
+            .ok()
+            .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+        let log = std::fs::metadata(log_of(db)).ok().map(|meta| meta.len());
+        Self { file, log }
+    }
+
+    /// The file itself was written between `before` and this mark.
+    pub fn file_written_since(&self, before: &Self) -> bool {
+        self.file != before.file
+    }
+}
+
+/// `<db>-wal`, SQLite's name for a database's write-ahead log.
+fn log_of(db: &Path) -> PathBuf {
+    let mut name = OsString::from(db.as_os_str());
+    name.push("-wal");
+    PathBuf::from(name)
 }
 
 /// The session's newest rows hold `token`.
@@ -292,4 +321,43 @@ fn note(leg: &str, accounts: &[Account], aims: &[Aim<'_>]) {
             format!(": {}", slow.join("; "))
         }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn a_mark_tells_a_write_of_the_file_from_a_write_of_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rosetta.db");
+        assert_eq!(log_of(&db), dir.path().join("rosetta.db-wal"));
+        let none = FileMark::of(&db);
+        assert_eq!(
+            none,
+            FileMark {
+                file: None,
+                log: None
+            }
+        );
+        std::fs::write(&db, b"page").unwrap();
+        let first = FileMark::of(&db);
+        assert!(first.file_written_since(&none));
+        assert_eq!(first.log, None);
+        // The log grows and the file is left alone: no checkpoint.
+        std::fs::write(log_of(&db), b"frames").unwrap();
+        let logged = FileMark::of(&db);
+        assert!(!logged.file_written_since(&first));
+        assert_eq!(logged.log, Some(6));
+        // The file itself is written: a checkpoint.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&db)
+            .unwrap()
+            .write_all(b" folded")
+            .unwrap();
+        assert!(FileMark::of(&db).file_written_since(&logged));
+    }
 }
