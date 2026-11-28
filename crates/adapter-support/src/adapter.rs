@@ -442,6 +442,11 @@ pub trait AgentAdapter: Send + Sync {
     /// place (see [`BoundPlan`]). `None` (the default): this database cannot
     /// be read for chosen sessions alone, so a pass that opens only chosen
     /// sessions does not open it. A pass over the whole root never asks.
+    /// Before it opens a database, such a pass first asks with an EMPTY
+    /// table set, and `None` there means the stream is never read bound: an
+    /// adapter that picks its statements by the tables on disk answers
+    /// `Some` for the empty set too. Only the answer for the database's own
+    /// tables is ever run.
     fn bound_plan(&self, _stream_id: &str, _tables: &BTreeSet<String>) -> Option<BoundPlan> {
         None
     }
