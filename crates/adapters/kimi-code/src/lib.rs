@@ -6,6 +6,7 @@
 
 pub mod adapter;
 mod content;
+mod names;
 pub mod normalize;
 pub mod raw;
 pub mod spec;
