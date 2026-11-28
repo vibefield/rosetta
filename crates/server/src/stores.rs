@@ -189,7 +189,11 @@ impl StoreSet {
     /// The set's generation. A reader that binds it beside a value read from
     /// the stores (the library's revision) reads it FIRST: a change that falls
     /// between the two reads then leaves the older generation bound, which the
-    /// next read refuses, and never the newer one beside an older value.
+    /// next read refuses, and never the newer one beside an older value. A
+    /// writer changes the hub first and this set last (a reorder sets the
+    /// hub's order before the set's); an add is the exception, putting its
+    /// handle here before the hub learns the store, so that a handle exists
+    /// before its partition can own a session.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }

@@ -93,9 +93,9 @@ pub struct AppState {
     /// record names no store serves one, `_home`, over the fields above.
     pub stores: Arc<crate::stores::StoreSet>,
     /// The daemon's answers to the store routes. A daemon sets one whatever
-    /// its record, a daemon of one store included (it lists `_home` and
-    /// refuses a reload and a delete); `None` where no daemon runs (a static
-    /// reader).
+    /// its record: a daemon of stores, one store included, and a daemon of
+    /// format 1 (it lists `_home` and refuses a reload and a delete); `None`
+    /// where no daemon runs (a static reader).
     pub control: Option<Arc<dyn crate::stores::StoreControl>>,
     /// The state serves one store, `_home`, made of its own fields: a builder
     /// that replaces one of them makes the store again, so the routes that
