@@ -688,8 +688,15 @@ fn a_daemon_of_one_store_says_on_its_status_what_its_row_says_after_a_reload() {
         seen.iter().any(|(_, stores, _)| !stores),
         "the row never said alpha was not canonical: {seen:?}"
     );
+    // From the sample after the first whose row is not canonical (the
+    // reload's mark stands by then), the status never says canonical while
+    // the row does not. That first sample may have read the status just
+    // before the reload set its mark, and the row just after.
+    let owed = seen.iter().position(|(_, stores, _)| !stores).unwrap();
     assert!(
-        seen.iter().all(|(_, stores, status)| *stores || !status),
+        seen[owed + 1..]
+            .iter()
+            .all(|(_, stores, status)| *stores || !status),
         "/api/status said canonical while the row did not: {seen:?}"
     );
     assert!(
