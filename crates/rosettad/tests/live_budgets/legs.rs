@@ -863,7 +863,26 @@ impl Run<'_> {
     /// every stop must end the daemon cleanly.
     fn stop(&mut self, daemon: &mut Daemon, at: Option<&'static str>) {
         let phase = daemon.phase();
+        // The projection's write-ahead log as the stop finds it, and after:
+        // the last connection to close folds what it holds into the file.
+        let log = self.home.db.with_extension("db-wal");
+        let log_len = || std::fs::metadata(&log).map(|meta| meta.len()).ok();
+        let before = log_len();
         let stopped: Stopped = daemon.interrupt(self.ceilings.stop);
+        if let Some(at) = at {
+            let mib = |len: Option<u64>| {
+                len.map_or("none".to_owned(), |len| {
+                    format!("{:.1} MiB", len as f64 / 1_048_576.0)
+                })
+            };
+            eprintln!(
+                "# {}: the stop {at} took {:.1} ms; the projection's log was {} before it, {} after",
+                self.leg.name,
+                stopped.exit_ms,
+                mib(before),
+                mib(log_len())
+            );
+        }
         if let Some(at) = at {
             let record = StopRecord::new(
                 self.leg.name,
