@@ -350,3 +350,79 @@ fn a_reload_naming_a_folder_on_another_schema_rebuilds_it_beside_a_running_store
     assert_eq!(natives(&listed), [TOOL_SESSION], "{listed}");
     drop(daemon);
 }
+
+/// The top-level transcripts' native ids of a generated Claude Code root.
+fn generated_ids(root: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    for project in std::fs::read_dir(root.join("projects")).unwrap() {
+        let project = project.unwrap();
+        if !project.file_type().unwrap().is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(project.path()).unwrap() {
+            let file = file.unwrap();
+            let name = file.file_name().into_string().unwrap();
+            if file.file_type().unwrap().is_file()
+                && let Some(stem) = name.strip_suffix(".jsonl")
+            {
+                ids.push(stem.to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids
+}
+
+/// A reload answers by its own wait, whatever its engine has still to read: a
+/// store that takes one session of a large root by id, whose engine runs live,
+/// is handed a record naming every session of that root with `wait_ms=0`. The
+/// answer comes at once (each id listed or pending, none absent); the engine
+/// goes on reading, and the store then lists every session and reads canonical.
+#[test]
+fn a_reload_with_no_wait_answers_at_once_while_its_store_reads_what_it_names() {
+    use rosetta_bench_corpus::{Agent, CorpusSpec, generate};
+    let home = Home::new();
+    let big = home.path().join("roots/big");
+    std::fs::create_dir_all(&big).unwrap();
+    generate(&CorpusSpec::new(Agent::ClaudeCode, 800, 40_000, 11), &big).unwrap();
+    let ids = generated_ids(&big);
+    let take = |ids: &[String]| {
+        json!([{ "name": "alpha", "sources": [
+            { "kind": "claude-code", "root": big, "include": { "sessions": ids } },
+        ] }])
+    };
+    home.write_record(take(&ids[..1]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live and canonical", |stores| {
+        live_and_canonical(stores, "alpha")
+    });
+    daemon.wait_for("/api/status", "the engine reads live", |status| {
+        status["daemon"]["ingest"]["phase"] == "live"
+            && !status["daemon"]["ingest"]["metadata_ready_at"].is_null()
+    });
+
+    home.write_record(take(&ids));
+    let asked = Instant::now();
+    let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=0", &json!({}));
+    let took = asked.elapsed();
+    assert_eq!(status, 200, "{answer}");
+    eprintln!("the reload answered in {} ms", took.as_millis());
+    assert!(
+        took < Duration::from_secs(2),
+        "a reload with wait_ms=0 answered after {} ms",
+        took.as_millis()
+    );
+    let selected = answer["selected"].as_array().unwrap();
+    assert_eq!(selected.len(), ids.len() - 1, "{answer}");
+    assert!(
+        selected
+            .iter()
+            .all(|row| row["state"] == "listed" || row["state"] == "pending"),
+        "{answer}"
+    );
+    let stores = daemon.wait_for("/api/stores", "alpha lists every session", |stores| {
+        live_and_canonical(stores, "alpha") && row(stores, "alpha")["sessions"] == ids.len()
+    });
+    assert_eq!(row(&stores, "alpha")["error"], serde_json::Value::Null, "{stores}");
+    drop(daemon);
+}

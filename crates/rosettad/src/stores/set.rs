@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -82,6 +82,12 @@ struct Entry {
     /// A reload added a source to the store or widened what one takes in, and
     /// no engine started after that reload has finished its inventory yet.
     owed: Option<Owed>,
+    /// A new selection the running engine took and has not answered yet: it
+    /// is still reading what the selection admits.
+    reselecting: Option<Pending>,
+    /// The running engine could not take a new selection in: the next reload
+    /// starts it again.
+    restart: bool,
 }
 
 impl Entry {
@@ -93,8 +99,54 @@ impl Entry {
             engine: false,
             bidden: false,
             owed: None,
+            reselecting: None,
+            restart: false,
         }
     }
+
+    /// The answer of the selection the engine was reading, once it has come:
+    /// read whole, it settles every inventory owed before it was asked; an
+    /// engine that could not take it in is started again by the next reload.
+    fn poll_reselect(&mut self, name: &str) {
+        let Some(pending) = &self.reselecting else {
+            return;
+        };
+        match pending.answer.try_recv() {
+            Ok(Ok(_)) => {
+                if self.owed.as_ref().is_some_and(|owed| owed.at < pending.at) {
+                    self.owed = None;
+                }
+                self.reselecting = None;
+            }
+            Ok(Err(error)) => {
+                eprintln!(
+                    "store {name:?}: its engine could not take the new selection in ({error}); the next reload starts it again"
+                );
+                self.reselecting = None;
+                self.restart = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            // The engine ended first: the engine after it reads under the
+            // record, and an owed inventory settles on it.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.reselecting = None,
+        }
+    }
+}
+
+/// A new selection's answer still to come, and when it was asked (in the
+/// order of [`Stores::asks`]).
+struct Pending {
+    at: u64,
+    answer: std::sync::mpsc::Receiver<crate::stores::reselect::Answer>,
+}
+
+/// What a running engine made of a new selection by the reload's deadline.
+pub(crate) enum Reselected {
+    /// Each runner's answer: what it found and admitted.
+    Answered(Vec<(String, rosetta_pipeline::live::Reselect)>),
+    /// The engine took the selection and still reads what it admits; it
+    /// answers later, and an inventory owed before the ask settles then.
+    Reading,
 }
 
 /// An inventory a reload owes a store: until an engine that started after the
@@ -103,6 +155,8 @@ impl Entry {
 /// settles it: that engine read under the record before.
 struct Owed {
     before: Option<Arc<DaemonHealth>>,
+    /// When it was owed, in the order of [`Stores::asks`].
+    at: u64,
 }
 
 impl Owed {
@@ -216,6 +270,9 @@ pub(crate) struct Stores {
     /// as its sources. `None` for a record of stores, whose rows list the
     /// record's sources.
     reading: Option<Arc<Reading>>,
+    /// Orders the inventories owed and the selections asked, so an answer
+    /// settles only what was owed before it was asked.
+    asks: AtomicU64,
 }
 
 impl Stores {
@@ -259,6 +316,7 @@ impl Stores {
             enrollment: Mutex::new(()),
             stopping: AtomicBool::new(false),
             reading: None,
+            asks: AtomicU64::new(0),
         }
     }
 
@@ -338,7 +396,9 @@ impl Stores {
     }
 
     /// Whether `name`'s engine runs and reads live: it serves, it handed how
-    /// it is stopped and reselected, and its ingest is past its first reading.
+    /// it is stopped and reselected, its ingest is past its first reading and
+    /// its inventory is done (a warm engine says live before its inventory,
+    /// and takes a new selection only in its live loop, after it).
     pub(crate) fn engine_live(&self, name: &str) -> bool {
         lock(&self.entries).get(name).is_some_and(|entry| {
             entry.engine
@@ -352,9 +412,26 @@ impl Stores {
                     .as_ref()
                     .and_then(|served| served.health.as_ref())
                     .is_some_and(|health| {
-                        health.snapshot(&self.hub, now_ms()).ingest.phase == IngestPhase::Live
+                        let ingest = health.snapshot(&self.hub, now_ms()).ingest;
+                        ingest.phase == IngestPhase::Live && ingest.metadata_ready_at.is_some()
                     })
         })
+    }
+
+    /// Whether `name`'s engine could not take a new selection in, so the
+    /// next reload starts it again.
+    pub(crate) fn restart_due(&self, name: &str) -> bool {
+        lock(&self.entries)
+            .get(name)
+            .is_some_and(|entry| entry.restart)
+    }
+
+    /// Take in the answers of new selections that engines read past a
+    /// reload's wait.
+    pub(crate) fn poll_reselects(&self) {
+        for (name, entry) in lock(&self.entries).iter_mut() {
+            entry.poll_reselect(name);
+        }
     }
 
     /// Whether `name`'s engine runs (it may still be starting).
@@ -390,27 +467,69 @@ impl Stores {
         }
     }
 
-    /// Hand `name`'s running engine `selections` and wait, at most `wait`,
-    /// for what each of its runners found. An engine that does not answer in
-    /// time, or that ended, is an error: the caller starts it again.
+    /// Hand `name`'s running engine `selections`, and wait for what each of
+    /// its runners found until `deadline` (the reload's own wait). An engine
+    /// that has taken the ask by then and still reads what it admits answers
+    /// later: [`Reselected::Reading`], and the answer settles the store's
+    /// owed inventory when it comes. An engine that does not take the ask out
+    /// of its inbox within `take` (and is not still reading an earlier one),
+    /// that ended, or whose answer is an error, is an error: the caller starts
+    /// it again.
     pub(crate) fn reselect_engine(
         &self,
         name: &str,
         selections: rosetta_pipeline::Selections,
-        wait: Duration,
-    ) -> crate::stores::reselect::Answer {
-        let inbox = lock(&self.entries)
-            .get(name)
-            .and_then(|entry| entry.running.as_ref())
-            .and_then(|running| running.reselect.clone())
-            .ok_or_else(|| format!("store {name:?}: its engine does not run live"))?;
+        deadline: Instant,
+        take: Duration,
+    ) -> Result<Reselected, String> {
+        let (inbox, earlier) = {
+            let mut entries = lock(&self.entries);
+            let entry = entries
+                .get_mut(name)
+                .ok_or_else(|| format!("store {name:?}: its engine does not run live"))?;
+            entry.poll_reselect(name);
+            let inbox = entry
+                .running
+                .as_ref()
+                .and_then(|running| running.reselect.clone())
+                .ok_or_else(|| format!("store {name:?}: its engine does not run live"))?;
+            (inbox, entry.reselecting.is_some())
+        };
+        let taken = Arc::new(AtomicBool::new(false));
         let (reply, answer) = std::sync::mpsc::channel();
+        let at = self.asks.fetch_add(1, Ordering::SeqCst);
         inbox
-            .send(crate::stores::reselect::ReselectRequest { selections, reply })
+            .send(crate::stores::reselect::ReselectRequest {
+                selections,
+                reply,
+                taken: taken.clone(),
+            })
             .map_err(|_| format!("store {name:?}: its engine ended"))?;
-        answer.recv_timeout(wait).map_err(|_| {
-            format!("store {name:?}: its engine did not take the new selection in time")
-        })?
+        let asked = Instant::now();
+        loop {
+            match answer.recv_timeout(Duration::from_millis(20)) {
+                Ok(found) => return found.map(Reselected::Answered),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(format!("store {name:?}: its engine ended"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let now = Instant::now();
+            // Taken, or behind an earlier selection the engine still reads:
+            // the engine is at work on it.
+            if now >= deadline && (earlier || taken.load(Ordering::SeqCst)) {
+                if let Some(entry) = lock(&self.entries).get_mut(name) {
+                    entry.reselecting = Some(Pending { at, answer });
+                }
+                return Ok(Reselected::Reading);
+            }
+            if !earlier && !taken.load(Ordering::SeqCst) && now.duration_since(asked) >= take {
+                return Err(format!(
+                    "store {name:?}: its engine did not take the new selection in within {} s",
+                    take.as_secs()
+                ));
+            }
+        }
     }
 
     /// The inventory a reload owed `name` is done: its engine read what the
@@ -465,7 +584,8 @@ impl Stores {
             .served
             .as_ref()
             .and_then(|served| served.health.clone());
-        entry.owed = Some(Owed { before });
+        let at = self.asks.fetch_add(1, Ordering::SeqCst);
+        entry.owed = Some(Owed { before, at });
     }
 
     /// The record the daemon runs from now on.
@@ -495,6 +615,9 @@ impl Stores {
         entry.engine = true;
         entry.running = None;
         entry.bidden = false;
+        // A selection the engine before was reading is that engine's.
+        entry.reselecting = None;
+        entry.restart = false;
     }
 
     /// How to stop `name`'s engine, as the daemon learnt it. A store being
@@ -763,8 +886,10 @@ impl StoreControl for Stores {
         let record = lock(&self.record);
         let mut entries = lock(&self.entries);
         // An inventory a reload owed, once finished, is forgotten: a later
-        // start of the engine for another reason owes none.
-        for entry in entries.values_mut() {
+        // start of the engine for another reason owes none. A selection an
+        // engine read past its reload's wait settles it when its answer comes.
+        for (name, entry) in entries.iter_mut() {
+            entry.poll_reselect(name);
             if entry
                 .owed
                 .as_ref()

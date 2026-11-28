@@ -8,7 +8,8 @@
 //! after and each of whose runtimes is read by chosen sessions before and
 //! after ([`reselectable`]); any other change starts the engine again.
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use rosetta_pipeline::live::Reselect;
 use rosetta_pipeline::{EffectiveSelection, Instrument, LiveRunner, Selections};
@@ -27,14 +28,20 @@ pub(crate) type Answer = Result<Vec<(String, Reselect)>, String>;
 pub(crate) struct ReselectRequest {
     pub(crate) selections: Selections,
     pub(crate) reply: mpsc::Sender<Answer>,
+    /// Raised when the engine takes the ask out of its inbox, before it reads
+    /// what the new selection admits: the reload then answers by its own wait
+    /// and leaves the answer to come later.
+    pub(crate) taken: Arc<AtomicBool>,
 }
 
 /// Where an engine takes the reload's asks.
 pub(crate) type Inbox = mpsc::Receiver<ReselectRequest>;
 
-/// The next ask waiting in `inbox`, if any.
+/// The next ask waiting in `inbox`, if any, marked taken.
 pub(crate) fn take(inbox: Option<&Inbox>) -> Option<ReselectRequest> {
-    inbox.and_then(|inbox| inbox.try_recv().ok())
+    let request = inbox.and_then(|inbox| inbox.try_recv().ok())?;
+    request.taken.store(true, Ordering::SeqCst);
+    Some(request)
 }
 
 /// Answer `request`, each runner of `runners` in turn. What a runner admits

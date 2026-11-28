@@ -10,9 +10,15 @@
 //! 1. a store the record adds starts (its engine starts on the daemon's own
 //!    scope and joins the served set once it hands its parts);
 //! 2. a store whose sources or selection changed (its own, or what an earlier
-//!    store now takes before it) starts again under the new record: its engine
-//!    stops, then starts warm, so it admits what is newly selected and reads
-//!    again nothing it holds. Its old handle answers every read meanwhile.
+//!    store now takes before it) reads under the new record. When its sources
+//!    stay but for their filters, every runtime of it is read by chosen
+//!    sessions before and after, and its engine reads live past its inventory
+//!    (`reselect`), the running engine takes the new selection in its live
+//!    loop: the reload waits for its answer until its own deadline, and an
+//!    engine still reading what it admits then answers later. Any other
+//!    changed store starts again: its engine stops, then starts warm, so it
+//!    admits what is newly selected and reads again nothing it holds; its old
+//!    handle answers every read meanwhile.
 //!    One that now takes in more (a source over another runtime, or a source
 //!    that selects more) reads `canonical_ready` false from the reload until
 //!    the engine started under the new record has finished its inventory; one
@@ -59,7 +65,7 @@ use rosetta_store::Store;
 use crate::enroll::ENROLLMENT_FORMAT_2;
 use crate::stores::Record;
 use crate::stores::paths::StorePaths;
-use crate::stores::set::{STOPPING, Served, Stores};
+use crate::stores::set::{Reselected, STOPPING, Served, Stores};
 
 /// How long a reload waits for one store's engine to stop, or to join.
 const ENGINE_WAIT: Duration = Duration::from_secs(60);
@@ -110,6 +116,9 @@ fn apply_locked(
     }
     let new = Arc::new(new);
     let internal = ControlError::Internal;
+    // What engines answered since: a selection read past an earlier reload's
+    // wait settles what was owed, or marks its engine to be started again.
+    stores.poll_reselects();
 
     // 0. A move an earlier reload made whose gaining store lists the session
     // by now is purged from the store that lost it, under the record that
@@ -128,8 +137,10 @@ fn apply_locked(
             Some(before) if changed(&old, before, &new, store) => StoreChange::Updated,
             Some(_) => StoreChange::Unchanged,
         };
+        // An engine that could not take an earlier reload's selection in
+        // starts again too.
         let idle = change == StoreChange::Unchanged
-            && !stores.engine_running(&store.name)
+            && (!stores.engine_running(&store.name) || stores.restart_due(&store.name))
             && !stores.failed(&store.name)
             && !stores.is_deleting(&store.name);
         if change != StoreChange::Unchanged || idle {
@@ -158,7 +169,10 @@ fn apply_locked(
             if widens(&old, &new, name) {
                 stores.owe_inventory(name);
             }
-            if crate::stores::reselect::reselectable(&old, &new, name) && stores.engine_live(name) {
+            if crate::stores::reselect::reselectable(&old, &new, name)
+                && stores.engine_live(name)
+                && !stores.restart_due(name)
+            {
                 reselected.push(name.clone());
                 continue;
             }
@@ -182,8 +196,8 @@ fn apply_locked(
     stores.replace_record(running);
     let mut absent = BTreeSet::new();
     for name in &reselected {
-        match stores.reselect_engine(name, new.selections(name), ENGINE_WAIT) {
-            Ok(found) => {
+        match stores.reselect_engine(name, new.selections(name), deadline, ENGINE_WAIT) {
+            Ok(Reselected::Answered(found)) => {
                 for (_, runner) in found {
                     absent.extend(
                         runner
@@ -194,6 +208,10 @@ fn apply_locked(
                 }
                 stores.settle_owed(name);
             }
+            // The engine took the selection and reads on past the wait: the
+            // reload answers by its wait (each id as its store holds it now),
+            // and what the store owes settles on the engine's own answer.
+            Ok(Reselected::Reading) => {}
             // An engine that could not take it in starts again under the new
             // record, as any other changed store does.
             Err(error) => {
@@ -213,10 +231,12 @@ fn apply_locked(
     // 3. Every newly named session, listed by the store that names it, or
     // found absent by it.
     let named = newly_named(&old, &new);
+    let mut listed: BTreeSet<(String, String)> = BTreeSet::new();
     loop {
+        listed.extend(listed_of(&db, &named, &listed));
         if named.iter().all(|(store, source, id)| {
             absent.contains(&(store.clone(), source.native.clone()))
-                || holds_listed(&StorePaths::of(&db, store).db, id)
+                || listed.contains(&(store.clone(), id.clone()))
         }) {
             break;
         }
@@ -280,10 +300,11 @@ fn apply_locked(
         set.set_order(&order);
     }
 
+    listed.extend(listed_of(&db, &named, &listed));
     let selected = named
         .into_iter()
         .map(|(store, source, id)| {
-            let state = if holds_listed(&StorePaths::of(&db, &store).db, &id) {
+            let state = if listed.contains(&(store.clone(), id.clone())) {
                 SelectionState::Listed
             } else if absent.contains(&(store.clone(), source.native.clone()))
                 && !held_anywhere(stores, &db, &id)
@@ -531,17 +552,38 @@ fn held_anywhere(stores: &Stores, db: &Path, id: &str) -> bool {
     })
 }
 
-/// Whether the projection at `db` holds session `id` listed and published:
-/// its row is there and past pending.
-fn holds_listed(db: &Path, id: &str) -> bool {
-    read_only(db).is_ok_and(|conn| {
-        conn.query_row(
+/// Of the sessions `named` names that `known` does not hold yet, the
+/// `(store, session id)` pairs whose store's projection holds them listed and
+/// published (the row is there and past pending): one read connection per
+/// store.
+fn listed_of(
+    db: &Path,
+    named: &[(String, Named, String)],
+    known: &BTreeSet<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut by_store: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (store, _, id) in named {
+        if !known.contains(&(store.clone(), id.clone())) {
+            by_store.entry(store).or_default().push(id);
+        }
+    }
+    let mut found = Vec::new();
+    for (store, ids) in by_store {
+        let Ok(conn) = read_only(&StorePaths::of(db, store).db) else {
+            continue;
+        };
+        let Ok(mut query) = conn.prepare_cached(
             "SELECT 1 FROM session WHERE id = ?1 AND stream_state <> 'pending'",
-            [id],
-            |_| Ok(()),
-        )
-        .is_ok()
-    })
+        ) else {
+            continue;
+        };
+        for id in ids {
+            if query.exists([id]).unwrap_or(false) {
+                found.push((store.to_string(), id.to_string()));
+            }
+        }
+    }
+    found
 }
 
 /// Purge `ids` from store `name`'s projection (its engine is stopped, so its
