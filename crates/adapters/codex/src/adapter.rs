@@ -103,7 +103,14 @@ impl AgentAdapter for CodexAdapter {
         // renditions made after import (2026-11-01): legacy bundle refs stay
         // valid, so re-streaming every source is not worth it; a rebuild
         // converts them (docs/ARCHITECTURE.md).
-        22
+        // 23: rows are grouped by the turn Codex names (`task_started`,
+        // `turn_context`): a prompt `human_turn`, every other row the turn's
+        // `agent_cycle`; `task_complete` ends the turn finished and
+        // `turn_aborted` stopped, as a `turn_ended` row (crate::turns).
+        // Bumped, though it re-streams every source once: a turn read derives
+        // "cut off" from a LATER turn's end, so an appended rollout whose
+        // older turns were normalized without ends would read them wrongly.
+        23
     }
 
     fn html_artifact_hints(
