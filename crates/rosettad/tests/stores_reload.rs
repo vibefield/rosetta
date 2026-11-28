@@ -1114,6 +1114,74 @@ fn a_session_given_back_to_its_store_when_the_store_it_moved_to_is_cleared_stays
     drop(daemon);
 }
 
+/// Once the LAST store is deleted the daemon answers as one of no store:
+/// search is ready and finds nothing, the library is empty, a session of the
+/// deleted store answers 404, and the status carries no block of the deleted
+/// store's engine, on this build's schema.
+#[test]
+fn the_last_store_deleted_answers_as_a_daemon_of_no_store() {
+    let home = Home::new();
+    let root = home.root("a", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live and canonical", |stores| {
+        live_and_canonical(stores, "alpha")
+    });
+    let tool = listed_id(&daemon, TOOL_SESSION);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, body) = request(&daemon.origin, "GET", "/api/search?q=echo", None);
+        if status == 200 && body["hits"].as_array().is_some_and(|hits| !hits.is_empty()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no hit before the delete: {status} {body}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let before = status_once_canonical(&daemon);
+    assert_eq!(before["canonical_ready"], true, "{before}");
+
+    home.write_record_deleting(json!([]), &["alpha"]);
+    let (status, answer) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(change(&answer, "alpha"), "deleted", "{answer}");
+    let stores = daemon.get("/api/stores");
+    assert!(row(&stores, "alpha").is_none(), "{stores}");
+
+    let (status, search) = request(&daemon.origin, "GET", "/api/search?q=echo", None);
+    assert_eq!(status, 200, "{search}");
+    assert_eq!(search["hits"].as_array().map(Vec::len), Some(0), "{search}");
+    let (status, library) = request(&daemon.origin, "GET", "/api/artifacts", None);
+    assert_eq!(status, 200, "{library}");
+    assert_eq!(
+        library["entries"].as_array().map(Vec::len),
+        Some(0),
+        "{library}"
+    );
+    assert!(before["daemon"].is_object(), "{before}");
+    for path in [
+        format!("/api/sessions/{tool}/timeline"),
+        format!("/api/sessions/{tool}/turns"),
+    ] {
+        assert_eq!(status_of(&daemon.origin, &path), 404, "{path}");
+    }
+    let (status, after) = request(&daemon.origin, "GET", "/api/status", None);
+    assert_eq!(status, 200, "{after}");
+    assert!(
+        after["daemon"].is_null(),
+        "the deleted engine's block: {after}"
+    );
+    assert_eq!(after["schema_version"], before["schema_version"], "{after}");
+    assert_eq!(after["canonical_ready"], true, "{after}");
+    assert_ne!(after["search"]["readiness"], "failed", "{after}");
+    assert!(daemon.session_ids().is_empty());
+    drop(daemon);
+}
+
 fn live_and_canonical(stores: &serde_json::Value, name: &str) -> bool {
     row(stores, name).is_some_and(|row| row["state"] == "live" && row["canonical_ready"] == true)
 }

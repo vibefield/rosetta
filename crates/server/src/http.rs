@@ -160,10 +160,14 @@ impl AppState {
 
     /// The state of a daemon that serves several stores: `stores` in record
     /// order, the daemon's `control` of them, its home `db` path and the
-    /// search merged over every store. Until every route resolves a store of
-    /// its own, the single-store fields (`projection`, `raw_commands`,
-    /// `health`, `boost`, the renditions) are the first store's in record
-    /// order, and a file reader over `db` when the set is empty.
+    /// search merged over every store. With no control, the single-store
+    /// fields (`projection`, `raw_commands`, `health`, `boost`, the
+    /// renditions) are the first store's in record order, and a file reader
+    /// over `db` when the set is empty. Under a control they are always the
+    /// latter: every read resolves its store from the set as it is now
+    /// (`current`, `stores::for_session`), so the state keeps nothing of a
+    /// store a reload or a delete takes out (a stopped first build's memory
+    /// generation among it).
     pub fn with_stores(
         hub: Arc<Hub>,
         stores: Arc<crate::stores::StoreSet>,
@@ -171,7 +175,10 @@ impl AppState {
         db: PathBuf,
         search: Arc<dyn SearchBackend>,
     ) -> Self {
-        let first = stores.all().into_iter().next();
+        let first = match control {
+            Some(_) => None,
+            None => stores.all().into_iter().next(),
+        };
         let (projection, images) = match &first {
             Some(store) => (store.projection.clone(), store.images.clone()),
             None => (
@@ -247,16 +254,40 @@ impl AppState {
     /// ONE store answers from that store as the set holds it at this moment:
     /// a reload or a delete may have replaced or removed the store the state
     /// was built with (a restarted engine's handle, the next generation of a
-    /// cleared store, the store left when the first is deleted). Any other
-    /// state is read as it is.
+    /// cleared store, the store left when the first is deleted). A daemon's
+    /// state whose set holds NONE answers as no store: no session is found,
+    /// search is ready and finds nothing, and there is no health, boost or
+    /// command reader. Any other state is read as it is.
     pub(crate) fn current(&self) -> Self {
         if self.home || self.control.is_none() {
             return self.clone();
         }
         match self.stores.all().as_slice() {
             [store] => self.scoped(store),
+            [] => self.without_store(),
             _ => self.clone(),
         }
+    }
+
+    /// Whether this is a daemon's state (a store control is set) whose set
+    /// serves no store at this moment: every store was deleted, or none could
+    /// be started.
+    pub(crate) fn serves_no_store(&self) -> bool {
+        !self.home && self.control.is_some() && self.stores.all().is_empty()
+    }
+
+    /// This state as a daemon of no store answers.
+    fn without_store(&self) -> Self {
+        let mut state = self.clone();
+        state.projection = Arc::new(ProjectionReader::absent());
+        state.search = Arc::new(rosetta_search::CompositeSearch::new(
+            Vec::new(),
+            Arc::new(|_: &str, _: &rosetta_search::SearchHit| true),
+        ));
+        state.raw_commands = None;
+        state.health = None;
+        state.boost = None;
+        state
     }
 
     /// Attach this start's enrolled-runtime presentation (the serve loop
@@ -316,6 +347,9 @@ impl AppState {
 enum ProjectionTarget {
     File(Arc<PathBuf>),
     SharedMemory(Arc<SharedMemoryTarget>),
+    /// No store: a daemon whose set serves none. Every read answers not
+    /// found, as a store that holds no row would.
+    Absent,
 }
 
 /// Keeps a named in-memory SQLite database alive for every reader that
@@ -341,6 +375,15 @@ impl ProjectionReader {
     pub fn file(path: PathBuf) -> Self {
         Self {
             target: RwLock::new(ProjectionTarget::File(Arc::new(path))),
+            locks: None,
+        }
+    }
+
+    /// A reader of no projection: published (nothing is still saving), and
+    /// every read answers `not_found`.
+    pub(crate) fn absent() -> Self {
+        Self {
+            target: RwLock::new(ProjectionTarget::Absent),
             locks: None,
         }
     }
@@ -384,7 +427,7 @@ impl ProjectionReader {
     pub fn is_published(&self) -> bool {
         matches!(
             &*self.target.read().expect("projection reader poisoned"),
-            ProjectionTarget::File(_)
+            ProjectionTarget::File(_) | ProjectionTarget::Absent
         )
     }
 
@@ -402,6 +445,7 @@ impl ProjectionReader {
             ProjectionTarget::SharedMemory(memory) => open_shared_memory(&memory.uri)
                 .map(|conn| (conn, Some(memory.locks.clone())))
                 .map_err(|error| Failure::internal(format!("opening canonical RAM view: {error}"))),
+            ProjectionTarget::Absent => Err(Failure::not_found("no store serves this daemon")),
         }
     }
 }

@@ -16,8 +16,8 @@ use rosetta_core::rows::{
 use rosetta_search::{Fts5SidecarSearch, SearchBackend};
 use rosetta_server::hub::RemovedStore;
 use rosetta_server::{
-    AppState, BoostLedger, DaemonHealth, HOME_STORE, Hub, HubConfig, HubItem, ProjectionReader,
-    RawCommandReader, StoreHandle, StoreSet, Subscription,
+    AppState, BoostLedger, ControlError, DaemonHealth, HOME_STORE, Hub, HubConfig, HubItem,
+    ProjectionReader, RawCommandReader, StoreControl, StoreHandle, StoreSet, Subscription,
 };
 use rosetta_store::hot::{MetaMirror, Mutation};
 use rosetta_store::{Batch, CheckpointUpdate, SourceMode, SourceWrite, Store, queries};
@@ -935,6 +935,97 @@ impl RawCommandReader for NoCommands {
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
+}
+
+/// A daemon's control that answers nothing: the state's fields are under
+/// test, not its routes.
+struct NoControl;
+
+impl StoreControl for NoControl {
+    fn list(&self) -> rosetta_protocol::StoresResponse {
+        rosetta_protocol::StoresResponse {
+            format: 2,
+            stores: Vec::new(),
+            legacy: None,
+            split: None,
+        }
+    }
+
+    fn sessions(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<rosetta_protocol::StoreSessionsResponse, ControlError> {
+        Err(ControlError::Internal("not under test".into()))
+    }
+
+    fn reload(
+        &self,
+        _: std::time::Duration,
+    ) -> Result<rosetta_protocol::ReloadResponse, ControlError> {
+        Err(ControlError::Internal("not under test".into()))
+    }
+
+    fn delete(&self, _: &str) -> Result<rosetta_protocol::DeleteStoreResponse, ControlError> {
+        Err(ControlError::Internal("not under test".into()))
+    }
+}
+
+/// Under a control, the state keeps nothing of its first store: once the set
+/// lets the store go, the last reader of its projection (and so a first
+/// build's memory generation, held by that reader) goes with it.
+#[test]
+fn a_daemon_state_keeps_nothing_of_its_first_store() {
+    let hub = Arc::new(Hub::new(HubConfig::default(), 1));
+    let health = Arc::new(DaemonHealth::new(1));
+    let boost = Arc::new(BoostLedger::new());
+    let commands: Arc<dyn RawCommandReader> = Arc::new(NoCommands);
+    let alpha_db = PathBuf::from("/nonexistent/alpha/store.db");
+    let projection = Arc::new(ProjectionReader::file(alpha_db.clone()));
+    let alpha = Arc::new(
+        StoreHandle::new(
+            "alpha",
+            alpha_db.clone(),
+            projection.clone(),
+            search_over(&alpha_db),
+        )
+        .with_health(health.clone())
+        .with_boost(boost.clone())
+        .with_raw_commands(commands.clone()),
+    );
+    let stores = Arc::new(StoreSet::new(vec![alpha, handle("beta")]));
+    let home = PathBuf::from("/nonexistent/home/projection.db");
+    let control: Arc<dyn StoreControl> = Arc::new(NoControl);
+    let state = AppState::with_stores(
+        hub,
+        stores.clone(),
+        Some(control),
+        home.clone(),
+        search_over(&home),
+    );
+    assert!(!Arc::ptr_eq(&state.projection, &projection));
+    assert!(state.health.is_none() && state.boost.is_none() && state.raw_commands.is_none());
+    assert_eq!(
+        Arc::strong_count(&health),
+        2,
+        "the handle's and this test's"
+    );
+    assert_eq!(Arc::strong_count(&boost), 2, "the handle's and this test's");
+
+    // The set lets alpha go: only this test holds its projection now.
+    drop(stores.remove("alpha"));
+    assert_eq!(
+        Arc::strong_count(&projection),
+        1,
+        "the state holds alpha's projection"
+    );
+    assert_eq!(
+        Arc::strong_count(&health),
+        1,
+        "the state holds alpha's health"
+    );
+    drop(state);
 }
 
 #[test]

@@ -51,6 +51,10 @@ fn require_canonical_aggregates(projection: &ProjectionReader) -> Result<(), Fai
 /// with `not_ready` while any of them is unpublished.
 fn published(state: &AppState) -> Result<Vec<(String, Arc<ProjectionReader>)>, Failure> {
     let stores = state.stores.all();
+    // A daemon left with no store sums nothing.
+    if state.serves_no_store() {
+        return Ok(Vec::new());
+    }
     if stores.len() <= 1 {
         // The one store as the set holds it now (`AppState::current`).
         let state = &state.current();

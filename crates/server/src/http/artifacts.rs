@@ -34,6 +34,14 @@ pub(super) async fn list(
     if stores.len() > 1 {
         return super::library::list(state, stores, request).await.map(Json);
     }
+    // A daemon left with no store has an empty library.
+    if state.serves_no_store() {
+        return Ok(Json(ArtifactPage {
+            entries: Vec::new(),
+            next_cursor: None,
+            canonical_ready: true,
+        }));
+    }
     // The one store as the set holds it now (`AppState::current`).
     let state = state.current();
     // A merged library's cursor, given after the set came down to one store.

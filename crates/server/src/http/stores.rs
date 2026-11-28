@@ -288,17 +288,19 @@ pub(crate) async fn store_for(state: &AppState, session_id: &str) -> Option<Arc<
 
 /// The state a per-session read runs with: the answering store's projection,
 /// search, renditions, command reader, health and boost in place of the
-/// state's own. A state that serves no store answers with its own fields.
+/// state's own. A state that serves no store answers as it does now
+/// (`AppState::current`): a daemon left with none finds no session.
 pub(crate) async fn for_session(state: &AppState, session_id: &str) -> AppState {
     match store_for(state, session_id).await {
         Some(store) => state.scoped(&store),
-        None => state.clone(),
+        None => state.current(),
     }
 }
 
 /// The search a state answers with. One store (or none): that store's own
 /// backend as the set holds it now (`AppState::current`), so one store
-/// answers today's JSON. Several: one backend over every store's, in store
+/// answers today's JSON, and a daemon left with no store is ready and finds
+/// nothing. Several: one backend over every store's, in store
 /// order, that keeps a hit only from the store that owns its session (a hit
 /// of a session the hub does not know is kept).
 pub(crate) fn search_backend(state: &AppState) -> Arc<dyn SearchBackend> {

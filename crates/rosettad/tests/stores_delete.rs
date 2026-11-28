@@ -233,6 +233,117 @@ fn a_daemon_whose_last_store_is_deleted_serves_on_until_it_is_stopped() {
     assert!(status.success(), "{status:?}");
 }
 
+/// The last store deleted by the door: a session it held answers 404 on every
+/// per-session read, and search, the library and the aggregates answer 200
+/// with nothing, never an error naming the deleted folder.
+#[test]
+fn the_last_store_deleted_by_the_door_answers_its_sessions_404_and_the_rest_empty() {
+    let home = Home::new();
+    let root = home.root("b", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "beta live and canonical", |stores| {
+        row(stores, "beta")
+            .is_some_and(|row| row["state"] == "live" && row["canonical_ready"] == true)
+    });
+    let tool = session_id(&daemon.get("/api/sessions"), TOOL_SESSION);
+    home.write_record(json!([]));
+    let (status, answer) = daemon.post("/api/stores/beta/delete", &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    let mut wrong = Vec::new();
+    for (path, want) in [
+        (format!("/api/sessions/{tool}/timeline"), 404),
+        (format!("/api/sessions/{tool}/turns"), 404),
+        (format!("/api/sessions/{tool}/turns/outline"), 404),
+        ("/api/search?q=the".to_string(), 200),
+        ("/api/artifacts".to_string(), 200),
+        ("/api/pricing".to_string(), 200),
+    ] {
+        let (got, body) = request(&daemon.origin, "GET", &path, None);
+        if got != want {
+            wrong.push(format!("{path}: {got} (want {want}) {body}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let status = daemon.get("/api/status");
+    assert!(
+        status["daemon"].is_null(),
+        "the deleted engine's block: {status}"
+    );
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+}
+
+/// The last store deleted while its first build still reads into memory: a
+/// session that was readable mid-build answers 404 after the delete. The
+/// daemon's state keeps no reader of the deleted store's projection, so its
+/// memory generation goes with its engine and its handle.
+#[test]
+fn the_last_store_deleted_during_its_first_build_serves_nothing_of_it() {
+    use rosetta_bench_corpus::{Agent, CorpusSpec, generate};
+    let home = Home::new();
+    let small = home.root("small", &["tool-use"]);
+    let big = home.path().join("roots/big");
+    std::fs::create_dir_all(&big).unwrap();
+    generate(&CorpusSpec::new(Agent::ClaudeCode, 2000, 30_000, 17), &big).unwrap();
+    home.write_record(json!([
+        { "name": "beta", "sources": [
+            { "kind": "claude-code", "root": small },
+            { "kind": "claude-code", "root": big },
+        ] },
+    ]));
+    let daemon = home.spawn(&[]);
+    // The tool session readable while beta still builds.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let tool = loop {
+        let stores = daemon.get("/api/stores");
+        let state = row(&stores, "beta").map(|row| row["state"].clone());
+        assert_ne!(
+            state,
+            Some(json!("live")),
+            "beta's first build ended before its tool session was read mid-build"
+        );
+        let listed = daemon.get("/api/sessions");
+        let id = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["native_session_id"] == TOOL_SESSION)
+            .map(|row| row["id"].as_str().unwrap().to_string());
+        if let Some(id) = id {
+            let (got, body) = request(
+                &daemon.origin,
+                "GET",
+                &format!("/api/sessions/{id}/timeline"),
+                None,
+            );
+            let entries = body["entries"].as_array().map_or(0, Vec::len);
+            if got == 200 && entries > 0 && daemon.get("/api/status")["canonical_ready"] != true {
+                break id;
+            }
+        }
+        assert!(Instant::now() < deadline, "never readable mid-build");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    home.write_record_deleting(json!([]), &["beta"]);
+    let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=2000", &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert!(names(&daemon.get("/api/stores")).is_empty());
+    for path in [
+        format!("/api/sessions/{tool}/timeline"),
+        format!("/api/sessions/{tool}/turns"),
+    ] {
+        let (got, body) = request(&daemon.origin, "GET", &path, None);
+        assert_eq!(
+            got, 404,
+            "a session of the deleted store is served: {path} {body}"
+        );
+    }
+    drop(daemon);
+}
+
 /// The door's refusals: a store the record on disk still names (409), the
 /// home store (400), a name no store has (404). Each changes nothing.
 #[test]
