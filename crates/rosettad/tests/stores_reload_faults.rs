@@ -355,6 +355,60 @@ fn a_reload_naming_a_folder_on_another_schema_rebuilds_it_beside_a_running_store
     drop(daemon);
 }
 
+/// While a store a reload names again is rebuilt beside a running store, the
+/// set does not serve it, yet the status still judges it: every status read
+/// while its row says `starting` or `rebuilding` is not canonical and lists
+/// it in `daemon.stores`, never the running store's answer alone.
+#[test]
+fn a_store_rebuilt_beside_a_running_store_holds_the_status_back_while_it_rebuilds() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    let alpha = json!({ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] });
+    let beta = json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": b }] });
+    home.write_record(json!([alpha.clone(), beta.clone()]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both live and canonical", |stores| {
+        live_and_canonical(stores, "alpha") && live_and_canonical(stores, "beta")
+    });
+    assert!(daemon.interrupt().success());
+    another_schema(&home, "beta");
+    home.write_record(json!([alpha.clone()]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live and canonical", |stores| {
+        live_and_canonical(stores, "alpha")
+    });
+
+    home.write_record(json!([alpha, beta]));
+    let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=0", &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut seen = 0;
+    loop {
+        // The status first: a row read after it that still says the store is
+        // not served says it was not served when the status was read.
+        let answer = daemon.get("/api/status");
+        let stores = daemon.get("/api/stores");
+        let state = row(&stores, "beta")["state"].clone();
+        if state == "starting" || state == "rebuilding" {
+            seen += 1;
+            let names: Vec<&str> = answer["daemon"]["stores"]
+                .as_array()
+                .map(|rows| rows.iter().filter_map(|row| row["name"].as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(answer["canonical_ready"], false, "beta {state}: {answer}");
+            assert!(names.contains(&"beta"), "beta {state}: {answer}");
+        }
+        if live_and_canonical(&stores, "beta") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "beta never read live: {stores}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(seen > 0, "no status was read while beta was rebuilt");
+    drop(daemon);
+}
+
 /// The top-level transcripts' native ids of a generated Claude Code root.
 fn generated_ids(root: &Path) -> Vec<String> {
     let mut ids = Vec::new();

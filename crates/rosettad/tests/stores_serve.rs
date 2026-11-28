@@ -667,6 +667,100 @@ fn a_retired_folder_that_cannot_be_read_is_failed_and_the_daemon_serves() {
     let error = row(&stores, "gamma")["error"].as_str().unwrap_or_default();
     assert!(error.contains("not a database"), "{stores}");
     assert_eq!(daemon.session_ids().len(), 1);
+    // A folder the record does not name holds nothing back: the status is
+    // alpha's alone, as a daemon of one store answers it.
+    let answer = daemon.get("/api/status");
+    assert_eq!(answer["canonical_ready"], true, "{answer}");
+    assert!(answer["daemon"].get("stores").is_none(), "{answer}");
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+}
+
+/// The names `daemon.stores` lists on a status, in order.
+fn status_store_names(status: &serde_json::Value) -> Vec<String> {
+    status["daemon"]["stores"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| row["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The state `daemon.stores` says of store `name`.
+fn status_store_state(status: &serde_json::Value, name: &str) -> serde_json::Value {
+    status["daemon"]["stores"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["name"] == name))
+        .map_or(serde_json::Value::Null, |row| row["state"].clone())
+}
+
+/// The status judges the stores the record names, not the ones served: a
+/// named store that failed at the start, beside one live store, holds the
+/// daemon's `canonical_ready` and phase back and is listed in
+/// `daemon.stores`, so a reader never takes the answer for one store's.
+#[test]
+fn a_named_store_that_failed_holds_the_status_of_two_stores_back() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    break_folder(&home, "gamma");
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] },
+        { "name": "gamma", "sources": [{ "kind": "claude-code", "root": b }] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for(
+        "/api/stores",
+        "alpha live and canonical, gamma failed",
+        |stores| {
+            row(stores, "alpha")["state"] == "live"
+                && row(stores, "alpha")["canonical_ready"] == true
+                && row(stores, "gamma")["state"] == "failed"
+        },
+    );
+    let answer = daemon.get("/api/status");
+    assert_eq!(answer["canonical_ready"], false, "{answer}");
+    assert_ne!(answer["daemon"]["ingest"]["phase"], "live", "{answer}");
+    assert_eq!(status_store_names(&answer), ["alpha", "gamma"], "{answer}");
+    assert_eq!(status_store_state(&answer, "gamma"), "failed", "{answer}");
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+}
+
+/// The same over three named stores, the failed one last: it is listed, and
+/// the daemon is not canonical.
+#[test]
+fn a_named_store_that_failed_is_listed_on_the_status_of_three_stores() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    let c = home.root("c", &["tool-use"]);
+    break_folder(&home, "gamma");
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] },
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": c }] },
+        { "name": "gamma", "sources": [{ "kind": "claude-code", "root": b }] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for(
+        "/api/stores",
+        "alpha and beta live, gamma failed",
+        |stores| {
+            ["alpha", "beta"].iter().all(|name| {
+                row(stores, name)["state"] == "live" && row(stores, name)["canonical_ready"] == true
+            }) && row(stores, "gamma")["state"] == "failed"
+        },
+    );
+    let answer = daemon.get("/api/status");
+    assert_eq!(answer["canonical_ready"], false, "{answer}");
+    assert_eq!(
+        status_store_names(&answer),
+        ["alpha", "beta", "gamma"],
+        "{answer}"
+    );
+    assert_eq!(status_store_state(&answer, "gamma"), "failed", "{answer}");
     let status = daemon.interrupt();
     assert!(status.success(), "{status:?}");
 }

@@ -22,8 +22,15 @@
 //! A store that is retired (read, never written) or being deleted is listed
 //! but is not "named": it holds no daemon phase back and no readiness.
 //!
-//! A daemon of one store never comes here: its status is the one health's
-//! snapshot, byte for byte as before, with none of the added fields.
+//! The stores judged are the ones the daemon's control lists, not only the
+//! ones the set serves: a store the record names that has no handle in the
+//! set (it failed to start, or is being rebuilt) is listed by its row's state,
+//! not canonical, with no health of its own.
+//!
+//! A daemon of one store never comes here (its control lists one store and
+//! the set serves it, or it has no control and serves at most one): its
+//! status is the one health's snapshot, byte for byte as before, with none of
+//! the added fields.
 //!
 //! `HubStatus` is the hub's, one for the daemon. Its `meta_events` counts the
 //! diffs the hub made (a store's warm among them), not the diffs a reader took.
@@ -350,28 +357,96 @@ fn row_ready(store: &StoreHandle, rows: Option<&StoresResponse>) -> bool {
         .is_none_or(|row| row.canonical_ready)
 }
 
-/// `GET /api/status` for a state that serves more than one store.
-pub(crate) async fn status_across_stores(state: &AppState) -> StatusResponse {
+/// The daemon's own rows of its stores, when a control answers the store
+/// routes; `None` for a state with no control (or a list that did not answer).
+pub(crate) async fn store_rows(state: &AppState) -> Option<StoresResponse> {
+    let control = state.control.clone()?;
+    tokio::task::spawn_blocking(move || control.list())
+        .await
+        .ok()
+}
+
+/// The rows the status judges: a store the record names, or one the set
+/// serves. A folder that serves nothing and that the record does not name
+/// (a retired folder that could not be read, a store whose delete is under
+/// way) is left out.
+fn judged_rows<'a>(
+    rows: &'a StoresResponse,
+    stores: &[Arc<StoreHandle>],
+) -> impl Iterator<Item = &'a rosetta_protocol::StoreRow> {
+    rows.stores
+        .iter()
+        .filter(|row| row.named || stores.iter().any(|store| store.name == row.name))
+}
+
+/// Whether `/api/status` answers as one store does, byte for byte as before:
+/// a state with no control that serves at most one store, or a daemon whose
+/// control judges exactly one store and whose set serves it. A daemon that
+/// names two stores, one of them failed or being rebuilt, is not one.
+pub(crate) fn answers_as_one_store(state: &AppState, rows: Option<&StoresResponse>) -> bool {
     let stores = state.stores.all();
-    let rows = match state.control.clone() {
-        Some(control) => tokio::task::spawn_blocking(move || control.list())
-            .await
-            .ok(),
-        None => None,
-    };
+    match rows {
+        Some(rows) => {
+            let judged: Vec<&rosetta_protocol::StoreRow> = judged_rows(rows, &stores).collect();
+            matches!(
+                (judged.as_slice(), stores.as_slice()),
+                ([row], [store]) if row.name == store.name
+            )
+        }
+        None if state.control.is_some() => stores.len() == 1,
+        None => stores.len() <= 1,
+    }
+}
+
+/// `GET /api/status` for a state that serves more than one store, or whose
+/// control names a store its set does not serve. `rows` are the control's
+/// (`store_rows`).
+pub(crate) async fn status_across_stores(
+    state: &AppState,
+    rows: Option<StoresResponse>,
+) -> StatusResponse {
+    let stores = state.stores.all();
     let mut facts = Vec::with_capacity(stores.len());
-    for (at, store) in stores.iter().enumerate() {
-        // A state given a health of its own, and none per store, speaks for
-        // its first store.
-        let health = store
+    // A state given a health of its own, and none per store, speaks for its
+    // first store.
+    let health_of = |at: usize, store: &StoreHandle| {
+        store
             .health
             .clone()
-            .or_else(|| if at == 0 { state.health.clone() } else { None });
+            .or_else(|| if at == 0 { state.health.clone() } else { None })
+    };
+    // The control's rows in their order, each with its handle when the set
+    // serves it; then any store the set serves that no row names.
+    if let Some(rows) = rows.as_ref() {
+        for row in judged_rows(rows, &stores) {
+            match stores.iter().position(|store| store.name == row.name) {
+                Some(at) => {
+                    let store = &stores[at];
+                    facts.push(StoreFacts {
+                        name: store.name.clone(),
+                        state: row.state,
+                        canonical_ready: canonical_ready(store).await && row.canonical_ready,
+                        health: health_of(at, store),
+                    });
+                }
+                None => facts.push(StoreFacts {
+                    name: row.name.clone(),
+                    state: row.state,
+                    canonical_ready: false,
+                    health: None,
+                }),
+            }
+        }
+    }
+    for (at, store) in stores.iter().enumerate() {
+        if facts.iter().any(|fact| fact.name == store.name) {
+            continue;
+        }
         facts.push(StoreFacts {
             name: store.name.clone(),
             state: state_of(store, rows.as_ref()),
             canonical_ready: canonical_ready(store).await && row_ready(store, rows.as_ref()),
-            health,
+            health: health_of(at, store),
         });
     }
     let daemon = fold(&facts, &state.hub, now_ms());

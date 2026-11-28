@@ -17,7 +17,7 @@ use crate::hub::Hub;
 
 mod across;
 
-pub(crate) use across::status_across_stores;
+pub(crate) use across::{answers_as_one_store, status_across_stores, store_rows};
 
 /// Live cold-start numerators, read on demand. The serve loop installs a
 /// source per phase (a closure over the pipeline's atomic counters), because

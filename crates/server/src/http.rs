@@ -927,10 +927,12 @@ fn clamp_limit(limit: Option<i64>, default: i64) -> i64 {
 
 async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
     // Over several stores each store keeps a health of its own and the answer
-    // is their fold (`health::across`). One store answers as it always has,
-    // from the store the set holds now.
-    if state.stores.all().len() > 1 {
-        return Json(crate::health::status_across_stores(&state).await);
+    // is their fold (`health::across`), and so is a daemon whose control names
+    // a store its set does not serve (one that failed, or is being rebuilt).
+    // One store answers as it always has, from the store the set holds now.
+    let rows = crate::health::store_rows(&state).await;
+    if !crate::health::answers_as_one_store(&state, rows.as_ref()) {
+        return Json(crate::health::status_across_stores(&state, rows).await);
     }
     let state = state.current();
     let search_state = stores::search_backend(&state).state();
@@ -967,15 +969,12 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
     // A store control speaks for the one store too: its row is not canonical
     // while a reload that added or widened a source waits for that source's
     // first inventory, as over several stores (`health::across`).
-    let row_ready = match (state.control.clone(), state.stores.all().first()) {
-        (Some(control), Some(store)) => {
-            let name = store.name.clone();
-            tokio::task::spawn_blocking(move || control.list())
-                .await
-                .ok()
-                .and_then(|rows| rows.stores.into_iter().find(|row| row.name == name))
-                .is_none_or(|row| row.canonical_ready)
-        }
+    let row_ready = match (rows, state.stores.all().first()) {
+        (Some(rows), Some(store)) => rows
+            .stores
+            .into_iter()
+            .find(|row| row.name == store.name)
+            .is_none_or(|row| row.canonical_ready),
         _ => true,
     };
     let response = match projection {
