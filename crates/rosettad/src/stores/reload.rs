@@ -546,12 +546,15 @@ fn read_only(db: &Path) -> Result<rusqlite::Connection, String> {
 fn held_anywhere(stores: &Stores, db: &Path, id: &str) -> bool {
     let folders = Stores::folders(stores.root());
     // A store being rebuilt is not read (see `listed_of`).
-    folders.iter().filter(|name| !stores.rebuilding(name)).any(|name| {
-        read_only(&StorePaths::of(db, name).db).is_ok_and(|conn| {
-            conn.query_row("SELECT 1 FROM session WHERE id = ?1", [id], |_| Ok(()))
-                .is_ok()
+    folders
+        .iter()
+        .filter(|name| !stores.rebuilding(name))
+        .any(|name| {
+            read_only(&StorePaths::of(db, name).db).is_ok_and(|conn| {
+                conn.query_row("SELECT 1 FROM session WHERE id = ?1", [id], |_| Ok(()))
+                    .is_ok()
+            })
         })
-    })
 }
 
 /// Of the sessions `named` names that `known` does not hold yet, the
