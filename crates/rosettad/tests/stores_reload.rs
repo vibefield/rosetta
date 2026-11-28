@@ -929,3 +929,104 @@ fn a_session_that_moves_leaves_no_member_in_the_store_that_lost_it() {
     );
     drop(daemon);
 }
+
+/// The rosetta id of `native` as `/api/sessions` lists it.
+fn listed_id(daemon: &support::stores::Daemon, native: &str) -> String {
+    let listed = daemon.get("/api/sessions");
+    listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["native_session_id"] == native)
+        .unwrap_or_else(|| panic!("{native} is not listed: {listed}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A move whose gaining store lists the session only after the reload's wait
+/// is purged from the store that lost it by the next reload, against the
+/// record the move was made under, before that reload applies its own: so a
+/// clear of the gaining store leaves nothing of the session listed, read or
+/// on disk in the store that lost it.
+#[test]
+fn a_move_listed_after_its_wait_is_purged_before_the_next_reload_clears_its_store() {
+    let home = Home::new();
+    let r = home.root("r", &["basic-chat", "tool-use"]);
+    let take = |name: &str, ids: &[&str]| json!({ "name": name, "sources": [taking(&r, ids)] });
+    home.write_record(json!([take("alpha", &[BASIC_SESSION, TOOL_SESSION])]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha holds two", |stores| {
+        row(stores, "alpha").is_some_and(|row| {
+            row["state"] == "live" && row["canonical_ready"] == true && row["sessions"] == 2
+        })
+    });
+    let tool = listed_id(&daemon, TOOL_SESSION);
+
+    // The tool session moves to a new store; the answer does not wait.
+    home.write_record(json!([take("beta", &[TOOL_SESSION]), take("alpha", &[BASIC_SESSION])]));
+    let (status, moved) = daemon.post("/api/enrollment/reload?wait_ms=0", &json!({}));
+    assert_eq!(status, 200, "{moved}");
+    daemon.wait_for("/api/stores", "beta lists the session", |stores| {
+        row(stores, "beta").is_some_and(|row| {
+            row["state"] == "live" && row["canonical_ready"] == true && row["sessions"] == 1
+        })
+    });
+    let alpha_db = home.store("alpha").join("store.db");
+
+    // The person clears the store the session moved to.
+    home.write_record_deleting(json!([take("alpha", &[BASIC_SESSION])]), &["beta"]);
+    let (status, cleared) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{cleared}");
+    assert_eq!(change(&cleared, "beta"), "deleted", "{cleared}");
+    assert_eq!(
+        projection_native_sessions(&alpha_db),
+        [BASIC_SESSION],
+        "the store that lost the move still holds it"
+    );
+    assert!(
+        !daemon.session_ids().contains(&tool),
+        "{}",
+        daemon.get("/api/sessions")
+    );
+    assert_eq!(
+        status_of(&daemon.origin, &format!("/api/sessions/{tool}/timeline")),
+        404
+    );
+    drop(daemon);
+}
+
+/// A move the gaining store has not listed when that store is cleared is no
+/// move: nothing else holds the session (here its file is gone, so the store
+/// it moved to can never read it), so the store that lost it keeps it, listed
+/// and readable. Nothing is purged without a move.
+#[test]
+fn a_move_not_listed_when_its_store_is_cleared_leaves_the_session_where_it_was() {
+    let home = Home::new();
+    let r = home.root("r", &["basic-chat", "tool-use"]);
+    let take = |name: &str, ids: &[&str]| json!({ "name": name, "sources": [taking(&r, ids)] });
+    home.write_record(json!([take("alpha", &[BASIC_SESSION, TOOL_SESSION])]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha holds two", |stores| {
+        row(stores, "alpha").is_some_and(|row| row["state"] == "live" && row["sessions"] == 2)
+    });
+    let tool = listed_id(&daemon, TOOL_SESSION);
+    std::fs::remove_file(transcript(&r, TOOL_SESSION)).unwrap();
+
+    home.write_record(json!([take("beta", &[TOOL_SESSION]), take("alpha", &[BASIC_SESSION])]));
+    let (status, moved) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{moved}");
+    daemon.wait_for("/api/stores", "beta live", |stores| live(stores, &["beta"]));
+
+    home.write_record_deleting(json!([take("alpha", &[BASIC_SESSION])]), &["beta"]);
+    let (status, cleared) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{cleared}");
+    assert_eq!(change(&cleared, "beta"), "deleted", "{cleared}");
+    assert_eq!(cleared["removed_sessions"], 0, "{cleared}");
+    assert!(daemon.session_ids().contains(&tool));
+    assert_eq!(
+        status_of(&daemon.origin, &format!("/api/sessions/{tool}/timeline")),
+        200
+    );
+    drop(daemon);
+}

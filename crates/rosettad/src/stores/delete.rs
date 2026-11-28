@@ -2,7 +2,9 @@
 //! (`POST /api/stores/{name}/delete`), a reload whose record names the store in
 //! `delete`, and the start-up sweep.
 //!
-//! Under the enrollment mutex, in this order:
+//! Under the enrollment mutex, in this order (the door first purges what moved
+//! under the running record and is listed by its gaining store, as a reload's
+//! step 0 does):
 //! 1. the store is marked `deleting`;
 //! 2. its engine is stopped and the daemon waits until it has ended: its
 //!    writer finished its current commit, its search worker was joined and
@@ -67,6 +69,16 @@ pub(crate) fn delete(stores: &Stores, name: &str) -> Result<DeleteStoreResponse,
         return Err(ControlError::Conflict(format!(
             "store {name:?} is still named in the record's stores; a store is deleted only once the record no longer names it"
         )));
+    }
+    // A move made under the record the daemon runs whose gaining store lists
+    // the session by now is purged from the store that lost it first, as a
+    // reload's step 0 does: the store deleted next may be the one that gained
+    // it. A purge that fails is said, and the delete goes on.
+    let running = std::sync::Arc::new(stores.record());
+    if let Err(error) =
+        crate::stores::reload::purge_moves(stores, &running, &mut std::collections::BTreeSet::new())
+    {
+        eprintln!("before deleting store {name:?}, a move's purge failed: {error}");
     }
     delete_locked(stores, name)
 }

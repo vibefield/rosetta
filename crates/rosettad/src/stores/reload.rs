@@ -3,6 +3,10 @@
 //! the daemon started from, refuses it whole when it does not stand (nothing
 //! changes), and applies the difference under the enrollment mutex, in this
 //! order:
+//! 0. every move made under the record the daemon runs (step 4 below) whose
+//!    gaining store lists the session by now is purged from the store that
+//!    lost it, under that record, before the new record can retire or delete
+//!    the gaining store;
 //! 1. a store the record adds starts (its engine starts on the daemon's own
 //!    scope and joins the served set once it hands its parts);
 //! 2. a store whose sources or selection changed (its own, or what an earlier
@@ -33,8 +37,11 @@
 //!
 //! A move whose copy is not yet listed when the wait ends is not purged by
 //! this reload: the losing store keeps its copy (the hub answers from the first
-//! store that holds it, so nothing is listed twice) until a later reload or a
-//! rebuild of that store purges it.
+//! store that holds it, so nothing is listed twice) until the next reload, or
+//! the delete door, purges it in its step 0, or a rebuild of that store does.
+//! When the next record clears the gaining store before that store has listed
+//! the session, nothing else holds it, so it is no move: the store that lost it
+//! keeps it, listed and readable (nothing is purged without a move).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -93,7 +100,7 @@ fn apply_locked(
     stopped: &mut BTreeSet<String>,
 ) -> Result<ReloadResponse, ControlError> {
     let deadline = Instant::now() + wait;
-    let old = stores.record();
+    let old = Arc::new(stores.record());
     let new = stores.reread().map_err(ControlError::Invalid)?;
     if new.format != ENROLLMENT_FORMAT_2 {
         return Err(ControlError::Conflict(
@@ -103,6 +110,12 @@ fn apply_locked(
     }
     let new = Arc::new(new);
     let internal = ControlError::Internal;
+
+    // 0. A move an earlier reload made whose gaining store lists the session
+    // by now is purged from the store that lost it, under the record that
+    // move was made under, before this record can retire or delete the store
+    // that gained it.
+    let mut removed_sessions = purge_moves(stores, &old, stopped)?;
 
     // What changed, store by store. A store the record names whose engine is
     // not running (a reload that failed part way left it so) starts again,
@@ -215,45 +228,7 @@ fn apply_locked(
     }
 
     // 4. Moves: copy, then purge.
-    let mut removed_sessions = 0_u64;
-    for store in &new.stores {
-        let paths = StorePaths::of(&db, &store.name);
-        // A store that failed by an error of its own runs no engine and may
-        // hold no readable projection, and one being rebuilt holds one on
-        // another schema: nothing is purged from either now.
-        if !paths.db.is_file() || stores.failed(&store.name) || stores.rebuilding(&store.name) {
-            continue;
-        }
-        let ids = {
-            let conn = read_only(&paths.db).map_err(internal)?;
-            crate::stores::rebuild::given_up(&db, &new, &store.name, &conn).map_err(internal)?
-        };
-        if ids.is_empty() {
-            continue;
-        }
-        // For the length of the purge the losing store is last in the hub's
-        // order, so each moved session is answered from the store that holds
-        // it now, before and after the purge's commit; what only the losing
-        // store holds is still answered from it.
-        let mut last = stores.served_order();
-        last.retain(|name| name != &store.name);
-        last.push(store.name.clone());
-        stores.hub().set_stores(last);
-        hold_reads(stores, &db, &store.name);
-        stopped.insert(store.name.clone());
-        let purged = stores
-            .stop_engine(&store.name, ENGINE_WAIT)
-            .and_then(|()| purge(stores, &store.name, &paths.db, &ids));
-        stores.hub().set_stores(stores.served_order());
-        // The engine starts again whether or not the purge stood, before its
-        // error is answered: a store is never left without one.
-        let restarted = start(stores, &new, &store.name);
-        if restarted.is_ok() {
-            stopped.remove(&store.name);
-        }
-        removed_sessions += purged.map_err(internal)?;
-        restarted?;
-    }
+    removed_sessions += purge_moves(stores, &new, stopped)?;
 
     // 5. Stores the record no longer names.
     let mut deleted = BTreeSet::new();
@@ -334,6 +309,63 @@ fn apply_locked(
         removed_sessions,
         split: None,
     })
+}
+
+/// Purge every session that MOVED under `record`, store by store: the store
+/// that holds it no longer takes it, and another store of `record` takes it
+/// and holds it listed and published (`rebuild::given_up`). For the length of
+/// each purge the losing store is last in the hub's order and its reads are
+/// held on its projection on disk; its engine stops, the sessions are purged
+/// and the hub learns it, then the engine starts again under `record`, whether
+/// or not the purge stood. A store that failed, is being rebuilt or has no
+/// projection yet is passed. Answers how many sessions were purged.
+pub(crate) fn purge_moves(
+    stores: &Stores,
+    record: &Arc<Record>,
+    stopped: &mut BTreeSet<String>,
+) -> Result<u64, ControlError> {
+    let db = stores.root_db();
+    let internal = ControlError::Internal;
+    let mut removed_sessions = 0_u64;
+    for store in &record.stores {
+        let paths = StorePaths::of(&db, &store.name);
+        // A store that failed by an error of its own runs no engine and may
+        // hold no readable projection, and one being rebuilt holds one on
+        // another schema: nothing is purged from either now.
+        if !paths.db.is_file() || stores.failed(&store.name) || stores.rebuilding(&store.name) {
+            continue;
+        }
+        let ids = {
+            let conn = read_only(&paths.db).map_err(internal)?;
+            crate::stores::rebuild::given_up(&db, record, &store.name, &conn).map_err(internal)?
+        };
+        if ids.is_empty() {
+            continue;
+        }
+        // For the length of the purge the losing store is last in the hub's
+        // order, so each moved session is answered from the store that holds
+        // it now, before and after the purge's commit; what only the losing
+        // store holds is still answered from it.
+        let mut last = stores.served_order();
+        last.retain(|name| name != &store.name);
+        last.push(store.name.clone());
+        stores.hub().set_stores(last);
+        hold_reads(stores, &db, &store.name);
+        stopped.insert(store.name.clone());
+        let purged = stores
+            .stop_engine(&store.name, ENGINE_WAIT)
+            .and_then(|()| purge(stores, &store.name, &paths.db, &ids));
+        stores.hub().set_stores(stores.served_order());
+        // The engine starts again whether or not the purge stood, before its
+        // error is answered: a store is never left without one.
+        let restarted = start(stores, record, &store.name);
+        if restarted.is_ok() {
+            stopped.remove(&store.name);
+        }
+        removed_sessions += purged.map_err(internal)?;
+        restarted?;
+    }
+    Ok(removed_sessions)
 }
 
 fn row(name: &str, change: StoreChange) -> ReloadedStore {
