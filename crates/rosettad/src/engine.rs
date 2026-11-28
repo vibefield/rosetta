@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rosetta_adapter_support::AgentAdapter;
-use rosetta_capture::{Ledger, NotifyEvents, SourceEvent, SourceEvents};
+use rosetta_capture::{Ledger, SourceEvent, SourceEvents};
 use rosetta_core::rows::{RuntimeRow, StreamState};
 use rosetta_pipeline::{
     ColdLane, ColdSchedule, IngestOptions, IngestPlan, Instrument, InstrumentSnapshot, MetaReport,
@@ -41,7 +41,8 @@ pub(crate) struct BackfillRuntime {
     pub name: String,
     pub root: PathBuf,
     pub discovery_truncated: bool,
-    pub events: NotifyEvents,
+    /// The runtime's watcher, boxed so a test can script its hints.
+    pub events: Box<dyn SourceEvents>,
     pub ledger: Option<Ledger>,
     pub meta: MetaReport,
     pub roster: Vec<SessionFile>,
@@ -712,6 +713,10 @@ impl ColdEngine {
 #[cfg(test)]
 #[path = "engine_absorb_tests.rs"]
 mod absorb_tests;
+
+#[cfg(test)]
+#[path = "engine_hint_tests.rs"]
+mod hint_tests;
 
 #[cfg(test)]
 mod tests {
