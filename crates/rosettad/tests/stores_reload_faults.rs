@@ -257,3 +257,96 @@ fn a_retired_store_named_again_is_not_canonical_before_its_inventory() {
     });
     drop(daemon);
 }
+
+/// Store `name`'s projection set to another schema version than the build's,
+/// as an upgrade leaves a folder no engine has rebuilt yet.
+fn another_schema(home: &Home, name: &str) {
+    let conn = rusqlite::Connection::open(home.store(name).join("store.db")).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    conn.execute_batch(&format!("PRAGMA user_version = {}", version - 1))
+        .unwrap();
+}
+
+fn live_and_canonical(stores: &serde_json::Value, name: &str) -> bool {
+    let row = row(stores, name);
+    row["state"] == "live" && row["canonical_ready"] == true
+}
+
+/// A record lost and seeded again: the daemon starts on a record of no store
+/// (its folders retired), then a reload names a folder whose projection is on
+/// another schema. The store is rebuilt from its ledger while the daemon
+/// serves, as a start rebuilds it before it serves, and the daemon never ends
+/// for it.
+#[test]
+fn a_reload_naming_a_folder_on_another_schema_rebuilds_it_and_the_daemon_serves_on() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let beta = json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": a }] });
+    home.write_record(json!([beta.clone()]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "beta live and canonical", |stores| {
+        live_and_canonical(stores, "beta")
+    });
+    assert!(daemon.interrupt().success());
+    another_schema(&home, "beta");
+    home.write_record(json!([]));
+    let mut daemon = home.spawn(&[]);
+    assert_eq!(row(&daemon.get("/api/stores"), "beta")["state"], "retired");
+
+    home.write_record(json!([beta]));
+    let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=2000", &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        daemon.exited_within(Duration::from_secs(3)),
+        None,
+        "the daemon ended in the reload\nstderr:\n{}",
+        daemon.stderr()
+    );
+    let stores = daemon.wait_for("/api/stores", "beta rebuilt, live and canonical", |stores| {
+        live_and_canonical(stores, "beta")
+    });
+    assert_eq!(row(&stores, "beta")["sessions"], 1, "{stores}");
+    assert!(daemon.interrupt().success());
+}
+
+/// The same with another store's engine running: the store named again over a
+/// folder on another schema is listed `rebuilding`, never failed with a wrong
+/// cause, and reads live once rebuilt.
+#[test]
+fn a_reload_naming_a_folder_on_another_schema_rebuilds_it_beside_a_running_store() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    let alpha = json!({ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] });
+    let beta = json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": b }] });
+    home.write_record(json!([alpha.clone(), beta.clone()]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both live and canonical", |stores| {
+        live_and_canonical(stores, "alpha") && live_and_canonical(stores, "beta")
+    });
+    assert!(daemon.interrupt().success());
+    another_schema(&home, "beta");
+    home.write_record(json!([alpha.clone()]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live", |stores| live(stores, &["alpha"]));
+
+    home.write_record(json!([alpha, beta]));
+    let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=2000", &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let stores = daemon.get("/api/stores");
+        let state = row(&stores, "beta")["state"].clone();
+        assert_ne!(state, "failed", "{stores}\nstderr:\n{}", daemon.stderr());
+        if live_and_canonical(&stores, "beta") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "beta never read live: {stores}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let listed = daemon.get("/api/stores/beta/sessions");
+    assert_eq!(natives(&listed), [TOOL_SESSION], "{listed}");
+    drop(daemon);
+}

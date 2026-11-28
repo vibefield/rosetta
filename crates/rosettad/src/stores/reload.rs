@@ -219,8 +219,9 @@ fn apply_locked(
     for store in &new.stores {
         let paths = StorePaths::of(&db, &store.name);
         // A store that failed by an error of its own runs no engine and may
-        // hold no readable projection: nothing is purged from it now.
-        if !paths.db.is_file() || stores.failed(&store.name) {
+        // hold no readable projection, and one being rebuilt holds one on
+        // another schema: nothing is purged from either now.
+        if !paths.db.is_file() || stores.failed(&store.name) || stores.rebuilding(&store.name) {
             continue;
         }
         let ids = {
@@ -405,9 +406,10 @@ fn names_within(small: &FilterSet, large: &FilterSet) -> bool {
 }
 
 /// Start `name`'s engine under `record` on the daemon, and wait until it
-/// joins the served set. A start that fails leaves the store listed `failed`
-/// with its error; one refused because the daemon is stopping is
-/// `shutting_down`.
+/// joins the served set, or begins to rebuild a projection on another schema
+/// (listed `rebuilding`, it joins once rebuilt). A start that fails leaves the
+/// store listed `failed` with its error; one refused because the daemon is
+/// stopping is `shutting_down`.
 fn start(stores: &Stores, record: &Arc<Record>, name: &str) -> Result<(), ControlError> {
     let spec = record
         .store(name)

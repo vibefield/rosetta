@@ -687,6 +687,9 @@ fn run_transport(
         }
     };
     let mut engines_left = engines - ended;
+    // From here `rebuilding` names the stores whose rebuild has not joined:
+    // the ones rebuilt before the bind join now.
+    rebuilding.retain(|name| !late.iter().any(|store| &store.name == name));
     for store in late {
         let name = store.name.clone();
         if let Err(error) = join(store, stores, &set, hub, &stop_flags, &stopping) {
@@ -735,26 +738,63 @@ fn run_transport(
                 // Read before the end is told: the controller waits for it,
                 // then deletes the store or starts it again.
                 let bidden = stores.bidden(&name);
-                ended_by_itself = !bidden;
+                let rebuilt = rebuilding.contains(&name);
+                rebuilding.retain(|rebuilt| rebuilt != &name);
                 stores.engine_ended(&name);
-                if let Err(error) = outcome.filter_deleted(bidden) {
-                    eprintln!("store {name:?}: {error}");
-                    stores.set_life(&name, Life::Failed(error.clone()));
-                    failure.get_or_insert(error);
+                match outcome.filter_deleted(bidden) {
+                    // A store whose rebuild failed is failed alone, as before
+                    // the bind: its projection stays as it was, it is listed
+                    // with its error, and the daemon serves on.
+                    Err(error) if rebuilt => {
+                        eprintln!("store {name:?}: {error}");
+                        stores.set_life(&name, Life::Failed(error));
+                    }
+                    Err(error) => {
+                        ended_by_itself = !bidden;
+                        eprintln!("store {name:?}: {error}");
+                        stores.set_life(&name, Life::Failed(error.clone()));
+                        failure.get_or_insert(error);
+                    }
+                    Ok(()) => ended_by_itself = !bidden,
                 }
             }
             Ok(Word::Ready(late)) => {
                 let name = late.name.clone();
+                rebuilding.retain(|rebuilt| rebuilt != &name);
                 if let Err(error) = join(*late, stores, &set, hub, &stop_flags, &stopping) {
                     eprintln!("store {name:?}: {error}");
                     stores.set_life(&name, Life::Failed(error.clone()));
                     failure.get_or_insert(error);
                 }
             }
+            // A store a reload starts over a projection on another schema is
+            // rebuilt from its ledger as at a start: listed `rebuilding` while
+            // the others serve (a retired folder's old handle answers its
+            // reads meanwhile), stopped by a delete, a restart or the stop
+            // signal, and joined once its engine hands its parts.
             Ok(Word::Rebuilding(name, stop)) => {
-                // Only an engine that started before the bind rebuilds.
-                stop.store(true, Ordering::SeqCst);
-                eprintln!("store {name:?}: a rebuild after the daemon served is not run");
+                if stores.is_deleting(&name) || stopping.load(Ordering::SeqCst) {
+                    stop.store(true, Ordering::SeqCst);
+                } else {
+                    stores.set_life(&name, Life::Rebuilding);
+                }
+                stores.running(
+                    &name,
+                    Running {
+                        stop: stop.clone(),
+                        cancel: None,
+                        reselect: None,
+                    },
+                );
+                rebuilding.push(name);
+                stop_flags
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((stop.clone(), None));
+                // A stop signal that came before its flag was listed.
+                if stopping.load(Ordering::SeqCst) {
+                    stop.store(true, Ordering::SeqCst);
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             // No engine is left to say a word: only the stop signal ends it.

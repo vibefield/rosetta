@@ -364,6 +364,13 @@ impl Stores {
             .is_some_and(|entry| entry.engine)
     }
 
+    /// Whether `name`'s projection is being rebuilt from its ledger.
+    pub(crate) fn rebuilding(&self, name: &str) -> bool {
+        lock(&self.entries)
+            .get(name)
+            .is_some_and(|entry| entry.life == Life::Rebuilding)
+    }
+
     /// Whether `name` failed by an error of its own.
     pub(crate) fn failed(&self, name: &str) -> bool {
         lock(&self.entries)
@@ -415,14 +422,17 @@ impl Stores {
     }
 
     /// Wait, at most until `deadline`, for `name`'s engine to join the served
-    /// set (it handed its parts and the daemon serves them). `false` when it
-    /// ended first or the deadline came.
+    /// set (it handed its parts and the daemon serves them), or to begin the
+    /// rebuild of a projection on another schema (it joins once rebuilt).
+    /// `false` when it ended first or the deadline came.
     pub(crate) fn wait_joined(&self, name: &str, deadline: Instant) -> bool {
         let mut entries = lock(&self.entries);
         loop {
             match entries.get(name) {
                 Some(entry)
-                    if entry.engine && entry.life == Life::Serving && entry.running.is_some() =>
+                    if entry.engine
+                        && matches!(entry.life, Life::Serving | Life::Rebuilding)
+                        && entry.running.is_some() =>
                 {
                     return true;
                 }
