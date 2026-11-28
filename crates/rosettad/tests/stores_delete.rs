@@ -1,0 +1,270 @@
+//! Deleting one store of a daemon of several, end to end: the real binary
+//! over ground-truth fixture trees, its HTTP surface, its meta socket and its
+//! store folders as the witness. Each test names the rule it holds.
+
+mod support;
+
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use support::stores::{BASIC_SESSION, Home, TOOL_SESSION, request, succeeded};
+
+fn row<'a>(stores: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    stores["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+}
+
+fn names(stores: &serde_json::Value) -> Vec<String> {
+    stores["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn natives(listed: &serde_json::Value) -> Vec<String> {
+    let mut natives: Vec<String> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["native_session_id"].as_str().unwrap().to_string())
+        .collect();
+    natives.sort();
+    natives
+}
+
+fn session_id(listed: &serde_json::Value, native: &str) -> String {
+    listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["native_session_id"] == native)
+        .unwrap_or_else(|| panic!("no session {native}: {listed}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Every folder under `<db>.stores`, dot folders included.
+fn folders(home: &Home) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(home.stores_root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn two_stores(home: &Home) -> (serde_json::Value, serde_json::Value) {
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    let alpha = json!({ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] });
+    let beta = json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": b }] });
+    home.write_record(json!([alpha.clone(), beta.clone()]));
+    (alpha, beta)
+}
+
+/// The frames a meta socket reads from its snapshot on, while `act` runs once
+/// the first snapshot is in: up to and including the next snapshot after a
+/// resync.
+async fn meta_frames_across(
+    origin: &str,
+    act: impl FnOnce() + Send + 'static,
+) -> Vec<serde_json::Value> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let address = origin.strip_prefix("http://").unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws/meta"))
+        .await
+        .unwrap();
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    let mut act = Some(act);
+    let mut acting = None;
+    let deadline = tokio::time::Instant::now() + support::stores::CEILING;
+    loop {
+        let message = tokio::time::timeout_at(deadline, socket.next())
+            .await
+            .unwrap_or_else(|_| panic!("no snapshot after a resync; frames: {seen:?}"));
+        let Some(Ok(Message::Text(text))) = message else {
+            if matches!(message, Some(Ok(Message::Ping(_) | Message::Pong(_)))) {
+                continue;
+            }
+            panic!("the socket ended; frames: {seen:?}");
+        };
+        let frame: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+        let snapshot = frame["frame"] == "meta_snapshot";
+        seen.push(frame);
+        let resynced = seen.iter().any(|frame| frame["frame"] == "resync");
+        if snapshot && resynced {
+            if let Some(acting) = acting.take() {
+                let _ = acting.await;
+            }
+            return seen;
+        }
+        if snapshot && let Some(act) = act.take() {
+            acting = Some(tokio::task::spawn_blocking(act));
+        }
+    }
+}
+
+/// HR-R6 and HR-R3. A store deleted while the daemon serves: the answer
+/// comes at once, its folder is gone with nothing left beside it, its sessions
+/// and its own address answer 404, the other store reads on, a meta reader
+/// sees a resync and then a snapshot carrying the library value without the
+/// deleted store, and nothing of it comes back at the next start.
+#[test]
+fn a_store_deleted_while_running_leaves_nothing_and_the_other_store_reads_on() {
+    let home = Home::new();
+    let (alpha, _) = two_stores(&home);
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both stores live", |stores| {
+        ["alpha", "beta"]
+            .iter()
+            .all(|name| row(stores, name).is_some_and(|row| row["state"] == "live"))
+    });
+    let listed = daemon.get("/api/sessions");
+    assert_eq!(natives(&listed), [TOOL_SESSION, BASIC_SESSION]);
+    let gone = session_id(&listed, TOOL_SESSION);
+    let kept = session_id(&listed, BASIC_SESSION);
+    let library_before = daemon.get("/api/status")["artifacts_revision"].clone();
+    // The record no longer names beta, then the door deletes it, while a meta
+    // reader is open.
+    home.write_record(json!([alpha]));
+    let origin = daemon.origin.clone();
+    let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let took = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let frames = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(meta_frames_across(&daemon.origin, {
+            let (answer, took) = (answer.clone(), took.clone());
+            move || {
+                let started = Instant::now();
+                let reply = request(&origin, "POST", "/api/stores/beta/delete", Some(&json!({})));
+                *took.lock().unwrap() = started.elapsed();
+                *answer.lock().unwrap() = Some(reply);
+            }
+        }));
+    let (status, answer) = answer.lock().unwrap().take().unwrap();
+    let took = *took.lock().unwrap();
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["deleted"], "beta", "{answer}");
+    assert_eq!(answer["sessions"], 1, "{answer}");
+    assert_eq!(answer["removed"], true, "{answer}");
+    eprintln!("the delete answered in {} ms", took.as_millis());
+    assert!(took < Duration::from_secs(10), "{took:?}");
+
+    // Nothing of it is on disk.
+    assert!(!home.store("beta").exists());
+    assert_eq!(folders(&home), ["alpha"]);
+    // Nothing of it is listed or served.
+    let stores = daemon.get("/api/stores");
+    assert_eq!(names(&stores), ["alpha"], "{stores}");
+    assert_eq!(natives(&daemon.get("/api/sessions")), [BASIC_SESSION]);
+    let origin = &daemon.origin;
+    let (status, _) = request(
+        origin,
+        "GET",
+        &format!("/api/sessions/{gone}/timeline"),
+        None,
+    );
+    assert_eq!(status, 404);
+    let (status, _) = request(origin, "GET", "/api/stores/beta/sessions", None);
+    assert_eq!(status, 404);
+    // The other store reads on.
+    let timeline = daemon.get(&format!("/api/sessions/{kept}/timeline"));
+    assert!(
+        timeline["entries"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty()),
+        "{timeline}"
+    );
+    // The meta reader: a snapshot, a resync, then a snapshot whose library
+    // value is the one the daemon now answers, and moved.
+    let kinds: Vec<&str> = frames
+        .iter()
+        .map(|frame| frame["frame"].as_str().unwrap())
+        .collect();
+    let resync = kinds.iter().position(|kind| *kind == "resync").unwrap();
+    assert_eq!(kinds.last(), Some(&"meta_snapshot"), "{kinds:?}");
+    assert!(resync > 0, "{kinds:?}");
+    let library_after = daemon.get("/api/status")["artifacts_revision"].clone();
+    assert_eq!(frames.last().unwrap()["artifacts_revision"], library_after);
+    assert_ne!(library_after, library_before);
+
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+    // The next start: alpha alone, and no folder of beta.
+    let daemon = home.spawn(&[]);
+    assert_eq!(names(&daemon.get("/api/stores")), ["alpha"]);
+    assert_eq!(natives(&daemon.get("/api/sessions")), [BASIC_SESSION]);
+    assert_eq!(folders(&home), ["alpha"]);
+    drop(daemon);
+}
+
+/// The last store of a daemon deleted: the daemon goes on serving (it can be
+/// read and can take a reload), and stops on its signal.
+#[test]
+fn a_daemon_whose_last_store_is_deleted_serves_on_until_it_is_stopped() {
+    let home = Home::new();
+    let root = home.root("b", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "beta live", |stores| {
+        row(stores, "beta").is_some_and(|row| row["state"] == "live")
+    });
+    home.write_record(json!([]));
+    let (status, answer) = daemon.post("/api/stores/beta/delete", &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(names(&daemon.get("/api/stores")), Vec::<String>::new());
+    assert_eq!(natives(&daemon.get("/api/sessions")), Vec::<String>::new());
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+}
+
+/// The door's refusals: a store the record on disk still names (409), the
+/// home store (400), a name no store has (404). Each changes nothing.
+#[test]
+fn the_door_refuses_a_store_the_record_names_the_home_store_and_an_unknown_name() {
+    let home = Home::new();
+    two_stores(&home);
+    let daemon = home.spawn(&[]);
+    let origin = &daemon.origin;
+    let (status, body) = request(origin, "POST", "/api/stores/beta/delete", Some(&json!({})));
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = request(origin, "POST", "/api/stores/_home/delete", Some(&json!({})));
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = request(origin, "POST", "/api/stores/gamma/delete", Some(&json!({})));
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(folders(&home), ["alpha", "beta"]);
+    assert_eq!(names(&daemon.get("/api/stores")), ["alpha", "beta"]);
+    drop(daemon);
+}
+
+/// A daemon that died before its rename finds the store in the record's
+/// `delete` at its next start; one that died after it finds the renamed
+/// folder. Both are gone before the first answer.
+#[test]
+fn a_start_deletes_what_the_record_deletes_and_what_a_delete_left_before_it_answers() {
+    let home = Home::new();
+    let (alpha, _) = two_stores(&home);
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(folders(&home), ["alpha", "beta"]);
+    let left = home.stores_root().join(".deleting-gamma-1764100000000");
+    std::fs::create_dir_all(left.join("store.ledger")).unwrap();
+    std::fs::write(left.join("store.db"), b"what a delete left").unwrap();
+    home.write_record_deleting(json!([alpha]), &["beta"]);
+
+    let daemon = home.spawn(&[]);
+    let stores = daemon.get("/api/stores");
+    assert_eq!(names(&stores), ["alpha"], "{stores}");
+    assert_eq!(folders(&home), ["alpha"]);
+    assert_eq!(natives(&daemon.get("/api/sessions")), [BASIC_SESSION]);
+    drop(daemon);
+}

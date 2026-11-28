@@ -204,7 +204,9 @@ pub struct ReloadResponse {
 }
 
 /// One store's change in a [`ReloadResponse`]. A `deleted` store carries its
-/// figures as the delete door answers them; no other change carries them.
+/// figures as the delete door answers them; no other change carries them. A
+/// figure the door answers `null` (`bytes` of a store never measured) is left
+/// out here instead: a reader takes absent and `null` as one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct ReloadedStore {

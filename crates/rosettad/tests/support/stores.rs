@@ -109,6 +109,12 @@ impl Home {
         std::fs::write(&self.record, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
     }
 
+    /// Write the record of stores with a `delete` list.
+    pub fn write_record_deleting(&self, stores: serde_json::Value, delete: &[&str]) {
+        let record = serde_json::json!({ "format": 2, "stores": stores, "delete": delete });
+        std::fs::write(&self.record, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    }
+
     /// `<db>.stores`, where every store's folder lives.
     pub fn stores_root(&self) -> PathBuf {
         PathBuf::from(format!("{}.stores", self.db.display()))

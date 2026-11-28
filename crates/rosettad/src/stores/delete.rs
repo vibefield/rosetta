@@ -1,33 +1,198 @@
-//! Deleting one store: mark it `deleting`, stop its engine and
-//! its workers, drop it from the hub and the store set, rename its folder to
-//! `.deleting-<name>-<ms>` and fsync the parent, then remove the folder. The
-//! same steps run for a name in the record's `delete` at every start, before
-//! any engine starts and before the first HTTP answer, and for every
-//! `.deleting-*` folder a daemon left behind.
+//! Deleting one store. One function, reached three ways: the door
+//! (`POST /api/stores/{name}/delete`), a reload whose record names the store in
+//! `delete`, and the start-up sweep.
 //!
-//! Not built yet: the door answers 503, and the start-up sweep removes
-//! nothing. A folder named in `delete` is listed `deleting` and is not served.
+//! Under the enrollment mutex, in this order:
+//! 1. the store is marked `deleting`;
+//! 2. its engine is stopped and the daemon waits until it has ended: its
+//!    writer finished its current commit, its search worker was joined and
+//!    its projection lock let go;
+//! 3. it leaves the hub (every meta reader resyncs; a reader of a session it
+//!    owned resyncs, then reads another owner or `not_found`);
+//! 4. it leaves the served set, and what the daemon kept to answer for it
+//!    (its projection reader, its search, its image cache) is dropped;
+//! 5. its folder is renamed `.deleting-<name>-<ms>` and the parent is synced:
+//!    from here nothing of it is listed or served;
+//! 6. the renamed folder is removed. The answer waits at most five seconds for
+//!    that; past them removal goes on in the background, and the next start
+//!    finishes it.
+//!
+//! A name in the record's `delete` is deleted at every start before any engine
+//! starts and before the first HTTP answer, and every `.deleting-*` folder a
+//! daemon left is removed then too. Nothing outside the store's own folder is
+//! ever touched: the name is the record's grammar (or exactly `_legacy`, whose
+//! folder is `.legacy`), and the folder must be a real directory whose
+//! canonical parent is `<db>.stores` (`paths::resolve_folder`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use rosetta_protocol::DeleteStoreResponse;
 use rosetta_server::ControlError;
 
+use crate::engine::now_ms;
 use crate::stores::Record;
-use crate::stores::set::Stores;
+use crate::stores::paths::{
+    HOME, LEGACY, deleting_name, deleting_of, is_store_name, resolve_folder,
+};
+use crate::stores::set::{Life, Stores};
 
-/// The door and a reload's step 4: delete the store `name`.
+/// How long a delete waits for the store's engine to stop.
+const STOP_WAIT: Duration = Duration::from_secs(60);
+/// How long the answer waits for the renamed folder to be removed.
+const REMOVE_WAIT: Duration = Duration::from_secs(5);
+
+/// The door: delete the store `name`, refused while the record on disk still
+/// names it in `stores`.
 pub(crate) fn delete(stores: &Stores, name: &str) -> Result<DeleteStoreResponse, ControlError> {
     let _enrollment = stores.enrollment();
-    // A delete drops the store from the hub before the store set, once built.
-    let _ = (stores.hub(), name);
-    Err(ControlError::ShuttingDown)
+    if name == HOME {
+        return Err(ControlError::Invalid(
+            "the home store is deleted with its data root, never alone".to_string(),
+        ));
+    }
+    if !(is_store_name(name) || name == LEGACY) {
+        return Err(ControlError::NotFound(format!("no store named {name:?}")));
+    }
+    let record = stores.reread().map_err(|error| {
+        ControlError::Conflict(format!(
+            "{error}; a store is deleted only once the record no longer names it"
+        ))
+    })?;
+    if record.store(name).is_some() {
+        return Err(ControlError::Conflict(format!(
+            "store {name:?} is still named in the record's stores; a store is deleted only once the record no longer names it"
+        )));
+    }
+    delete_locked(stores, name)
 }
 
-/// The start-up sweep of the record's `delete` and of `.deleting-*` folders.
-/// Called before any engine starts and before the transport binds. It removes
-/// nothing yet: every folder stays where it is.
+/// The delete's six steps, the enrollment mutex held by the caller (the door,
+/// or a reload's step 4).
+pub(crate) fn delete_locked(
+    stores: &Stores,
+    name: &str,
+) -> Result<DeleteStoreResponse, ControlError> {
+    let folder = store_folder(stores.root(), name)?;
+    let (sessions, bytes) = stores.figures(name);
+    // 1. Marked: listed `deleting`, and an engine that joins now is stopped.
+    stores.set_life(name, Life::Deleting);
+    // 2. Its engine stops, and its writer and workers are joined.
+    if let Err(error) = stores.stop_engine(name, STOP_WAIT) {
+        stores.set_life(name, Life::Failed(error.clone()));
+        return Err(ControlError::Internal(error));
+    }
+    // 3. The hub first, then the set: a reader finds no session of it before
+    // its handle goes.
+    stores.hub().remove_store(name, now_ms());
+    // 4. Its handle, its readers and its image cache.
+    if let Some(set) = stores.served_set() {
+        set.remove(name);
+    }
+    stores.take_served(name);
+    // 5. Out of every list and every route.
+    let renamed = rename_aside(stores.root(), name, &folder).map_err(ControlError::Internal)?;
+    stores.forget(name);
+    // 6. Removed, or left to finish in the background.
+    let removed = remove_within(renamed, REMOVE_WAIT);
+    Ok(DeleteStoreResponse {
+        deleted: name.to_string(),
+        sessions,
+        bytes,
+        removed,
+    })
+}
+
+/// The folder of store `name`, or why it is not deleted: no folder is a
+/// store this daemon does not have (404); a folder that is a link, not a
+/// directory or not a direct child of `<db>.stores` is refused (400).
+fn store_folder(root: &Path, name: &str) -> Result<PathBuf, ControlError> {
+    let candidate = if name == LEGACY {
+        root.join(".legacy")
+    } else {
+        root.join(name)
+    };
+    if std::fs::symlink_metadata(&candidate).is_err() {
+        return Err(ControlError::NotFound(format!("no store named {name:?}")));
+    }
+    resolve_folder(root, name).map_err(ControlError::Invalid)
+}
+
+/// Rename `folder` (store `name`'s) to `.deleting-<name>-<ms>` beside it and
+/// sync the parent, so the rename outlives a crash.
+fn rename_aside(root: &Path, name: &str, folder: &Path) -> Result<PathBuf, String> {
+    let target = root.join(deleting_name(name, now_ms() as u64));
+    std::fs::rename(folder, &target).map_err(|error| {
+        format!(
+            "store {name:?}: renaming {} to {}: {error}",
+            folder.display(),
+            target.display()
+        )
+    })?;
+    std::fs::File::open(root)
+        .and_then(|parent| parent.sync_all())
+        .map_err(|error| format!("store {name:?}: syncing {}: {error}", root.display()))?;
+    Ok(target)
+}
+
+/// Remove `folder` on a thread of its own and wait for it at most `wait`.
+/// `true` once it is gone; `false` when it is still being removed (it goes on)
+/// or could not be (the next start removes it).
+fn remove_within(folder: PathBuf, wait: Duration) -> bool {
+    let (done, finished) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("rosettad-store-remove".to_string())
+        .spawn(move || {
+            let outcome = std::fs::remove_dir_all(&folder);
+            if let Err(error) = &outcome {
+                eprintln!(
+                    "removing {}: {error}; the next start removes it",
+                    folder.display()
+                );
+            }
+            let _ = done.send(outcome.is_ok());
+        });
+    if spawned.is_err() {
+        return false;
+    }
+    finished.recv_timeout(wait).unwrap_or(false)
+}
+
+/// The start-up sweep, before any engine starts and before the transport
+/// binds: every store the record names in `delete` whose folder is still there
+/// is renamed and removed, then every `.deleting-*` folder a daemon left. A
+/// folder the delete may not touch (a link, a file) is said and left.
 pub(crate) fn sweep_at_start(stores_root: &Path, record: &Record) -> Result<(), String> {
-    let _ = (stores_root, record);
+    for name in &record.delete {
+        let folder = match store_folder(stores_root, name) {
+            Ok(folder) => folder,
+            Err(ControlError::NotFound(_)) => continue,
+            Err(error) => {
+                eprintln!("--enroll: store {name:?} in delete is left as it is: {error:?}");
+                continue;
+            }
+        };
+        rename_aside(stores_root, name, &folder)?;
+    }
+    let Ok(read) = std::fs::read_dir(stores_root) else {
+        return Ok(());
+    };
+    for entry in read.filter_map(Result::ok) {
+        let left = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| deleting_of(name).is_some());
+        // A link is never followed and never removed.
+        if !left || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        std::fs::remove_dir_all(entry.path())
+            .map_err(|error| format!("removing {}: {error}", entry.path().display()))?;
+    }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "delete_tests.rs"]
+mod tests;

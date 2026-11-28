@@ -42,7 +42,7 @@ use crate::engine::now_ms;
 use crate::enroll::Enrollment;
 use crate::stores::engine::{self, EngineParts, EngineSpec, Transport};
 use crate::stores::paths::{StorePaths, stores_root};
-use crate::stores::set::{Life, Served, Stores};
+use crate::stores::set::{Life, Running, Served, Stores};
 use crate::stores::{Record, delete, split};
 
 use super::turn::Turns;
@@ -76,6 +76,18 @@ enum Word {
     /// meanwhile. The flag stops the rebuild.
     Rebuilding(String, Arc<AtomicBool>),
     Ended(String, Result<(), String>),
+}
+
+/// An engine a delete stopped may end with an error (a start it was refused):
+/// that is the delete's doing, not a failure of the store.
+trait FilterDeleted {
+    fn filter_deleted(self, deleted: bool) -> Result<(), String>;
+}
+
+impl FilterDeleted for Result<(), String> {
+    fn filter_deleted(self, deleted: bool) -> Result<(), String> {
+        if deleted { Ok(()) } else { self }
+    }
 }
 
 /// How often a daemon that waits for no engine looks at its stop signal.
@@ -165,7 +177,7 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
         .collect();
     served_names.extend(retired.iter().cloned());
     hub.set_stores(served_names);
-    let stores = Arc::new(Stores::new(&db, record.clone(), hub.clone()));
+    let stores = Arc::new(Stores::new(&db, record.clone(), hub.clone()).with_home(&flags.home));
     let mut retired_handles = Vec::new();
     for name in &retired {
         if let Some(handle) = serve_retired(&db, name, &hub, &stores)? {
@@ -213,6 +225,7 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
             };
             let ended = daemon_tx.clone();
             let rebuild = crate::stores::rebuild::needed(&spec.db)?;
+            stores.engine_started(&name);
             let (record, db, turns) = (&record, &db, turns.clone());
             let thread = std::thread::Builder::new()
                 .name(format!("rosettad-store-{name}"))
@@ -335,6 +348,20 @@ fn join(
     stop: &StopFlags,
     stopping: &AtomicBool,
 ) -> Result<(), String> {
+    // A store deleted while it rebuilt or started never joins: its engine
+    // stops at once.
+    if stores.is_deleting(&store.name) {
+        store.parts.stop.store(true, Ordering::SeqCst);
+        let _ = store.go.send(Err("the store is being deleted".to_string()));
+        return Ok(());
+    }
+    stores.running(
+        &store.name,
+        Running {
+            stop: store.parts.stop.clone(),
+            cancel: store.parts.cancel.clone(),
+        },
+    );
     let (served_now, handle) = served(&store.name, &store.parts);
     stores.serve(&store.name, served_now);
     set.insert(Arc::new(handle));
@@ -430,6 +457,13 @@ fn run_transport(
             Ok(Word::Ready(store)) => handed.push(*store),
             Ok(Word::Rebuilding(name, stop)) => {
                 stores.set_life(&name, Life::Rebuilding);
+                stores.running(
+                    &name,
+                    Running {
+                        stop: stop.clone(),
+                        cancel: None,
+                    },
+                );
                 rebuilding.push(name);
                 stop_flags
                     .lock()
@@ -438,6 +472,7 @@ fn run_transport(
             }
             Ok(Word::Ended(name, outcome)) => {
                 ended += 1;
+                stores.engine_ended(&name);
                 let rebuilt = rebuilding.contains(&name);
                 rebuilding.retain(|rebuilt| rebuilt != &name);
                 late.retain(|store| store.name != name);
@@ -540,6 +575,13 @@ fn run_transport(
         };
         let (served_now, handle) = served(name, &store.parts);
         stores.serve(name, served_now);
+        stores.running(
+            name,
+            Running {
+                stop: store.parts.stop.clone(),
+                cancel: store.parts.cancel.clone(),
+            },
+        );
         handles.push(Arc::new(handle));
     }
     handles.extend(retired);
@@ -554,6 +596,7 @@ fn run_transport(
     let roll_call = Arc::new(ConsentGate::new());
     let control: Arc<dyn rosetta_server::StoreControl> = stores.clone();
     let set = Arc::new(StoreSet::new(handles));
+    stores.attach_set(set.clone());
     let mut order: Vec<String> = record
         .stores
         .iter()
@@ -607,19 +650,29 @@ fn run_transport(
     // The roll call: counts of every registered kind's own root, never armed.
     publish_roll_call(flags, record, &roll_call);
 
-    // Serve until every engine has ended. A daemon that started no engine (a
-    // record that names no store: its folders are served read-only) serves
-    // until it is stopped, so it can be read and can take a reload.
-    let serves_alone = engines == 0 && flags.ticks.is_none();
+    // Serve until every engine has ended by itself, or a stop signal (or a
+    // finite run) ended the last. An engine a delete stopped does not end the
+    // daemon: a daemon left with no engine (a record that names no store, or
+    // whose last store was deleted) serves until it is stopped, so it can be
+    // read and can take a reload.
     let mut failure = rebuild_failure;
+    let mut ended_by_itself = false;
+    let serves_on = |ended_by_itself: bool| {
+        !(stopping.load(Ordering::SeqCst) || flags.ticks.is_some() || ended_by_itself)
+    };
     loop {
-        if engines_left == 0 && !(serves_alone && !stopping.load(Ordering::SeqCst)) {
+        if engines_left == 0 && !serves_on(ended_by_itself) {
             break;
         }
         match words.recv_timeout(STOP_POLL) {
             Ok(Word::Ended(name, outcome)) => {
                 engines_left -= 1;
-                if let Err(error) = outcome {
+                // Read before the end is told: the delete waits for it, then
+                // forgets the store.
+                let deleted = stores.is_deleting(&name);
+                ended_by_itself = !deleted;
+                stores.engine_ended(&name);
+                if let Err(error) = outcome.filter_deleted(deleted) {
                     eprintln!("store {name:?}: {error}");
                     stores.set_life(&name, Life::Failed(error.clone()));
                     failure.get_or_insert(error);
@@ -640,7 +693,7 @@ fn run_transport(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             // No engine is left to say a word: only the stop signal ends it.
-            Err(mpsc::RecvTimeoutError::Disconnected) if serves_alone => {
+            Err(mpsc::RecvTimeoutError::Disconnected) if serves_on(ended_by_itself) => {
                 std::thread::sleep(STOP_POLL);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,

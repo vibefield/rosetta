@@ -16,8 +16,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use rosetta_protocol::{
     DeleteStoreResponse, ReloadResponse, StoreRow, StoreSession, StoreSessionsResponse,
@@ -26,7 +27,7 @@ use rosetta_protocol::{
 use rosetta_search::{SearchBackend, SearchState};
 use rosetta_server::{
     ControlError, DaemonHealth, FootprintSource, HOME_STORE, Hub, IngestPhase, ProjectionReader,
-    StoreControl,
+    StoreControl, StoreSet,
 };
 
 use crate::engine::now_ms;
@@ -51,6 +52,9 @@ pub(crate) enum Life {
     /// Its projection is rebuilt from its ledger before its engine opens it,
     /// while the other stores serve.
     Rebuilding,
+    /// It is being deleted: its engine is stopped and it leaves the hub, the
+    /// served set and its folder, in that order.
+    Deleting,
 }
 
 /// What the daemon keeps of a store it serves, to answer for it.
@@ -66,6 +70,39 @@ pub(crate) struct Served {
 struct Entry {
     life: Life,
     served: Option<Served>,
+    /// The engine's stop flags once the daemon knows them (its parts, or its
+    /// rebuild's flag while it rebuilds).
+    running: Option<Running>,
+    /// Whether an engine was started for the store and has not ended yet.
+    engine: bool,
+}
+
+impl Entry {
+    fn new(life: Life) -> Self {
+        Self {
+            life,
+            served: None,
+            running: None,
+            engine: false,
+        }
+    }
+}
+
+/// How the daemon stops one store's engine: its stop flag, and cold
+/// control's cancel flag with it.
+#[derive(Clone)]
+pub(crate) struct Running {
+    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Running {
+    fn raise(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The sources an engine reads, as it says them once this start's consent is
@@ -105,9 +142,15 @@ impl Reading {
 pub(crate) struct Stores {
     /// `<db>.stores`.
     root: PathBuf,
+    /// The home the record's roots resolve against, for a record read again.
+    home: PathBuf,
     record: Mutex<Record>,
     hub: Arc<Hub>,
     entries: Mutex<BTreeMap<String, Entry>>,
+    /// Signalled whenever an engine ends.
+    ended: Condvar,
+    /// The served set the transport routes through, once it binds.
+    set: Mutex<Option<Arc<StoreSet>>>,
     /// Held by a reload and a delete for as long as they change the set.
     enrollment: Mutex<()>,
     /// A daemon of one store: what its engine reads, which its one row lists
@@ -142,24 +185,139 @@ impl Stores {
         let entries = record
             .stores
             .iter()
-            .map(|store| {
-                (
-                    store.name.clone(),
-                    Entry {
-                        life: Life::Starting,
-                        served: None,
-                    },
-                )
-            })
+            .map(|store| (store.name.clone(), Entry::new(Life::Starting)))
             .collect();
         Self {
             root: stores_root(db),
+            home: PathBuf::new(),
             record: Mutex::new(record),
             hub,
             entries: Mutex::new(entries),
+            ended: Condvar::new(),
+            set: Mutex::new(None),
             enrollment: Mutex::new(()),
             reading: None,
         }
+    }
+
+    /// The home the record's roots resolve against when it is read again.
+    pub(crate) fn with_home(mut self, home: &Path) -> Self {
+        self.home = home.to_path_buf();
+        self
+    }
+
+    /// `<db>.stores`.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The record as it reads on disk now, at the path the daemon started
+    /// from.
+    pub(crate) fn reread(&self) -> Result<Record, String> {
+        let path = lock(&self.record).path.clone();
+        crate::stores::load(&path, &crate::registry(), &self.home)
+    }
+
+    /// The served set the transport routes through, from its bind on.
+    pub(crate) fn attach_set(&self, set: Arc<StoreSet>) {
+        *lock(&self.set) = Some(set);
+    }
+
+    pub(crate) fn served_set(&self) -> Option<Arc<StoreSet>> {
+        lock(&self.set).clone()
+    }
+
+    /// An engine was started for `name`.
+    pub(crate) fn engine_started(&self, name: &str) {
+        let mut entries = lock(&self.entries);
+        let entry = entries
+            .entry(name.to_string())
+            .or_insert_with(|| Entry::new(Life::Starting));
+        entry.engine = true;
+        entry.running = None;
+    }
+
+    /// How to stop `name`'s engine, as the daemon learnt it. A store being
+    /// deleted is stopped at once.
+    pub(crate) fn running(&self, name: &str, running: Running) {
+        let mut entries = lock(&self.entries);
+        let entry = entries
+            .entry(name.to_string())
+            .or_insert_with(|| Entry::new(Life::Starting));
+        if entry.life == Life::Deleting {
+            running.raise();
+        }
+        entry.running = Some(running);
+    }
+
+    /// `name`'s engine ended.
+    pub(crate) fn engine_ended(&self, name: &str) {
+        if let Some(entry) = lock(&self.entries).get_mut(name) {
+            entry.engine = false;
+            entry.running = None;
+        }
+        self.ended.notify_all();
+    }
+
+    /// Whether `name` is being deleted, so its engine must not join.
+    pub(crate) fn is_deleting(&self, name: &str) -> bool {
+        lock(&self.entries)
+            .get(name)
+            .is_some_and(|entry| entry.life == Life::Deleting)
+    }
+
+    /// Stop `name`'s engine and wait, at most `wait`, until it has ended: its
+    /// writer finished its current commit and its workers were joined. A store
+    /// with no engine (retired, or ended) has nothing to stop.
+    pub(crate) fn stop_engine(&self, name: &str, wait: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + wait;
+        let mut entries = lock(&self.entries);
+        loop {
+            let Some(entry) = entries.get(name).filter(|entry| entry.engine) else {
+                return Ok(());
+            };
+            // Raised at every wake: flags a joining engine hands later are
+            // raised too.
+            if let Some(running) = &entry.running {
+                running.raise();
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "store {name:?}: its engine did not stop within {} s",
+                    wait.as_secs()
+                ));
+            }
+            let slice = (deadline - now).min(Duration::from_millis(100));
+            entries = self
+                .ended
+                .wait_timeout(entries, slice)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The figures a delete answers for `name`: the top-level sessions it
+    /// owns and its folder's size, `None` when it was never measured.
+    pub(crate) fn figures(&self, name: &str) -> (u64, Option<u64>) {
+        let record = lock(&self.record);
+        let entries = lock(&self.entries);
+        let row = self.row(name, &record, &entries);
+        (row.sessions, row.bytes)
+    }
+
+    /// `name` is no longer served: what the daemon kept to answer for it is
+    /// dropped (its projection reader and search with it).
+    pub(crate) fn take_served(&self, name: &str) {
+        if let Some(entry) = lock(&self.entries).get_mut(name) {
+            entry.served = None;
+        }
+    }
+
+    /// `name` is gone: it leaves the list and the record the daemon runs.
+    pub(crate) fn forget(&self, name: &str) {
+        lock(&self.entries).remove(name);
+        lock(&self.record).stores.retain(|store| store.name != name);
     }
 
     /// Whether this is a daemon of one store, which reads its sets from no
@@ -186,10 +344,7 @@ impl Stores {
     pub(crate) fn set_life(&self, name: &str, life: Life) {
         lock(&self.entries)
             .entry(name.to_string())
-            .or_insert(Entry {
-                life: Life::Starting,
-                served: None,
-            })
+            .or_insert_with(|| Entry::new(Life::Starting))
             .life = life;
     }
 
@@ -197,10 +352,9 @@ impl Stores {
     /// retired folder) it was opened read-only.
     pub(crate) fn serve(&self, name: &str, served: Served) {
         let mut entries = lock(&self.entries);
-        let entry = entries.entry(name.to_string()).or_insert(Entry {
-            life: Life::Serving,
-            served: None,
-        });
+        let entry = entries
+            .entry(name.to_string())
+            .or_insert_with(|| Entry::new(Life::Serving));
         if matches!(entry.life, Life::Starting | Life::Rebuilding) {
             entry.life = Life::Serving;
         }
@@ -236,7 +390,8 @@ impl Stores {
         let spec = record.store(name);
         let entry = entries.get(name);
         let served = entry.and_then(|entry| entry.served.as_ref());
-        let state = if record.delete.iter().any(|deleted| deleted == name) {
+        let deleting = entry.is_some_and(|entry| entry.life == Life::Deleting);
+        let state = if deleting || record.delete.iter().any(|deleted| deleted == name) {
             StoreState::Deleting
         } else if spec.is_none() && record.format != crate::enroll::ENROLLMENT_FORMAT {
             StoreState::Retired
@@ -244,6 +399,7 @@ impl Stores {
             match entry.map(|entry| &entry.life) {
                 None | Some(Life::Starting) => StoreState::Starting,
                 Some(Life::Rebuilding) => StoreState::Rebuilding,
+                Some(Life::Deleting) => StoreState::Deleting,
                 Some(Life::Failed(_)) => StoreState::Failed,
                 Some(Life::Serving) => match served.and_then(|served| served.health.as_ref()) {
                     Some(health)
