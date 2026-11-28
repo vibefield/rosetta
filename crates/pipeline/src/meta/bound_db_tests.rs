@@ -628,3 +628,57 @@ fn a_member_busy_past_the_bound_leaves_the_members_after_it_unread() {
     }
     assert_eq!(instrument.snapshot().get(Metric::SqliteCopies), 0);
 }
+
+#[test]
+fn a_parent_stands_for_a_missing_root_and_the_tree_stops_at_its_depth() {
+    let world = World::new();
+    let conn = world.shared(&[("p", "/w/p")]);
+    // A child whose row names its parent and no root: the parent stands for
+    // the root it does not give.
+    conn.execute(
+        "INSERT INTO sessions VALUES ('c', 'p', NULL, '/w/c', 'c')",
+        [],
+    )
+    .unwrap();
+    // A line of generations below `g0`, deeper than the walk follows.
+    conn.execute(
+        "INSERT INTO sessions VALUES ('g0', NULL, NULL, '/w/g', 'g0')",
+        [],
+    )
+    .unwrap();
+    for depth in 1..=MAX_TREE_DEPTH + 5 {
+        conn.execute(
+            "INSERT INTO sessions VALUES (?1, ?2, 'g0', '/w/g', ?1)",
+            [format!("g{depth}"), format!("g{}", depth - 1)],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let inventory = listed(&["agent.db"]);
+    let instrument = Instrument::new();
+    let ask = |sessions: &[&str]| {
+        asked(
+            &STORED,
+            &world.root,
+            &inventory,
+            &take_in(sessions, &[]),
+            &instrument,
+        )
+    };
+
+    // Named alone, the child opens nothing: its parent is not taken in. The
+    // database holds it, so it is not among the ids no database holds.
+    let found = ask(&["c"]);
+    assert!(found.sessions.is_empty() && found.confirmed.is_empty());
+    assert!(found.not_found.is_empty());
+    // Named with its parent, or found down the parent column from it, it
+    // opens with it.
+    assert_eq!(ask(&["p", "c"]).sessions, strings(&["c", "p"]));
+    assert_eq!(ask(&["p"]).sessions, strings(&["c", "p"]));
+
+    // The walk follows the deepest generations it allows and stops there.
+    let expected: BTreeSet<String> = (0..=MAX_TREE_DEPTH)
+        .map(|depth| format!("g{depth}"))
+        .collect();
+    assert_eq!(ask(&["g0"]).sessions, expected);
+}
