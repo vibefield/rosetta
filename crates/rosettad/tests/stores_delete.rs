@@ -4,6 +4,8 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -315,4 +317,155 @@ fn a_deleted_stores_picture_and_its_rendition_answer_404_and_leave_nothing() {
     assert_eq!(status_of(&daemon.origin, &rendition), 404);
     assert_eq!(folders(&home), ["alpha"]);
     drop(daemon);
+}
+
+/// A picture of `side` x `side` pixels whose bytes do not compress away, so
+/// that making its renditions takes a while.
+fn big_png(side: u32) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(side, side, |x, y| {
+        let v = x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503) ^ (x * y);
+        image::Rgb([v as u8, (v >> 8) as u8, (v >> 16) as u8])
+    });
+    let mut bytes = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bytes
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Append a large picture to the tool session's transcript at `path`.
+fn append_big_picture(path: &std::path::Path) {
+    let mut lines = std::fs::read_to_string(path).unwrap();
+    lines.push_str(
+        &json!({
+            "type": "user",
+            "parentUuid": "85acd8c4-dd52-415f-b562-fc3de3418ed7",
+            "isSidechain": false,
+            "message": {"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                    "data": base64(&big_png(1200))}},
+            ]},
+            "uuid": "44444444-4444-4444-4444-444444444444",
+            "timestamp": "2026-08-25T02:35:20.000Z",
+            "sessionId": TOOL_SESSION,
+            "version": "2.1.241",
+            "cwd": "/private/tmp/rosetta-farm/tool-use/project",
+            "gitBranch": "HEAD",
+            "userType": "external",
+        })
+        .to_string(),
+    );
+    lines.push('\n');
+    std::fs::write(path, lines).unwrap();
+}
+
+/// Renditions of a store's picture still being made when the store is
+/// deleted never bring its folder back: after the delete only the other
+/// store's folder is there, the deleted store is listed no more, and every
+/// rendition asked after the delete answered is 404. Three rounds, eight
+/// readers asking for a fresh rendition across each delete.
+#[test]
+fn a_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
+    for round in 0..3 {
+        let home = Home::new();
+        let a = home.root("a", &["basic-chat"]);
+        let b = home.root("b", &["tool-use"]);
+        append_big_picture(&transcript(&b, TOOL_SESSION));
+        let alpha = json!({ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] });
+        let beta = json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": b }] });
+        home.write_record(json!([alpha.clone(), beta]));
+        let daemon = home.spawn(&[]);
+        daemon.wait_for("/api/stores", "both live", |stores| {
+            ["alpha", "beta"]
+                .iter()
+                .all(|name| row(stores, name).is_some_and(|row| row["state"] == "live"))
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let picture = loop {
+            if let Some(name) = store_members(&home.store("beta"))
+                .into_iter()
+                .find(|name| name.ends_with(".png"))
+            {
+                break name;
+            }
+            assert!(Instant::now() < deadline, "beta never held the picture");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let path = format!("/api/assets/{picture}?image=full&retry=1");
+        assert_eq!(status_of(&daemon.origin, &path), 200);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let deleted_at = Arc::new(Mutex::new(None::<Instant>));
+        let late = Arc::new(AtomicUsize::new(0));
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let (stop, origin, path) = (stop.clone(), daemon.origin.clone(), path.clone());
+                let (deleted_at, late) = (deleted_at.clone(), late.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let asked = Instant::now();
+                        let code = status_of(&origin, &path);
+                        let after = deleted_at.lock().unwrap().is_some_and(|at| asked > at);
+                        if code == 200 && after {
+                            late.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(1500));
+        home.write_record(json!([alpha]));
+        let (status, answer) = daemon.post("/api/stores/beta/delete", &json!({}));
+        *deleted_at.lock().unwrap() = Some(Instant::now());
+        assert_eq!(status, 200, "{answer}");
+        std::thread::sleep(Duration::from_millis(1500));
+        stop.store(true, Ordering::SeqCst);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            folders(&home),
+            ["alpha"],
+            "round {round}: beta's folder came back: {:?}",
+            store_members(&home.store("beta"))
+        );
+        let stores = daemon.get("/api/stores");
+        assert_eq!(names(&stores), ["alpha"], "round {round}: {stores}");
+        assert_eq!(
+            late.load(Ordering::SeqCst),
+            0,
+            "round {round}: a rendition asked after the delete answered 200"
+        );
+        drop(daemon);
+    }
 }

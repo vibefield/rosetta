@@ -321,10 +321,23 @@ pub fn read_webp(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Write a cache file through a tempfile and a rename; never synced.
-/// Shared with the live-file cache.
+/// Shared with the live-file cache, whose folders it makes.
 pub fn write_cache(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| invalid("invalid cache path"))?;
     fs::create_dir_all(parent)?;
+    write_in(parent, path, bytes)
+}
+
+/// [`write_cache`] into a folder that must already be there. A projection
+/// rendition is written beside its base member in the asset root, and never
+/// makes that root again: a rendition still being made when its store's
+/// folder is deleted fails here instead of bringing the folder back.
+fn write_beside(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| invalid("invalid cache path"))?;
+    write_in(parent, path, bytes)
+}
+
+fn write_in(parent: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = tempfile::Builder::new()
         .prefix(TEMP_PREFIX)
         .tempfile_in(parent)?;
@@ -423,7 +436,7 @@ impl<'a> CacheWriter<'a> {
     }
 
     fn write(&mut self, variant: ImageVariant, bytes: &[u8]) -> io::Result<()> {
-        write_cache(&self.path(variant), bytes)?;
+        write_beside(&self.path(variant), bytes)?;
         self.files += 1;
         self.bytes += bytes.len() as u64;
         Ok(())
@@ -438,7 +451,7 @@ impl<'a> CacheWriter<'a> {
             .make_in(self.root, |path| fs::hard_link(&source, path))
             .and_then(|link| link.persist(&destination).map_err(|e| e.error));
         if linked.is_err() {
-            write_cache(&destination, &read_webp(&source)?)?;
+            write_beside(&destination, &read_webp(&source)?)?;
         }
         self.files += 1;
         Ok(())
