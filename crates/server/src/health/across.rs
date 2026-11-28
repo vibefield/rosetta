@@ -341,6 +341,15 @@ fn state_of(store: &StoreHandle, rows: Option<&StoresResponse>) -> StoreState {
     }
 }
 
+/// Whether the daemon's own row for a store, when it answers the store routes,
+/// calls it canonical: false while a reload that added or widened one of its
+/// sources waits for that source's first inventory. A store with no row has
+/// nothing more to say.
+fn row_ready(store: &StoreHandle, rows: Option<&StoresResponse>) -> bool {
+    rows.and_then(|rows| rows.stores.iter().find(|row| row.name == store.name))
+        .is_none_or(|row| row.canonical_ready)
+}
+
 /// `GET /api/status` for a state that serves more than one store.
 pub(crate) async fn status_across_stores(state: &AppState) -> StatusResponse {
     let stores = state.stores.all();
@@ -361,7 +370,7 @@ pub(crate) async fn status_across_stores(state: &AppState) -> StatusResponse {
         facts.push(StoreFacts {
             name: store.name.clone(),
             state: state_of(store, rows.as_ref()),
-            canonical_ready: canonical_ready(store).await,
+            canonical_ready: canonical_ready(store).await && row_ready(store, rows.as_ref()),
             health,
         });
     }
