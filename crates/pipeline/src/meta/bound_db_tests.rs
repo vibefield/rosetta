@@ -426,7 +426,12 @@ fn a_file_a_database_glob_matches_that_is_no_database_is_not_asked_kept_or_count
     // leaves it alone by its header, as a pass that reads everything does.
     assert!(!found.kept.contains_key("agent.db.fts_rebuild.lock"));
     assert!(keeps_database(&STORED, "agent.db.fts_rebuild.lock", &found));
-    assert!(!keeps_database(&STORED, "own/a.db", &found));
+    // The empty database of the chosen session's own is not kept either, so
+    // nothing of it is read. Its path is one the names admit, as its session
+    // is one the pass opens: the inventory leaves it alone by its header,
+    // and once the agent writes it, a change of it asks the databases again.
+    assert!(!found.kept.contains_key("own/a.db"));
+    assert!(keeps_database(&STORED, "own/a.db", &found));
     assert_eq!(
         instrument.snapshot().get(Metric::SqliteInPlaceReads),
         1,

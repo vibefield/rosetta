@@ -51,9 +51,11 @@
 //! ([`taken_in_rows`]), never asking it again. A database that did not
 //! answer the pick (it was gone, or busy past the reader's bound) opened
 //! nothing, and nothing of it is read in that pass. Its path is still one
-//! the pass's names admit ([`keeps_database`]), as is that of a shared
-//! database made after the pick: a later change of either asks the
-//! databases again, and what they open then is read.
+//! the pass's names admit ([`keeps_database`]), as is that of a database
+//! made after the pick, wherever the pick would have read it had it
+//! answered: a shared database, and a database of a session's own whose
+//! session the pick reads such a database for. A later change of either
+//! asks the databases again, and what they open then is read.
 //!
 //! A database glob also matches files that are no database: a lock or
 //! marker file an agent keeps beside its database, a database file still
@@ -113,6 +115,13 @@ pub(crate) struct DbSelection {
     /// bound is then one its names admit, whether or not it answered
     /// ([`keeps_database`]).
     asked: bool,
+    /// The sessions whose own database the pick reads whenever it is there
+    /// and answers: every session the pass opens and, once every shared
+    /// database answered, every named one no shared database holds; never
+    /// one a shared database keeps closed, nor one left out. A database of
+    /// one of theirs is one the names admit, whether or not it answered or
+    /// was there to ask ([`keeps_database`]).
+    owners: BTreeSet<String>,
 }
 
 /// Ask the runtime's shared databases, in place, which of the taken-in
@@ -256,6 +265,13 @@ fn expand_bounded(
         selection.kept.insert(file.relative_path.clone(), opens);
     }
 
+    // The sessions the loop above read a database of their own for, or
+    // would have where it is gone, busy or made only later. One its own row
+    // left out is not among them.
+    selection.owners = candidates
+        .into_iter()
+        .filter(|owner| !closed.contains(owner) && !selection.left_out.contains(owner))
+        .collect();
     selection.sessions.extend(owned.iter().cloned());
     selection.confirmed = selection.sessions.clone();
     if answered > 0 || !owned.is_empty() {
@@ -277,21 +293,25 @@ fn expand_bounded(
 
 /// Whether a pass that opens only chosen sessions keeps the database at
 /// `relative_path` among the files its names admit: a database the pick
-/// kept, and, once the pass asked the databases at all, every shared
-/// database the adapter reads bound, whether or not it answered the pick or
-/// was there to ask, so that a later change of it asks the databases again.
-/// What the pass reads of a database is only what it opened for the pick
-/// ([`taken_in_rows`]): nothing, of one that did not answer. A sidecar
-/// (`-wal`, `-shm`, `-journal`) goes with its database, and a member
-/// (`<db>#<native id>`) is asked about by its database. Pure: nothing is
-/// opened.
+/// kept, and, once the pass asked the databases at all, every database the
+/// pick would have read had it answered, whether or not it answered or was
+/// there to ask, so that a later change of it asks the databases again:
+/// every shared database the adapter reads bound, and a database of a
+/// session's own whose session is one the pick reads such a database for
+/// ([`DbSelection::owners`]). What the pass reads of a database is only what
+/// it opened for the pick ([`taken_in_rows`]): nothing, of one that did not
+/// answer. A sidecar (`-wal`, `-shm`, `-journal`) goes with its database,
+/// and a member (`<db>#<native id>`) is asked about by its database. Pure:
+/// nothing is opened.
 pub(crate) fn keeps_database(
     adapter: &dyn AgentAdapter,
     relative_path: &str,
     sel: &DbSelection,
 ) -> bool {
     let database = database_of(relative_path);
-    sel.kept.contains_key(database) || (sel.asked && is_bound_shared(adapter, database))
+    sel.kept.contains_key(database)
+        || (sel.asked
+            && (is_bound_shared(adapter, database) || is_chosen_own(adapter, database, sel)))
 }
 
 /// Whether the database at `relative_path` opened the session `native` when
@@ -328,6 +348,21 @@ fn is_bound_shared(adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
             is_database_stream(adapter, stream)
                 && adapter.database_owner(&stream.id, relative_path).is_none()
                 && adapter.bound_plan(&stream.id, &BTreeSet::new()).is_some()
+        })
+}
+
+/// Whether the file at `relative_path` is, by its path, a database of a
+/// session's own whose session is one the pick reads such a database for
+/// ([`DbSelection::owners`]). Pure: nothing is opened.
+fn is_chosen_own(adapter: &dyn AgentAdapter, relative_path: &str, sel: &DbSelection) -> bool {
+    adapter
+        .layout()
+        .matching_stream(relative_path)
+        .is_some_and(|stream| {
+            is_database_stream(adapter, stream)
+                && adapter
+                    .database_owner(&stream.id, relative_path)
+                    .is_some_and(|owner| sel.owners.contains(&owner))
         })
 }
 
