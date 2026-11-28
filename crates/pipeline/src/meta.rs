@@ -178,7 +178,8 @@ impl MetaReport {
     ///   is considered only when the names admit its file, when, for a
     ///   database the pick keeps, the databases' answer opens the member's
     ///   session, and when the pass did not refuse that member, by its own
-    ///   key. A member of a document goes with its document. So every path
+    ///   key, nor the file that holds it, by the file's own path. A member of
+    ///   a document goes with its document. So every path
     ///   the pass rostered is considered by its own key, save the one limit
     ///   below.
     /// - A runtime with no selection: no path.

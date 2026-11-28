@@ -28,10 +28,10 @@ pub struct AdmissionSources {
     /// The inventory's runtime has no selection, so it opened nothing.
     opened_nothing: bool,
     /// The sources the inventory refused for what they held, by the path
-    /// each is rostered by: a transcript's own path, and a member of a
-    /// document or of a database by its own `<file>#<native id>`, never by
-    /// the file that holds it. Only [`AdmissionSources::considered`] reads
-    /// them.
+    /// each is rostered by: a transcript's own path, a member of a document
+    /// or of a database by its own `<file>#<native id>`, never by the file
+    /// that holds it, and a file whose members have no identity of their own
+    /// by its own path. Only [`AdmissionSources::considered`] reads them.
     refused: BTreeSet<String>,
 }
 
@@ -78,7 +78,9 @@ impl AdmissionSources {
     /// `relative_path` is the rostered path as the caller holds it. A
     /// member's `<file>#<native id>` is split here at its first `#`, as the
     /// pipeline's own mappers split it: the names are asked by the file, and
-    /// the refused paths by the member's own key.
+    /// the refused paths by the member's own key and by its file, since a
+    /// file whose members have no identity of their own is refused by its
+    /// own path.
     pub(super) fn considered(&self, adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
         if !self.complete || self.opened_nothing {
             return false;
@@ -89,7 +91,10 @@ impl AdmissionSources {
                 !self.refused.contains(relative_path)
                     && match relative_path.split_once('#') {
                         None => names.admits(adapter, relative_path),
-                        Some((file, native)) => names.admits_member(adapter, file, native),
+                        Some((file, native)) => {
+                            !self.refused.contains(file)
+                                && names.admits_member(adapter, file, native)
+                        }
                     }
             }
         }

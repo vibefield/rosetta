@@ -682,3 +682,54 @@ fn a_parent_stands_for_a_missing_root_and_the_tree_stops_at_its_depth() {
         .collect();
     assert_eq!(ask(&["g0"]).sessions, expected);
 }
+
+#[test]
+fn a_member_of_a_file_refused_by_its_own_path_is_not_considered() {
+    let world = World::new();
+    drop(world.shared(&[("a", "/w/a"), ("b", "/w/b")]));
+    let runtime = runtime();
+    let selection = EffectiveSelection {
+        own: SourceFilters {
+            include: Some(FilterSet {
+                projects: CwdExclusions::default(),
+                sessions: strings(&["a"]),
+            }),
+            exclude: FilterSet::default(),
+        },
+        shadowed_by: Vec::new(),
+        root_read_whole: false,
+    };
+    let opts = IngestOptions {
+        selections: Some(Arc::new(
+            [(runtime.id.clone(), Arc::new(selection))]
+                .into_iter()
+                .collect::<Selections>(),
+        )),
+        ..IngestOptions::default()
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    let (mut report, files) = crate::meta_ingest_into(
+        &STORED,
+        &runtime,
+        &world.root,
+        &mut store,
+        &opts,
+        &Instrument::new(),
+        None,
+    )
+    .unwrap();
+    let rostered: Vec<&str> = files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert_eq!(rostered, ["agent.db#a"]);
+    assert!(report.considered(&STORED, "agent.db#a"));
+
+    // A file whose members have no identity of their own is refused by its
+    // own path. No member of it is then one the pass considered.
+    report
+        .admission_sources
+        .refused(BTreeSet::from(["agent.db".to_owned()]));
+    assert!(!report.considered(&STORED, "agent.db"));
+    assert!(!report.considered(&STORED, "agent.db#a"));
+}
