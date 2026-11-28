@@ -775,14 +775,21 @@ fn run_transport(
             }
             // A store a reload starts over a projection on another schema is
             // rebuilt from its ledger as at a start: listed `rebuilding` while
-            // the others serve (a retired folder's old handle answers its
-            // reads meanwhile), stopped by a delete, a restart or the stop
-            // signal, and joined once its engine hands its parts.
+            // the others serve, stopped by a delete, a restart or the stop
+            // signal, and joined once its engine hands its parts. As at a
+            // start nothing serves it meanwhile (a retired folder's read-only
+            // handle leaves the hub, then the set): the rebuild installs its
+            // projection only once nothing reads the old one.
             Ok(Word::Rebuilding(name, stop)) => {
                 if stores.is_deleting(&name) || stopping.load(Ordering::SeqCst) {
                     stop.store(true, Ordering::SeqCst);
                 } else {
                     stores.set_life(&name, Life::Rebuilding);
+                    if set.get(&name).is_some() {
+                        hub.remove_store(&name, now_ms());
+                        set.remove(&name);
+                    }
+                    stores.take_served(&name);
                 }
                 stores.running(
                     &name,

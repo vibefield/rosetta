@@ -233,7 +233,7 @@ fn apply_locked(
     let named = newly_named(&old, &new);
     let mut listed: BTreeSet<(String, String)> = BTreeSet::new();
     loop {
-        listed.extend(listed_of(&db, &named, &listed));
+        listed.extend(listed_of(stores, &db, &named, &listed));
         if named.iter().all(|(store, source, id)| {
             absent.contains(&(store.clone(), source.native.clone()))
                 || listed.contains(&(store.clone(), id.clone()))
@@ -300,7 +300,7 @@ fn apply_locked(
         set.set_order(&order);
     }
 
-    listed.extend(listed_of(&db, &named, &listed));
+    listed.extend(listed_of(stores, &db, &named, &listed));
     let selected = named
         .into_iter()
         .map(|(store, source, id)| {
@@ -544,7 +544,9 @@ fn read_only(db: &Path) -> Result<rusqlite::Connection, String> {
 /// state: such a session is not absent though the store that names it has
 /// none (its file is gone and another store holds what was read of it).
 fn held_anywhere(stores: &Stores, db: &Path, id: &str) -> bool {
-    Stores::folders(stores.root()).iter().any(|name| {
+    let folders = Stores::folders(stores.root());
+    // A store being rebuilt is not read (see `listed_of`).
+    folders.iter().filter(|name| !stores.rebuilding(name)).any(|name| {
         read_only(&StorePaths::of(db, name).db).is_ok_and(|conn| {
             conn.query_row("SELECT 1 FROM session WHERE id = ?1", [id], |_| Ok(()))
                 .is_ok()
@@ -555,15 +557,17 @@ fn held_anywhere(stores: &Stores, db: &Path, id: &str) -> bool {
 /// Of the sessions `named` names that `known` does not hold yet, the
 /// `(store, session id)` pairs whose store's projection holds them listed and
 /// published (the row is there and past pending): one read connection per
-/// store.
+/// store. A store being rebuilt lists nothing and its projection is not
+/// opened (its rebuild installs a new one once nothing reads the old).
 fn listed_of(
+    stores: &Stores,
     db: &Path,
     named: &[(String, Named, String)],
     known: &BTreeSet<(String, String)>,
 ) -> Vec<(String, String)> {
     let mut by_store: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
     for (store, _, id) in named {
-        if !known.contains(&(store.clone(), id.clone())) {
+        if !known.contains(&(store.clone(), id.clone())) && !stores.rebuilding(store) {
             by_store.entry(store).or_default().push(id);
         }
     }
