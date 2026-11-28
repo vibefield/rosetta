@@ -1,9 +1,10 @@
-//! The real adapters of two agents that keep their sessions in one shared
-//! database, read through the metadata and stream phases with one session
-//! taken in.
+//! The real adapters of three agents that keep their sessions in databases,
+//! read through the metadata and stream phases with one session taken in.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use rosetta_adapter_antigravity::AntigravityAdapter;
 use rosetta_adapter_hermes::HermesAdapter;
 use rosetta_adapter_opencode::OpenCodeAdapter;
 use rosetta_adapter_support::AgentAdapter;
@@ -11,7 +12,7 @@ use rosetta_core::ids;
 use rosetta_core::rows::RuntimeRow;
 use rosetta_pipeline::{Instrument, Metric, discover, expand_data_root};
 
-use super::{Run, plain, selected, taking_in};
+use super::{Locked, Run, plain, selected, taking_in};
 
 /// The 1.x tables OpenCode's plans read, as its 1.18.22 schema declares them
 /// (the columns no plan selects left out).
@@ -177,4 +178,164 @@ fn hermes_reads_one_session_beside_a_lock_file_its_database_glob_matches() {
     let text = picked.ledger_text();
     assert!(text.contains("tonatiuh") && text.contains("metztli"));
     assert!(!text.contains("citlali"), "{text}");
+}
+
+/// The two conversations of Antigravity's 1.4.12 fixtures put in one root.
+const CHOSEN: &str = "cd0b877e-f67e-4241-a1ba-f20ce86490cb";
+const OTHER: &str = "e1db60b7-12b8-427e-98d4-2e6925df6e04";
+
+fn antigravity_fixture(scenario: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../groundtruth/antigravity/fixtures/1.4.12/{scenario}/antigravity-cli"
+    ))
+}
+
+/// Copy the tree at `from` into `to`, leaving out shared-memory files, which
+/// a database rebuilds.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if !entry.file_name().to_string_lossy().ends_with("-shm") {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Every file under `dir`, relative to `root`.
+fn files_under(root: &Path, dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(root, &path));
+        } else {
+            files.push(path.strip_prefix(root).unwrap().display().to_string());
+        }
+    }
+    files
+}
+
+/// Antigravity's home with the `basic-chat` fixture's conversation and the
+/// `resume` fixture's beside it: each its folder and its own database, and
+/// both rows in the one summary index.
+fn antigravity_home() -> (tempfile::TempDir, PathBuf) {
+    let (home, root) = agent_home(&AntigravityAdapter);
+    copy_tree(&antigravity_fixture("basic-chat"), &root);
+    let other = antigravity_fixture("resume");
+    copy_tree(
+        &other.join(format!("brain/{OTHER}")),
+        &root.join(format!("brain/{OTHER}")),
+    );
+    for suffix in ["", "-wal"] {
+        std::fs::copy(
+            other.join(format!("conversations/{OTHER}.db{suffix}")),
+            root.join(format!("conversations/{OTHER}.db{suffix}")),
+        )
+        .unwrap();
+    }
+    // The other's summary row, from a copy of its index.
+    let copied = home.path().join("other-summaries");
+    copy_tree(&other, &copied);
+    let conn = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    conn.execute(
+        "ATTACH DATABASE ?1 AS other",
+        [copied
+            .join("conversation_summaries.db")
+            .display()
+            .to_string()],
+    )
+    .unwrap();
+    let added = conn
+        .execute(
+            "INSERT INTO main.conversation_summaries
+             SELECT * FROM other.conversation_summaries WHERE conversation_id = ?1",
+            [OTHER],
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    conn.execute_batch("DETACH DATABASE other").unwrap();
+    drop(conn);
+    (home, root)
+}
+
+#[test]
+fn antigravity_reads_one_conversation_in_place_and_answers_by_member_key() {
+    let (home, root) = antigravity_home();
+    let runtime = discovered(&AntigravityAdapter, home.path());
+    // Everything of the other conversation but its row in the shared index.
+    let mut closed = files_under(&root, &root.join(format!("brain/{OTHER}")));
+    closed.push(format!("conversations/{OTHER}.db"));
+    closed.push(format!("conversations/{OTHER}.db-wal"));
+    let locked = Locked::new(
+        &root,
+        &closed.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    if locked.enforced {
+        assert!(
+            Run::new()
+                .ingest(&AntigravityAdapter, &runtime, &root, &plain())
+                .is_err(),
+            "a whole read opens the locked files"
+        );
+    }
+
+    let mut picked = Run::new();
+    let opts = selected(&runtime, taking_in(&[], &[CHOSEN]));
+    let (report, files) = picked
+        .ingest(&AntigravityAdapter, &runtime, &root, &opts)
+        .unwrap();
+    drop(locked);
+
+    // The chosen conversation's summary row, its own database and its
+    // folder are read, in place; nothing of the other is.
+    assert_eq!(picked.metric(Metric::SqliteCopies), 0);
+    assert!(picked.metric(Metric::SqliteInPlaceReads) > 0);
+    assert_eq!(picked.natives(), [CHOSEN]);
+    assert_eq!(picked.journaled(), BTreeSet::from([CHOSEN.to_owned()]));
+    assert_eq!((report.files_mismatched, report.sessions_not_found), (0, 0));
+    let rostered: BTreeSet<&str> = files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    let summary = format!("conversation_summaries.db#{CHOSEN}");
+    let own = format!("conversations/{CHOSEN}.db#{CHOSEN}");
+    assert!(rostered.contains(summary.as_str()), "{rostered:?}");
+    assert!(rostered.contains(own.as_str()), "{rostered:?}");
+    assert!(
+        rostered
+            .iter()
+            .any(|path| path.starts_with(&format!("brain/{CHOSEN}/"))),
+        "{rostered:?}"
+    );
+    assert!(!rostered.iter().any(|path| path.contains(OTHER)));
+    assert!(!picked.ledger_text().contains(OTHER));
+
+    // The door answers by the member's own key: every rostered path is
+    // considered, and no source of the other conversation is.
+    for path in &rostered {
+        assert!(report.considered(&AntigravityAdapter, path), "{path}");
+    }
+    for path in [
+        format!("conversation_summaries.db#{OTHER}"),
+        format!("conversations/{OTHER}.db#{OTHER}"),
+        format!("conversations/{OTHER}.db"),
+        format!("brain/{OTHER}/.system_generated/logs/transcript.jsonl"),
+    ] {
+        assert!(!report.considered(&AntigravityAdapter, &path), "{path}");
+    }
+
+    // What it kept is what a whole read of the same root keeps for it.
+    let mut whole = Run::new();
+    whole
+        .ingest(&AntigravityAdapter, &runtime, &root, &plain())
+        .unwrap();
+    assert_eq!(whole.natives().len(), 2);
+    let id = ids::session_id(&runtime.id, CHOSEN);
+    let taken = picked.identity(&id);
+    assert_eq!(taken, whole.identity(&id));
+    assert!(!taken.2.is_empty(), "the chosen conversation has messages");
 }
