@@ -474,7 +474,7 @@ impl ColdEngine {
                 };
                 match event {
                     SourceEvent::Changed(path) => {
-                        let mapping = if cx.opts.exclude_cwds.is_empty() {
+                        let mut mapping = if cx.opts.folder_policy_is_empty(&entry.runtime.id) {
                             rosetta_pipeline::map_hint(entry.adapter, &entry.roster, &path)
                         } else {
                             rosetta_pipeline::map_changed_hint(
@@ -484,6 +484,18 @@ impl ColdEngine {
                                 &path,
                             )
                         };
+                        // A path no roster entry covers asks for an admission
+                        // only where the last inventory would read a source
+                        // there: under a selection that opens only chosen
+                        // sessions, anything else opens nothing. A pass with
+                        // no selection, or one read whole, considers every
+                        // path.
+                        if mapping.nominated.is_empty()
+                            && mapping.needs_admission
+                            && !entry.meta.considered(entry.adapter, &path)
+                        {
+                            mapping.needs_admission = false;
+                        }
                         // The metadata cut already settled membership for a
                         // known physical snapshot. Its WAL movement may
                         // reprioritize those known members, but re-enumerating
@@ -501,7 +513,10 @@ impl ColdEngine {
             if !needs_admission && nominated.is_empty() {
                 continue;
             }
-            if !needs_admission && !nominated.is_empty() && !cx.opts.exclude_cwds.is_empty() {
+            if !needs_admission
+                && !nominated.is_empty()
+                && !cx.opts.folder_policy_is_empty(&entry.runtime.id)
+            {
                 let candidates: Vec<_> = entry
                     .roster
                     .iter()
