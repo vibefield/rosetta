@@ -481,6 +481,7 @@ impl<'a> LiveRunner<'a> {
                             map_changed_hint(self.adapter, &self.files, &self.root, &path)
                         }
                     });
+                    instrument.add(Metric::LiveHintSources, mapping.nominated.len() as u64);
                     // A path no roster entry covers asks for an admission
                     // only where the runner's names admit it: under a
                     // selection that opens only chosen sessions, anything

@@ -147,6 +147,10 @@ pub enum Metric {
     LiveHintNanos,
     LiveAdmitNanos,
     LiveStreamNanos,
+    /// Sources the watcher's hints nominated, summed over hints: one hint can
+    /// nominate several (a database's members, or each source a changed path
+    /// maps to), and a tick streams their union.
+    LiveHintSources,
     /// Whole copies of an agent's database (SQLite's backup), one per read.
     SqliteCopies,
     /// Reads of an agent's database where it lies, each one transaction.
@@ -155,7 +159,7 @@ pub enum Metric {
     SqliteFullscanSteps,
 }
 
-const METRIC_COUNT: usize = 109;
+const METRIC_COUNT: usize = 110;
 
 const ALL: [(Metric, &str); METRIC_COUNT] = [
     (Metric::FilesWalked, "files walked"),
@@ -288,6 +292,7 @@ const ALL: [(Metric, &str); METRIC_COUNT] = [
     (Metric::LiveHintNanos, "live hint mapping time"),
     (Metric::LiveAdmitNanos, "live admission time"),
     (Metric::LiveStreamNanos, "live stream time"),
+    (Metric::LiveHintSources, "live hint sources nominated"),
     (Metric::SqliteCopies, "database copies"),
     (Metric::SqliteInPlaceReads, "database reads in place"),
     (Metric::SqliteFullscanSteps, "database full-scan steps"),
