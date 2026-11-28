@@ -22,7 +22,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use rosetta_pipeline::{CwdExclusions, Instrument, RebuildOptions, rebuild_runtime_with_options};
+use rosetta_adapter_support::AgentAdapter;
+use rosetta_core::rows::RuntimeRow;
+use rosetta_pipeline::{
+    CwdExclusions, IngestOptions, Instrument, RebuildOptions, RebuildReport, SelectionFor,
+    rebuild_runtime_with_options, reserve_retired_generation,
+};
 use rosetta_server::StoreSelection;
 use rosetta_store::Store;
 use rosetta_store::schema::SCHEMA_VERSION;
@@ -117,7 +122,17 @@ pub(crate) fn rebuild_locked(
     };
     // A store's sources are consented by the record; no folder policy holds.
     let policy = CwdExclusions::default();
+    let selections = IngestOptions {
+        selections: Some(Arc::new(record.selections(name))),
+        ..IngestOptions::default()
+    };
     for entry in runtimes {
+        // A runtime read under a selection that is not plain may leave a
+        // source raw-only on purpose: a resume retires the capture of a
+        // source its pass did not read, never sealing it. Such a source is
+        // accepted here as a folder policy's is; under a plain selection a
+        // raw-only source still refuses.
+        let chosen = !matches!(selections.selection(&entry.runtime.id), SelectionFor::Plain);
         let report = rebuild_runtime_with_options(
             entry.adapter,
             &entry.runtime,
@@ -130,21 +145,32 @@ pub(crate) fn rebuild_locked(
                 election_only: false,
                 election_cache: None,
                 prefetch_ledger: false,
-                allow_unsealed_sources: false,
+                allow_unsealed_sources: chosen,
                 cancel: cancel.clone(),
                 withhold_session_health: false,
             },
         )
         .map_err(|error| format!("store {name:?}: {error}"))?;
-        Enrollment::validate_rebuild_sources(
-            &policy,
-            &mut store,
-            entry.adapter,
-            &entry.runtime,
-            &report,
-            instrument,
-        )
-        .map_err(|error| format!("store {name:?}: {error}"))?;
+        if chosen {
+            retire_unsealed_sources(
+                &mut store,
+                entry.adapter,
+                &entry.runtime,
+                &report,
+                instrument,
+            )
+            .map_err(|error| format!("store {name:?}: {error}"))?;
+        } else {
+            Enrollment::validate_rebuild_sources(
+                &policy,
+                &mut store,
+                entry.adapter,
+                &entry.runtime,
+                &report,
+                instrument,
+            )
+            .map_err(|error| format!("store {name:?}: {error}"))?;
+        }
         if report.hard_errors > 0 {
             return Err(format!(
                 "store {name:?}: {}: {} hard errors during replay",
@@ -180,6 +206,31 @@ pub(crate) fn rebuild_locked(
         .map_err(|error| format!("store {name:?}: counting sessions: {error}"))?
         as usize;
     Ok(rebuilt)
+}
+
+/// The raw-only sources of a runtime read under a selection that is not
+/// plain, after its replay: one whose path has an active generation keeps
+/// it, as the plain check keeps it; one never sealed is a capture the
+/// selection retired, and its generation is reserved again (its prefix stays
+/// unsealed and nothing of it is activated), as a folder policy retires an
+/// excluded session's.
+fn retire_unsealed_sources(
+    store: &mut Store,
+    adapter: &dyn AgentAdapter,
+    runtime: &RuntimeRow,
+    report: &RebuildReport,
+    instrument: &Instrument,
+) -> Result<(), String> {
+    for (path, (generation, source)) in &report.unsealed_sources {
+        let cursor = rosetta_store::queries::cursor_state(store.conn(), &runtime.id, path)
+            .map_err(|error| format!("reading rebuilt cursor: {error}"))?;
+        if cursor.is_some_and(|cursor| cursor.active_generation > 0) {
+            continue;
+        }
+        reserve_retired_generation(adapter, runtime, store, source, *generation, instrument)
+            .map_err(|error| format!("retiring {path} generation: {error}"))?;
+    }
+    Ok(())
 }
 
 /// Whether the projection at `db` holds any session. A missing file holds
