@@ -469,3 +469,31 @@ fn a_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
         drop(daemon);
     }
 }
+
+/// A `.deleting-*` folder the start cannot remove whole is said and left (it
+/// is out of every list already); the daemon still starts and serves its
+/// stores.
+#[cfg(unix)]
+#[test]
+fn a_leftover_the_start_cannot_remove_does_not_keep_the_daemon_from_serving() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    home.write_record(
+        json!([{ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] }]),
+    );
+    let locked = home.stores_root().join(".deleting-zeta-1").join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("member.png"), b"x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let output = home.serve_once(&[]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{:?}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(stderr.contains("the next start tries again"), "{stderr}");
+    assert!(home.stores_root().join("alpha").join("store.db").is_file());
+}

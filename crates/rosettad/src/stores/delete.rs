@@ -165,7 +165,10 @@ fn remove_within(folder: PathBuf, wait: Duration) -> bool {
 /// The start-up sweep, before any engine starts and before the transport
 /// binds: every store the record names in `delete` whose folder is still there
 /// is renamed and removed, then every `.deleting-*` folder a daemon left. A
-/// folder the delete may not touch (a link, a file) is said and left.
+/// folder the delete may not touch (a link, a file) is said and left. A folder
+/// that cannot be renamed or removed is said and left too, and the daemon
+/// starts: a store named in `delete` is listed `deleting` and never served, a
+/// `.deleting-*` folder is never listed, and the next start tries again.
 pub(crate) fn sweep_at_start(stores_root: &Path, record: &Record) -> Result<(), String> {
     for name in &record.delete {
         let folder = match store_folder(stores_root, name) {
@@ -176,7 +179,9 @@ pub(crate) fn sweep_at_start(stores_root: &Path, record: &Record) -> Result<(), 
                 continue;
             }
         };
-        rename_aside(stores_root, name, &folder)?;
+        if let Err(error) = rename_aside(stores_root, name, &folder) {
+            eprintln!("--enroll: store {name:?} in delete is left for the next start: {error}");
+        }
     }
     let Ok(read) = std::fs::read_dir(stores_root) else {
         return Ok(());
@@ -190,8 +195,12 @@ pub(crate) fn sweep_at_start(stores_root: &Path, record: &Record) -> Result<(), 
         if !left || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        std::fs::remove_dir_all(entry.path())
-            .map_err(|error| format!("removing {}: {error}", entry.path().display()))?;
+        if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            eprintln!(
+                "removing {}: {error}; the next start tries again",
+                entry.path().display()
+            );
+        }
     }
     Ok(())
 }
