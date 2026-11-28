@@ -100,6 +100,9 @@ fn stamp(metadata: &fs::Metadata) -> Stamp {
 
 pub(crate) struct ImageCache {
     root: PathBuf,
+    /// The folder the media folder lives in (the store's own): the live-file
+    /// cache makes its folders below it and never makes it again.
+    base: PathBuf,
     live: PathBuf,
     pub(super) workers: Arc<tokio::sync::Semaphore>,
     locks: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>,
@@ -124,6 +127,7 @@ impl ImageCache {
         let root = rosetta_store::assets::asset_root(db);
         Self {
             live: root.join(format!(".live-images-v{IMAGE_RECIPE_VERSION}")),
+            base: root.parent().map(Path::to_path_buf).unwrap_or_default(),
             root,
             workers: shared_workers(),
             locks: Mutex::default(),
@@ -231,10 +235,17 @@ impl ImageCache {
                 Err(error) => return Err(media_error(error)),
             };
             let _disk = self.disk.lock().unwrap_or_else(|p| p.into_inner());
-            renditions::write_cache(&directory.join("full.webp"), &prepared.asset.bytes)
-                .map_err(io_error)?;
+            // Within the store's own folder, which this never makes again: a
+            // rendition still being made when its store is deleted fails here.
+            renditions::write_cache_within(
+                &self.base,
+                &directory.join("full.webp"),
+                &prepared.asset.bytes,
+            )
+            .map_err(io_error)?;
             for member in &prepared.asset.image_variants {
-                renditions::write_cache(
+                renditions::write_cache_within(
+                    &self.base,
                     &directory.join(format!("{}.webp", member.variant.name())),
                     &member.bytes,
                 )

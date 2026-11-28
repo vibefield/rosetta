@@ -497,3 +497,124 @@ fn a_leftover_the_start_cannot_remove_does_not_keep_the_daemon_from_serving() {
     assert!(stderr.contains("the next start tries again"), "{stderr}");
     assert!(home.stores_root().join("alpha").join("store.db").is_file());
 }
+
+/// A `Read` of `picture` by the tool-use session, with its result: a second
+/// block of the fixture's own tool call and of its result, so every line is
+/// one the fixture already carries.
+fn append_read(path: &std::path::Path, picture: &std::path::Path) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut out = String::new();
+    let mut seen = (false, false);
+    for line in text.lines() {
+        let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+        if value["uuid"] == "741ae4e4-7d74-4293-859d-a8d892fd40b6" {
+            value["message"]["content"].as_array_mut().unwrap().push(json!(
+                {"id": "toolu_read_png", "input": {"file_path": picture}, "name": "Read", "type": "tool_use"}
+            ));
+            seen.0 = true;
+        }
+        if value["uuid"] == "54b4d4ef-7e2f-4b5c-bf99-3eac23837fca" {
+            value["message"]["content"].as_array_mut().unwrap().push(json!(
+                {"tool_use_id": "toolu_read_png", "type": "tool_result", "content": "read the picture", "is_error": false}
+            ));
+            seen.1 = true;
+        }
+        out.push_str(&value.to_string());
+        out.push('\n');
+    }
+    assert_eq!(seen, (true, true), "the fixture's tool call and its result");
+    std::fs::write(path, out).unwrap();
+}
+
+/// Renditions of a file a session's tool read (`/read/{n}?image=`), still
+/// being made when the session's store is deleted, bring nothing of the store
+/// back: its folder stays gone and unlisted, with no rendition of the picture
+/// in it, and no rendition asked after the delete answered is 200.
+#[test]
+fn a_live_file_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
+    for round in 0..3 {
+        let home = Home::new();
+        let a = home.root("a", &["basic-chat"]);
+        let b = home.root("b", &["tool-use"]);
+        let picture = home.path().join("work").join("shot.png");
+        std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        std::fs::write(&picture, big_png(1200)).unwrap();
+        append_read(&transcript(&b, TOOL_SESSION), &picture);
+        let alpha = json!({ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] });
+        let beta = json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": b }] });
+        home.write_record(json!([alpha.clone(), beta]));
+        let daemon = home.spawn(&[]);
+        daemon.wait_for("/api/stores", "both live", |stores| {
+            ["alpha", "beta"]
+                .iter()
+                .all(|name| row(stores, name).is_some_and(|row| row["state"] == "live"))
+        });
+        let sid = session_id(&daemon.get("/api/sessions"), TOOL_SESSION);
+        let shown = picture.to_str().unwrap().to_string();
+        let timeline = daemon.wait_for(
+            &format!("/api/sessions/{sid}/timeline"),
+            "the read is in the timeline",
+            |page| {
+                page["entries"]
+                    .as_array()
+                    .is_some_and(|entries| entries.iter().any(|e| e.to_string().contains(&shown)))
+            },
+        );
+        let tid = timeline["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.to_string().contains(&shown))
+            .unwrap()["timeline_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let path = format!("/api/sessions/{sid}/timeline/{tid}/read/0?image=full&retry=1");
+        assert_eq!(status_of(&daemon.origin, &path), 200, "{path}");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let deleted_at = Arc::new(Mutex::new(None::<Instant>));
+        let late = Arc::new(AtomicUsize::new(0));
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let (stop, origin, path) = (stop.clone(), daemon.origin.clone(), path.clone());
+                let (deleted_at, late) = (deleted_at.clone(), late.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let asked = Instant::now();
+                        let code = status_of(&origin, &path);
+                        let after = deleted_at.lock().unwrap().is_some_and(|at| asked > at);
+                        if code == 200 && after {
+                            late.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(1500));
+        home.write_record(json!([alpha]));
+        let (status, answer) = daemon.post("/api/stores/beta/delete", &json!({}));
+        *deleted_at.lock().unwrap() = Some(Instant::now());
+        assert_eq!(status, 200, "{answer}");
+        std::thread::sleep(Duration::from_millis(1500));
+        stop.store(true, Ordering::SeqCst);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            folders(&home),
+            ["alpha"],
+            "round {round}: beta's folder came back: {:?}",
+            store_members(&home.store("beta"))
+        );
+        let stores = daemon.get("/api/stores");
+        assert_eq!(names(&stores), ["alpha"], "round {round}: {stores}");
+        assert_eq!(
+            late.load(Ordering::SeqCst),
+            0,
+            "round {round}: a rendition asked after the delete answered 200"
+        );
+        drop(daemon);
+    }
+}
