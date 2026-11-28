@@ -825,12 +825,9 @@ mod tests {
         for folders in [ProjectTakeIn::None, ProjectTakeIn::Columns] {
             let pick = picked(&Named { folders }, root.path(), &all, &take);
             assert_eq!(paths(&pick), ["s/+w+a/a.jsonl"], "{folders:?}");
-            // A column reader that found nothing has still applied the clause.
-            assert_eq!(
-                pick.project_clause_skipped,
-                folders == ProjectTakeIn::None,
-                "{folders:?}"
-            );
+            // A column reader with no database to ask has not applied the
+            // clause either, and says so (`bound_db::expand`).
+            assert!(pick.project_clause_skipped, "{folders:?}");
         }
         // A truncated walk may have lost an index file.
         let truncated = pick(

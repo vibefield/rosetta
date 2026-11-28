@@ -1,20 +1,57 @@
 //! What a shared database says about the sessions a pass chose, asked of it
 //! in place with statements bound to those sessions.
 //!
-//! Nothing here reads a database yet. Until a bound reader stands behind
-//! these two functions, a pass that opens only chosen sessions keeps NO
-//! database among the files it reads: no database is opened, copied or
-//! queried there, no session is found through one, and a path that needs a
-//! database's confirmation is not picked.
+//! A pass that opens only chosen sessions never copies an agent's database:
+//! a copy reads every session's pages to answer for one. It opens the
+//! database where it lies, read-only ([`rosetta_capture::open_in_place`]),
+//! and runs only the adapter's bound statements
+//! ([`AgentAdapter::bound_plan`]): the chosen sessions' own rows, the direct
+//! children of a set of sessions, and, for a take-in by project, every
+//! session's id and working folder. Nothing else of another session is read.
+//!
+//! What the databases answer decides which sessions the pass opens. A session
+//! is opened through a database only with its root, as the database's own
+//! rows give it:
+//!
+//! - a root the take-in names, or one whose recorded folder is under a
+//!   taken-in project, never one under a folder the source leaves out;
+//! - a named session, or one a folder found, whose root is such a root (a
+//!   child goes where its root goes, as a name's tree does in
+//!   [`super::pick`]: naming a child whose root is not taken in opens nothing
+//!   of that tree, and a child under a taken-in project whose root worked
+//!   elsewhere is not opened either);
+//! - and the descendants of those, found down the parent column, never a
+//!   session under a left-out folder nor anything below it.
+//!
+//! A database of a session's own ([`AgentAdapter::database_owner`]) is read
+//! whole, in place, only when its session is one of those, or a named one no
+//! shared database holds once every shared database has answered; and it
+//! confirms its session only when every session it lists is that one.
+//!
+//! A project clause is never left unapplied without saying so: whenever
+//! projects are taken in and a shared database could not be asked for its
+//! folders (none is there, its statements read no folder column, it is gone,
+//! or it stayed busy past the reader's bound), the answer says the clause
+//! was not applied ([`DbSelection::project_unsupported`]).
+//!
+//! A shared database whose adapter declares no bound statements for its
+//! stream is not opened at all. With nothing taken in, nothing is opened.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rosetta_adapter_support::AgentAdapter;
-use rosetta_capture::ScannedFile;
+use rosetta_adapter_support::{
+    AgentAdapter, BoundPlan, FileDiscipline, FileFormat, StreamDriver, StreamSpec,
+};
+use rosetta_capture::{Bounds, CaptureError, DbReader, InPlaceOutcome, ReadTxn, ScannedFile};
+use serde_json::Value;
 
-use crate::instrument::Instrument;
+use crate::instrument::{Instrument, Metric};
 use crate::{IngestOptions, PipelineError, TakeIn};
+
+/// The most generations followed down from the chosen sessions. A deeper
+/// tree, or a cycle, stops here.
+const MAX_TREE_DEPTH: usize = 100;
 
 /// What the databases of one runtime answered for one take-in.
 #[derive(Debug, Clone, Default)]
@@ -26,35 +63,506 @@ pub(crate) struct DbSelection {
     pub confirmed: BTreeSet<String>,
     /// Named ids no database holds.
     pub not_found: BTreeSet<String>,
-    /// Projects were taken in and no database of this agent records a
-    /// working folder: nothing was found by project.
+    /// Projects were taken in and the pass could not find every session of
+    /// this runtime by folder through a database: no shared database is
+    /// there, or one records no working folder, is gone, or stayed busy past
+    /// the reader's bound. What the databases that did answer found by folder
+    /// is still in `sessions`.
     pub project_unsupported: bool,
+    /// The databases the pass reads, by their paths relative to the root:
+    /// every shared database that was asked, and every database of a
+    /// session's own whose session the pass opens or names.
+    kept: BTreeSet<String>,
 }
 
 /// Ask the runtime's shared databases, in place, which of the taken-in
 /// sessions they hold, which sessions worked under a taken-in project, and
-/// which children those have.
+/// which children those have; then the databases of a session's own, which
+/// session they hold.
 ///
-/// The standing answer is the empty one: no database is opened.
+/// A take-in with no session and no project opens no database.
 pub(crate) fn expand(
-    _adapter: &dyn AgentAdapter,
-    _root: &Path,
-    _inventory: &[ScannedFile],
-    _take_in: &TakeIn,
-    _opts: &IngestOptions,
-    _instrument: &Instrument,
+    adapter: &dyn AgentAdapter,
+    root: &Path,
+    inventory: &[ScannedFile],
+    take_in: &TakeIn,
+    opts: &IngestOptions,
+    instrument: &Instrument,
 ) -> Result<DbSelection, PipelineError> {
-    Ok(DbSelection::default())
+    expand_bounded(
+        adapter,
+        root,
+        inventory,
+        take_in,
+        opts,
+        instrument,
+        Bounds::COPY,
+    )
+}
+
+/// [`expand`], reading each database with `bounds`.
+fn expand_bounded(
+    adapter: &dyn AgentAdapter,
+    root: &Path,
+    inventory: &[ScannedFile],
+    take_in: &TakeIn,
+    opts: &IngestOptions,
+    instrument: &Instrument,
+    bounds: Bounds,
+) -> Result<DbSelection, PipelineError> {
+    let mut selection = DbSelection::default();
+    if take_in.sessions.is_empty() && take_in.projects.is_empty() {
+        return Ok(selection);
+    }
+    let databases = databases(adapter, inventory);
+    let reading = Reading {
+        adapter,
+        root,
+        instrument,
+        bounds,
+    };
+
+    // Named ids a shared database holds, opened or not.
+    let mut held = BTreeSet::new();
+    // Of those, the ones whose root or folder keeps them closed.
+    let mut closed = BTreeSet::new();
+    // The shared databases the adapter reads bound: how many there are, how
+    // many answered, and how many answered for their folders.
+    let (mut shared, mut answered, mut by_folder) = (0_usize, 0_usize, 0_usize);
+    for (file, stream) in &databases {
+        if adapter
+            .database_owner(&stream.id, &file.relative_path)
+            .is_some()
+        {
+            continue;
+        }
+        // A stream with no bound statements is never opened: asked with no
+        // tables, the adapter says whether it reads this stream bound at all.
+        if adapter.bound_plan(&stream.id, &BTreeSet::new()).is_none() {
+            continue;
+        }
+        opts.check_cancelled()?;
+        shared += 1;
+        // Kept whether or not it answers now: it is a database the pass
+        // reads, by its bound statements alone.
+        selection.kept.insert(file.relative_path.clone());
+        let Some(found) = reading.ask_shared(file, stream, take_in)? else {
+            continue;
+        };
+        answered += 1;
+        by_folder += usize::from(found.by_folder);
+        held.extend(found.held);
+        closed.extend(found.closed);
+        selection.sessions.extend(found.open);
+    }
+
+    // A database of a session's own is read only for a session the pass
+    // opens, or a named one no shared database holds. While a shared
+    // database has not answered, nobody knows whether it holds a named
+    // session under a root that is not taken in, so only the sessions the
+    // pass already opens are candidates.
+    let mut candidates = selection.sessions.clone();
+    if answered == shared {
+        candidates.extend(take_in.sessions.difference(&held).cloned());
+    }
+    let mut owned = BTreeSet::new();
+    for (file, stream) in &databases {
+        let Some(owner) = adapter.database_owner(&stream.id, &file.relative_path) else {
+            continue;
+        };
+        if !candidates.contains(&owner) || closed.contains(&owner) {
+            continue;
+        }
+        opts.check_cancelled()?;
+        // Kept whether or not it confirms: the pass reads it by its name and
+        // refuses it there when it lists another session.
+        selection.kept.insert(file.relative_path.clone());
+        if reading.holds_only(file, stream, &owner)? {
+            owned.insert(owner);
+        }
+    }
+
+    selection.sessions.extend(owned.iter().cloned());
+    selection.confirmed = selection.sessions.clone();
+    if answered > 0 || !owned.is_empty() {
+        selection.not_found = take_in
+            .sessions
+            .iter()
+            .filter(|id| !held.contains(*id) && !owned.contains(*id))
+            .cloned()
+            .collect();
+    }
+    // Never silently unapplied: every shared database must have answered
+    // for its folders, and there must be one.
+    selection.project_unsupported =
+        !take_in.projects.is_empty() && (shared == 0 || by_folder < shared);
+    Ok(selection)
 }
 
 /// Whether a pass that opens only chosen sessions keeps the database at
-/// `relative_path` among the files it reads.
-///
-/// The standing answer is no, for every database.
+/// `relative_path` among the files it reads. A sidecar (`-wal`, `-shm`,
+/// `-journal`) goes with its database, and a member (`<db>#<native id>`) is
+/// asked about by its database. Pure: nothing is opened.
 pub(crate) fn keeps_database(
     _adapter: &dyn AgentAdapter,
-    _relative_path: &str,
-    _sel: &DbSelection,
+    relative_path: &str,
+    sel: &DbSelection,
 ) -> bool {
-    false
+    let database = crate::snapshot::virtual_db_path(relative_path).unwrap_or(relative_path);
+    let database = ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| database.strip_suffix(suffix))
+        .unwrap_or(database);
+    sel.kept.contains(database)
 }
+
+/// What a pass that opens only chosen sessions reads of one database for its
+/// meta phase.
+pub(super) enum TakenIn {
+    /// The database is gone.
+    Missing,
+    /// Busy past the reader's bound: nothing was read, as a copy that stays
+    /// unstable reads nothing.
+    Busy,
+    /// Nothing of it is read: a shared database with no bound statements for
+    /// its tables, an empty set of ids, or a database of a session's own
+    /// whose session the pass does not take in.
+    Unread,
+    /// A database of a session's own that lists another session than its
+    /// name gives (that session's native id). Nothing of it is kept.
+    Refused(String),
+    /// The session rows, in the whole plan's aliases and order, of the taken
+    /// in sessions this database holds.
+    Rows(Vec<String>),
+}
+
+/// The session rows of one database for a pass over `take_in` that picked
+/// `ids`: from a shared database, its bound session statement over the
+/// picked ids it opens, as [`expand`] decides that, asked again in the same
+/// read; from a database of a session's own, the whole plan's rows, read in
+/// place, once every session it lists is its owner.
+///
+/// A named id the shared database holds and does not open (its root is not
+/// taken in, or its folder is left out) is among the picked ids, and its row
+/// is still never read here: what is read of a shared database is what it
+/// opens, never more.
+pub(super) fn taken_in_rows(
+    adapter: &dyn AgentAdapter,
+    root: &Path,
+    stream_id: &str,
+    db_relative: &str,
+    ids: &BTreeSet<String>,
+    take_in: &TakeIn,
+    instrument: &Instrument,
+) -> Result<TakenIn, PipelineError> {
+    let reading = Reading {
+        adapter,
+        root,
+        instrument,
+        bounds: Bounds::COPY,
+    };
+    reading.taken_in_rows(stream_id, db_relative, ids, take_in)
+}
+
+/// What one shared database answered for a take-in.
+#[derive(Default)]
+struct Found {
+    /// Named ids it holds.
+    held: BTreeSet<String>,
+    /// Of those, the ones under a root that is not taken in, or under a
+    /// folder the source leaves out.
+    closed: BTreeSet<String>,
+    /// The sessions this database opens.
+    open: BTreeSet<String>,
+    /// Projects were taken in, and its folder statement was read.
+    by_folder: bool,
+}
+
+/// One runtime's databases, read in place with one bound.
+struct Reading<'a> {
+    adapter: &'a dyn AgentAdapter,
+    root: &'a Path,
+    instrument: &'a Instrument,
+    bounds: Bounds,
+}
+
+impl Reading<'_> {
+    /// [`taken_in_rows`], with this reading's bound.
+    fn taken_in_rows(
+        &self,
+        stream_id: &str,
+        db_relative: &str,
+        ids: &BTreeSet<String>,
+        take_in: &TakeIn,
+    ) -> Result<TakenIn, PipelineError> {
+        let adapter = self.adapter;
+        let owner = adapter.database_owner(stream_id, db_relative);
+        match &owner {
+            Some(owner) if !ids.contains(owner) => return Ok(TakenIn::Unread),
+            None if ids.is_empty() => return Ok(TakenIn::Unread),
+            _ => {}
+        }
+        let Some(reader) = self.open(db_relative)? else {
+            return Ok(TakenIn::Missing);
+        };
+        let read = self.read(&reader, |txn| {
+            let tables = txn.tables()?;
+            match &owner {
+                Some(owner) => {
+                    let Some(plan) = adapter
+                        .snapshot_plan_for_tables(stream_id, &tables)
+                        .or_else(|| adapter.snapshot_plan(stream_id))
+                    else {
+                        return Ok(TakenIn::Unread);
+                    };
+                    let rows = txn.query_rows(&plan.sessions_sql, None)?;
+                    for row in &rows {
+                        if let Some(native) = native_of(adapter, stream_id, row)?
+                            && native != *owner
+                        {
+                            return Ok(TakenIn::Refused(native));
+                        }
+                    }
+                    Ok(TakenIn::Rows(rows))
+                }
+                None => {
+                    let Some(plan) = adapter.bound_plan(stream_id, &tables) else {
+                        return Ok(TakenIn::Unread);
+                    };
+                    // What this database opens, asked again in this read,
+                    // and of that only what the pick took: a session the
+                    // database came to open after the pick is not read.
+                    let opens = found_in(adapter, txn, &plan, stream_id, take_in)?.open;
+                    let open: Vec<&String> = opens.iter().filter(|id| ids.contains(*id)).collect();
+                    if open.is_empty() {
+                        return Ok(TakenIn::Rows(Vec::new()));
+                    }
+                    Ok(TakenIn::Rows(
+                        txn.query_rows(&plan.sessions_sql, Some(&json_ids(open)))?,
+                    ))
+                }
+            }
+        })?;
+        Ok(read.unwrap_or(TakenIn::Busy))
+    }
+
+    /// Ask one shared database, in one read, what it opens for `take_in`
+    /// ([`found_in`]). `None`: it is gone, busy past the bound, or has no
+    /// bound statements for its tables.
+    fn ask_shared(
+        &self,
+        file: &ScannedFile,
+        stream: &StreamSpec,
+        take_in: &TakeIn,
+    ) -> Result<Option<Found>, PipelineError> {
+        let adapter = self.adapter;
+        let Some(reader) = self.open(&file.relative_path)? else {
+            return Ok(None);
+        };
+        let found = self.read(&reader, |txn| {
+            let Some(plan) = adapter.bound_plan(&stream.id, &txn.tables()?) else {
+                return Ok(None);
+            };
+            found_in(adapter, txn, &plan, &stream.id, take_in).map(Some)
+        })?;
+        Ok(found.flatten())
+    }
+
+    /// Whether a database of `owner`'s own lists `owner` and no other
+    /// session.
+    fn holds_only(
+        &self,
+        file: &ScannedFile,
+        stream: &StreamSpec,
+        owner: &str,
+    ) -> Result<bool, PipelineError> {
+        let adapter = self.adapter;
+        let Some(reader) = self.open(&file.relative_path)? else {
+            return Ok(false);
+        };
+        let holds = self.read(&reader, |txn| {
+            let tables = txn.tables()?;
+            let Some(plan) = adapter
+                .snapshot_plan_for_tables(&stream.id, &tables)
+                .or_else(|| adapter.snapshot_plan(&stream.id))
+            else {
+                return Ok(false);
+            };
+            let mut listed = BTreeSet::new();
+            for row in txn.query_rows(&plan.sessions_sql, None)? {
+                listed.extend(native_of(adapter, &stream.id, &row)?);
+            }
+            Ok(listed.len() == 1 && listed.contains(owner))
+        })?;
+        Ok(holds.unwrap_or(false))
+    }
+
+    /// Open the database at `relative` in place. `None`: it is gone.
+    fn open(&self, relative: &str) -> Result<Option<Box<DbReader>>, PipelineError> {
+        match self.instrument.time(Metric::SkimNanos, || {
+            rosetta_capture::open_in_place_bounded(&self.root.join(relative), self.bounds)
+        })? {
+            InPlaceOutcome::Ready(reader) => Ok(Some(reader)),
+            InPlaceOutcome::Missing => Ok(None),
+        }
+    }
+
+    /// One read of `reader`, counted, with the full-scan steps it took added
+    /// once it ends. `None`: busy past the reader's bound.
+    fn read<T>(
+        &self,
+        reader: &DbReader,
+        f: impl FnMut(&ReadTxn<'_>) -> Result<T, CaptureError>,
+    ) -> Result<Option<T>, PipelineError> {
+        let before = reader.stats().fullscan_steps;
+        let read = self.instrument.time(Metric::SkimNanos, || reader.read(f));
+        self.instrument.add(Metric::SqliteInPlaceReads, 1);
+        self.instrument.add(
+            Metric::SqliteFullscanSteps,
+            reader.stats().fullscan_steps - before,
+        );
+        Ok(read?)
+    }
+}
+
+/// What one shared database opens for `take_in`, in the read `txn`: the
+/// sessions it records under a taken-in project, the named sessions it
+/// holds, where the roots of both are, and the descendants of what it opens.
+/// [`expand`] asks it for the pick, and the pass's own read of the database
+/// asks it again, so that both read one rule.
+fn found_in(
+    adapter: &dyn AgentAdapter,
+    txn: &ReadTxn<'_>,
+    plan: &BoundPlan,
+    stream_id: &str,
+    take_in: &TakeIn,
+) -> Result<Found, CaptureError> {
+    let mut found = Found::default();
+    // By project: each session's id and folder, matched as the folder
+    // exclusions match, never by SQL.
+    let mut by_project = BTreeSet::new();
+    let mut left_out = BTreeSet::new();
+    if !take_in.projects.is_empty()
+        && let Some(folders) = &plan.folders_sql
+    {
+        found.by_folder = true;
+        for row in txn.query_rows(folders, None)? {
+            let value = parse(&row)?;
+            let Some(native) = value["native_session_id"].as_str() else {
+                continue;
+            };
+            match value["cwd"].as_str() {
+                Some(cwd) if take_in.excluded_projects.excludes(cwd) => {
+                    left_out.insert(native.to_owned());
+                }
+                Some(cwd) if take_in.projects.excludes(cwd) => {
+                    by_project.insert(native.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    // The rows of the named sessions and of those a folder found, each with
+    // the root it gives where that is another session.
+    let asked: BTreeSet<&String> = take_in.sessions.iter().chain(&by_project).collect();
+    let mut roots: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if !asked.is_empty() {
+        for row in txn.query_rows(&plan.sessions_sql, Some(&json_ids(asked)))? {
+            let skim = adapter.snapshot_session(stream_id, &parse(&row)?);
+            let Some(native) = skim.session_id else {
+                continue;
+            };
+            // Where the row gives no root (an orphan, a cycle), its parent
+            // stands for it: a session that names a parent is never taken
+            // for a root.
+            let up = skim
+                .root_session_id
+                .or(skim.parent_session_id)
+                .filter(|up| *up != native);
+            roots.insert(native, up);
+        }
+    }
+    // A root is taken in when the take-in names it or its folder is under a
+    // taken-in project, and its folder is not left out.
+    let taken = |id: &str| {
+        !left_out.contains(id) && (take_in.sessions.contains(id) || by_project.contains(id))
+    };
+    for (native, up) in &roots {
+        let named = take_in.sessions.contains(native);
+        if named {
+            found.held.insert(native.clone());
+        }
+        // A session opens with its root, named or found by folder alike, and
+        // never from a folder the source leaves out.
+        if !left_out.contains(native) && up.as_deref().is_none_or(&taken) {
+            found.open.insert(native.clone());
+        } else if named {
+            found.closed.insert(native.clone());
+        }
+    }
+    // Down the parent column, a generation at a time.
+    if let Some(children) = &plan.children_sql {
+        let mut frontier = found.open.clone();
+        for _ in 0..MAX_TREE_DEPTH {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = BTreeSet::new();
+            for row in txn.query_rows(children, Some(&json_ids(&frontier)))? {
+                let value = parse(&row)?;
+                let Some(child) = value["native_session_id"].as_str() else {
+                    continue;
+                };
+                if !left_out.contains(child) && found.open.insert(child.to_owned()) {
+                    next.insert(child.to_owned());
+                }
+            }
+            frontier = next;
+        }
+    }
+    Ok(found)
+}
+
+/// The inventory's databases: files of a stream the adapter drives as a
+/// database, sidecars left out.
+fn databases<'a>(
+    adapter: &'a dyn AgentAdapter,
+    inventory: &'a [ScannedFile],
+) -> Vec<(&'a ScannedFile, &'a StreamSpec)> {
+    let layout = adapter.layout();
+    inventory
+        .iter()
+        .filter(|file| !rosetta_capture::is_db_sidecar(&file.relative_path))
+        .filter_map(|file| {
+            let stream = crate::discover::inventory_stream(layout, file)?;
+            (adapter.stream_driver(&stream.id) == Some(StreamDriver::SqliteSnapshot)
+                && stream.file_format == FileFormat::Sqlite
+                && stream.discipline == FileDiscipline::Database)
+                .then_some((file, stream))
+        })
+        .collect()
+}
+
+/// A set of native ids as the bound statements' `?1`: a JSON array.
+fn json_ids<'a>(ids: impl IntoIterator<Item = &'a String>) -> String {
+    serde_json::to_string(&ids.into_iter().collect::<Vec<_>>()).expect("strings encode")
+}
+
+fn parse(row: &str) -> Result<Value, CaptureError> {
+    serde_json::from_str(row).map_err(|error| {
+        CaptureError::InvalidConfig(format!("a database row is not an object: {error}"))
+    })
+}
+
+/// The native session a session row names, as the adapter reads the row.
+fn native_of(
+    adapter: &dyn AgentAdapter,
+    stream_id: &str,
+    row: &str,
+) -> Result<Option<String>, CaptureError> {
+    Ok(adapter.snapshot_session(stream_id, &parse(row)?).session_id)
+}
+
+#[cfg(test)]
+#[path = "bound_db_tests.rs"]
+mod tests;

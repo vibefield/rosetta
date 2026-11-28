@@ -8,11 +8,19 @@
 //! stamp refresh; a changed one is an ordinary staged-generation swap. The
 //! full-content revision makes a separate audit lane unnecessary here — every
 //! pass verifies content, not metadata.
+//!
+//! A pass that opens only chosen sessions never copies the database: it
+//! reads it where it lies, one read transaction per member, the member's
+//! record queries bound to it. Its rows are the copy's, byte for byte, so a
+//! revision does not move with the way the database was read. A member whose
+//! read stays busy past the reader's bound is incomplete and keeps its last
+//! generation, as a copy that stays unstable leaves it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rosetta_adapter_support::{AgentAdapter, LineStatus, NormalizeCtx};
+use rosetta_capture::{Bounds, InPlaceOutcome};
 use rosetta_core::IngestOp;
 use rosetta_store::{Batch, CheckpointUpdate, SourceMode, SourceWrite, Store, StoreError, queries};
 
@@ -20,7 +28,7 @@ use crate::checkpoint::{PIPE_CHECKPOINT_VERSION, PipeCheckpoint};
 use crate::instrument::{Instrument, Metric};
 use crate::meta::SessionFile;
 use crate::stream::{StreamReport, cursor_row, merge_stats};
-use crate::{IngestOptions, PipelineError};
+use crate::{IngestOptions, PipelineError, SelectionFor};
 
 const CHUNK_OPS: usize = 512;
 
@@ -116,17 +124,55 @@ pub(crate) fn stream_snapshot_group(
     file_health: &mut BTreeMap<String, bool>,
     session_health: &mut BTreeMap<String, bool>,
 ) -> Result<(), PipelineError> {
+    stream_snapshot_group_bounded(
+        adapter,
+        runtime,
+        root,
+        store,
+        db_relative,
+        group,
+        opts,
+        instrument,
+        ledger,
+        report,
+        file_health,
+        session_health,
+        Bounds::COPY,
+    )
+}
+
+fn mark(
+    file: &SessionFile,
+    complete: bool,
+    file_health: &mut BTreeMap<String, bool>,
+    session_health: &mut BTreeMap<String, bool>,
+) {
+    file_health.insert(file.relative_path.clone(), complete);
+    session_health
+        .entry(file.session_id.clone())
+        .and_modify(|healthy| *healthy &= complete);
+}
+
+/// [`stream_snapshot_group`], where a pass that opens only chosen sessions
+/// reads in place with `bounds`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_snapshot_group_bounded(
+    adapter: &dyn AgentAdapter,
+    runtime: &rosetta_core::rows::RuntimeRow,
+    root: &Path,
+    store: &mut Store,
+    db_relative: &str,
+    group: &[&SessionFile],
+    opts: &IngestOptions,
+    instrument: &Instrument,
+    ledger: &mut Option<&mut rosetta_capture::Ledger>,
+    report: &mut StreamReport,
+    file_health: &mut BTreeMap<String, bool>,
+    session_health: &mut BTreeMap<String, bool>,
+    bounds: Bounds,
+) -> Result<(), PipelineError> {
     opts.check_cancelled()?;
     report.files += group.len();
-    let mark = |file: &SessionFile,
-                complete: bool,
-                file_health: &mut BTreeMap<String, bool>,
-                session_health: &mut BTreeMap<String, bool>| {
-        file_health.insert(file.relative_path.clone(), complete);
-        session_health
-            .entry(file.session_id.clone())
-            .and_modify(|healthy| *healthy &= complete);
-    };
 
     let db_path = root.join(db_relative);
     let Some(_) = rosetta_capture::db_stamp(&db_path)? else {
@@ -219,6 +265,29 @@ pub(crate) fn stream_snapshot_group(
         }
     }
 
+    // A pass that opens only chosen sessions reads in place, never a copy
+    // of every session's pages.
+    if matches!(opts.selection(&runtime.id), SelectionFor::Selected(_)) {
+        let members = InPlace {
+            adapter,
+            runtime,
+            group,
+            opts,
+            instrument,
+        };
+        return members.stream(
+            store,
+            &db_path,
+            cursors,
+            &plan,
+            bounds,
+            ledger,
+            report,
+            file_health,
+            session_health,
+        );
+    }
+
     // One stable copy per database per pass, shared by all its sessions.
     let mut retries = 0_u32;
     let snapshot = loop {
@@ -242,10 +311,11 @@ pub(crate) fn stream_snapshot_group(
         }
         return Ok(());
     };
+    instrument.add(Metric::SqliteCopies, 1);
     let stamp = snapshot.stamp().clone();
     // The plan follows the tables of the copy it runs on: an agent whose
     // schema changed across releases can hold either shape, or both.
-    let tables = instrument.time(Metric::ReadNanos, || snapshot_tables(&snapshot))?;
+    let tables = instrument.time(Metric::ReadNanos, || snapshot.tables())?;
     let plan = adapter
         .snapshot_plan_for_tables(&group[0].stream_id, &tables)
         .unwrap_or(plan);
@@ -280,31 +350,96 @@ pub(crate) fn stream_snapshot_group(
     Ok(())
 }
 
-/// The table names a database copy holds, for
-/// [`AgentAdapter::snapshot_plan_for_tables`]. The copy has no table list of
-/// its own, so this is one statement on it.
-pub(crate) fn snapshot_tables(
-    snapshot: &rosetta_capture::DbSnapshot,
-) -> Result<BTreeSet<String>, PipelineError> {
-    snapshot
-        .query_rows(
-            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
-            None,
-        )?
-        .iter()
-        .map(|row| {
-            let value: serde_json::Value = serde_json::from_str(row).map_err(|error| {
-                PipelineError::Config(format!("a table name row is not an object: {error}"))
-            })?;
-            value
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    PipelineError::Config(format!("a table name row has no string name: {row}"))
+/// The members of one database a pass that opens only chosen sessions
+/// streams, read in place.
+struct InPlace<'a> {
+    adapter: &'a dyn AgentAdapter,
+    runtime: &'a rosetta_core::rows::RuntimeRow,
+    group: &'a [&'a SessionFile],
+    opts: &'a IngestOptions,
+    instrument: &'a Instrument,
+}
+
+impl InPlace<'_> {
+    /// Each member in a read of its own: the plan its tables pick, read in
+    /// that same transaction, and its record queries bound to it. A member
+    /// whose read stays busy past `bounds` is incomplete and keeps its last
+    /// generation: no empty generation is ever made of a read that did not
+    /// happen.
+    #[allow(clippy::too_many_arguments)]
+    fn stream(
+        &self,
+        store: &mut Store,
+        db_path: &Path,
+        cursors: Vec<queries::CursorState>,
+        contract: &rosetta_adapter_support::SnapshotPlan,
+        bounds: Bounds,
+        ledger: &mut Option<&mut rosetta_capture::Ledger>,
+        report: &mut StreamReport,
+        file_health: &mut BTreeMap<String, bool>,
+        session_health: &mut BTreeMap<String, bool>,
+    ) -> Result<(), PipelineError> {
+        let (adapter, instrument) = (self.adapter, self.instrument);
+        let reader = match instrument.time(Metric::ReadNanos, || {
+            rosetta_capture::open_in_place_bounded(db_path, bounds)
+        })? {
+            InPlaceOutcome::Ready(reader) => reader,
+            InPlaceOutcome::Missing => {
+                report.retries_exhausted += self.group.len() as u64;
+                instrument.add(Metric::RetriesExhausted, self.group.len() as u64);
+                for file in self.group {
+                    mark(file, false, file_health, session_health);
+                }
+                return Ok(());
+            }
+        };
+        let stamp = reader.stamp().clone();
+        for (file, cursor) in self.group.iter().zip(cursors) {
+            self.opts.check_cancelled()?;
+            let before = reader.stats().fullscan_steps;
+            let read = instrument.time(Metric::ReadNanos, || {
+                reader.read(|txn| {
+                    let tables = txn.tables()?;
+                    let plan = adapter.snapshot_plan_for_tables(&file.stream_id, &tables);
+                    let mut records = Vec::new();
+                    for query in &plan.as_ref().unwrap_or(contract).record_queries {
+                        let name = serde_json::to_string(&query.name).expect("string encodes");
+                        for row in txn.query_rows(&query.sql, Some(&file.native_session_id))? {
+                            records
+                                .push(format!("{{\"query\":{name},\"row\":{row}}}").into_bytes());
+                        }
+                    }
+                    Ok(records)
                 })
-        })
-        .collect()
+            })?;
+            instrument.add(Metric::SqliteInPlaceReads, 1);
+            instrument.add(
+                Metric::SqliteFullscanSteps,
+                reader.stats().fullscan_steps - before,
+            );
+            let Some(records) = read else {
+                report.retries_exhausted += 1;
+                instrument.add(Metric::RetriesExhausted, 1);
+                mark(file, false, file_health, session_health);
+                continue;
+            };
+            let complete = apply_snapshot_records(
+                adapter,
+                self.runtime,
+                store,
+                file,
+                &cursor,
+                &records,
+                stamp.as_str(),
+                self.opts,
+                ledger,
+                instrument,
+                report,
+            )?;
+            mark(file, complete, file_health, session_health);
+        }
+        Ok(())
+    }
 }
 
 /// Project one stable record snapshot through the common staged-generation

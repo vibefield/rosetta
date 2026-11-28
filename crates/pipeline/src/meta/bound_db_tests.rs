@@ -1,0 +1,471 @@
+//! What a database that does not answer leaves behind, and what a project
+//! clause that could not be applied says. The reads here go through the real
+//! in-place reader with a bound of a few milliseconds, so a database another
+//! connection holds exclusively is "busy past the bound" at once.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use rosetta_adapter_support::{
+    BoundPlan, FileStat, GroundTruthDoc, LineOutcome, NormalizeCtx, ProjectTakeIn, SkimResult,
+    SnapshotPlan, SnapshotQuery,
+};
+use rosetta_core::rows::{MessageKind, MessageRow, RuntimeRow};
+use rosetta_core::{IngestOp, ids};
+use rosetta_store::{Store, queries};
+
+use super::*;
+use crate::stream::StreamReport;
+use crate::{
+    CwdExclusions, EffectiveSelection, FilterSet, PipeCheckpoint, Selections, SessionFile,
+    SourceFilters,
+};
+
+/// A bound a held lock runs out at once: two tries, five milliseconds each.
+const SHORT: Bounds = Bounds {
+    busy_timeout: Duration::from_millis(5),
+    stalls: 1,
+    pause: Duration::from_millis(1),
+};
+
+const SESSIONS: &str = "SELECT id AS native_session_id, parent AS parent_native_session_id,
+       root AS root_native_session_id, cwd, title FROM sessions";
+
+/// An agent that keeps its sessions in one shared database, `agent.db`, and
+/// may keep a session's own in `own/<id>.db`. `folders`: whether its bound
+/// statements read a folder column.
+struct Stored {
+    folders: bool,
+}
+
+const STORED: Stored = Stored { folders: true };
+
+impl AgentAdapter for Stored {
+    fn kind(&self) -> &'static str {
+        "stored"
+    }
+
+    fn layout(&self) -> &GroundTruthDoc {
+        static LAYOUT: OnceLock<GroundTruthDoc> = OnceLock::new();
+        LAYOUT.get_or_init(|| {
+            GroundTruthDoc::parse(
+                r#"{"agent":"stored","data_root":"~/.stored","streams":[
+                    {"id":"db","glob":"agent.db*","file_format":"sqlite",
+                     "discipline":"database","evidence":"fixture"},
+                    {"id":"own","glob":"own/*.db*","file_format":"sqlite",
+                     "discipline":"database","evidence":"fixture"}]}"#,
+            )
+            .unwrap()
+        })
+    }
+
+    fn stream_driver(&self, stream_id: &str) -> Option<StreamDriver> {
+        matches!(stream_id, "db" | "own").then_some(StreamDriver::SqliteSnapshot)
+    }
+
+    fn normalizer_version(&self) -> u32 {
+        1
+    }
+
+    fn snapshot_plan(&self, stream_id: &str) -> Option<SnapshotPlan> {
+        let sessions_sql = match stream_id {
+            "db" => format!("{SESSIONS} ORDER BY id"),
+            "own" => "SELECT id AS native_session_id, cwd, title FROM meta ORDER BY id".into(),
+            _ => return None,
+        };
+        Some(SnapshotPlan {
+            sessions_sql,
+            record_queries: vec![SnapshotQuery {
+                name: "messages".into(),
+                sql: "SELECT id, body FROM messages WHERE session = ?1 ORDER BY id".into(),
+            }],
+        })
+    }
+
+    fn bound_plan(&self, stream_id: &str, _tables: &BTreeSet<String>) -> Option<BoundPlan> {
+        (stream_id == "db").then(|| BoundPlan {
+            sessions_sql: format!(
+                "{SESSIONS} WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id"
+            ),
+            children_sql: Some(
+                "SELECT id AS native_session_id FROM sessions
+                 WHERE parent IN (SELECT value FROM json_each(?1))"
+                    .into(),
+            ),
+            folders_sql: self
+                .folders
+                .then(|| "SELECT id AS native_session_id, cwd FROM sessions ORDER BY id".into()),
+        })
+    }
+
+    fn database_owner(&self, stream_id: &str, relative_path: &str) -> Option<String> {
+        let name = relative_path.strip_prefix("own/")?.strip_suffix(".db")?;
+        (stream_id == "own").then(|| name.to_owned())
+    }
+
+    fn project_take_in(&self) -> ProjectTakeIn {
+        ProjectTakeIn::Columns
+    }
+
+    fn skim(&self, _: &str, _: &FileStat, _: &[u8], _: &[u8]) -> SkimResult {
+        SkimResult::default()
+    }
+
+    fn ingest_line(&self, ctx: &mut NormalizeCtx, _stream_id: &str, line: &[u8]) -> LineOutcome {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            return LineOutcome::parsed(Vec::new());
+        };
+        let native = format!("row-{}", record["row"]["id"]);
+        LineOutcome::parsed(IngestOp::project_message(MessageRow {
+            timeline_id: ids::timeline_id(&ctx.session_id, &native),
+            session_id: ctx.session_id.clone(),
+            ordinal: ctx.take_ordinal(),
+            kind: MessageKind::User,
+            subtype: None,
+            uuid: Some(native),
+            parent_uuid: None,
+            ts: None,
+            model: None,
+            effort: None,
+            content: record["row"]["body"].as_str().map(str::to_owned),
+            tool: None,
+            attachments: Vec::new(),
+            citations: Vec::new(),
+            group: None,
+            response: None,
+            block_index: None,
+            branch_tool_id: None,
+            usage: None,
+            agent_version: None,
+            src_cursor: ctx.src_cursor,
+            src_offset: ctx.src_offset,
+        }))
+    }
+}
+
+/// One data root, written by the test.
+struct World {
+    _home: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl World {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".stored");
+        std::fs::create_dir_all(root.join("own")).unwrap();
+        Self { _home: home, root }
+    }
+
+    /// The shared database: each session a root in its folder, one message.
+    fn shared(&self, rows: &[(&str, &str)]) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(self.root.join("agent.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, parent TEXT, root TEXT, cwd TEXT,
+                                    title TEXT);
+             CREATE INDEX sessions_parent ON sessions (parent);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session TEXT, body TEXT);
+             CREATE INDEX messages_session ON messages (session);",
+        )
+        .unwrap();
+        for (id, cwd) in rows {
+            conn.execute(
+                "INSERT INTO sessions VALUES (?1, NULL, NULL, ?2, ?1)",
+                [id, cwd],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (session, body) VALUES (?1, 'first')",
+                [id],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// A database of `owner`'s own, listing it alone.
+    fn owned(&self, owner: &str) {
+        let conn = rusqlite::Connection::open(self.root.join(format!("own/{owner}.db"))).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (id TEXT PRIMARY KEY, cwd TEXT, title TEXT);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session TEXT, body TEXT);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO meta VALUES (?1, '/w/own', ?1)", [owner])
+            .unwrap();
+    }
+}
+
+fn listed(paths: &[&str]) -> Vec<ScannedFile> {
+    paths
+        .iter()
+        .map(|relative| ScannedFile {
+            relative_path: (*relative).to_owned(),
+            size: 1,
+            modified_ms: 0,
+            class: None,
+        })
+        .collect()
+}
+
+fn take_in(sessions: &[&str], projects: &[&str]) -> TakeIn {
+    TakeIn {
+        sessions: sessions.iter().map(|id| (*id).to_owned()).collect(),
+        projects: CwdExclusions::new(projects.iter().map(|path| (*path).to_owned())).unwrap(),
+        excluded_projects: CwdExclusions::default(),
+    }
+}
+
+fn strings(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|id| (*id).to_owned()).collect()
+}
+
+fn asked(
+    adapter: &Stored,
+    root: &Path,
+    inventory: &[ScannedFile],
+    take_in: &TakeIn,
+    instrument: &Instrument,
+) -> DbSelection {
+    expand_bounded(
+        adapter,
+        root,
+        inventory,
+        take_in,
+        &IngestOptions::default(),
+        instrument,
+        SHORT,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_project_clause_that_no_database_applied_is_said_never_dropped() {
+    let world = World::new();
+    drop(world.shared(&[("a", "/w/a"), ("b", "/x/b")]));
+    let both = listed(&["agent.db", "own/x.db"]);
+    let instrument = Instrument::new();
+    let by_project = take_in(&[], &["/w"]);
+
+    // Asked and answered: the clause is applied.
+    let found = asked(&STORED, &world.root, &both, &by_project, &instrument);
+    assert!(!found.project_unsupported);
+    assert_eq!(found.sessions, strings(&["a"]));
+
+    // Its statements read no folder column.
+    let no_folders = Stored { folders: false };
+    let found = asked(&no_folders, &world.root, &both, &by_project, &instrument);
+    assert!(found.project_unsupported);
+    assert!(found.sessions.is_empty());
+
+    // No shared database is there to ask.
+    let found = asked(
+        &STORED,
+        &world.root,
+        &listed(&["own/x.db"]),
+        &by_project,
+        &instrument,
+    );
+    assert!(found.project_unsupported);
+
+    // The walk listed it and it is gone.
+    std::fs::rename(world.root.join("agent.db"), world.root.join("moved.db")).unwrap();
+    let found = asked(&STORED, &world.root, &both, &by_project, &instrument);
+    assert!(found.project_unsupported);
+    assert!(found.sessions.is_empty());
+
+    // With no project taken in there is no clause to apply.
+    let found = asked(
+        &STORED,
+        &world.root,
+        &both,
+        &take_in(&["a"], &[]),
+        &instrument,
+    );
+    assert!(!found.project_unsupported);
+}
+
+#[test]
+fn a_shared_database_busy_past_the_bound_opens_nothing_and_says_the_clause_was_not_applied() {
+    let world = World::new();
+    let holder = world.shared(&[("a", "/w/a")]);
+    world.owned("x");
+    let inventory = listed(&["agent.db", "own/x.db"]);
+    let take = take_in(&["x"], &["/w"]);
+    let instrument = Instrument::new();
+    let reads = || instrument.snapshot().get(Metric::SqliteInPlaceReads);
+
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let found = asked(&STORED, &world.root, &inventory, &take, &instrument);
+    // Nothing was found by folder, and the answer says so.
+    assert!(found.project_unsupported);
+    assert!(found.sessions.is_empty() && found.confirmed.is_empty());
+    assert!(found.not_found.is_empty(), "nobody was asked");
+    // The shared database is still one the pass reads. The named session's
+    // own database is not: the shared one may hold it under a root that is
+    // not taken in, and it could not say.
+    assert!(keeps_database(&STORED, "agent.db", &found));
+    assert!(keeps_database(&STORED, "agent.db-wal", &found));
+    assert!(!keeps_database(&STORED, "own/x.db", &found));
+    assert_eq!(reads(), 1, "the one read that stayed busy");
+
+    // The meta phase's own read of it answers busy, never an empty list.
+    let reading = Reading {
+        adapter: &STORED,
+        root: &world.root,
+        instrument: &instrument,
+        bounds: SHORT,
+    };
+    assert!(matches!(
+        reading
+            .taken_in_rows("db", "agent.db", &strings(&["a"]), &take_in(&["a"], &[]))
+            .unwrap(),
+        TakenIn::Busy
+    ));
+
+    // Once it answers, the folder is applied and the named session's own
+    // database is read.
+    holder.execute_batch("ROLLBACK").unwrap();
+    let found = asked(&STORED, &world.root, &inventory, &take, &instrument);
+    assert!(!found.project_unsupported);
+    assert_eq!(found.sessions, strings(&["a", "x"]));
+    assert_eq!(found.confirmed, strings(&["a", "x"]));
+    assert!(keeps_database(&STORED, "own/x.db", &found));
+}
+
+fn runtime() -> RuntimeRow {
+    RuntimeRow {
+        id: ids::runtime_id("stored", "~/.stored"),
+        kind: "stored".into(),
+        data_root: "~/.stored".into(),
+        enabled: true,
+        account: None,
+        config: None,
+        skills: None,
+        versions_seen: None,
+        discovered_at: 0,
+        label: None,
+        provenance: Default::default(),
+    }
+}
+
+/// What the store holds of one member: its active generation, its content
+/// revision, and its messages.
+fn held(store: &Store, runtime: &RuntimeRow, native: &str) -> (u64, Option<String>, Vec<String>) {
+    let cursor = queries::cursor_state(store.conn(), &runtime.id, &format!("agent.db#{native}"))
+        .unwrap()
+        .expect("the member has a cursor");
+    let revision = PipeCheckpoint::decode(&cursor.checkpoint)
+        .unwrap()
+        .snapshot_revision;
+    let messages = store
+        .conn()
+        .prepare("SELECT content FROM message WHERE session_id = ?1 ORDER BY ordinal")
+        .unwrap()
+        .query_map([ids::session_id(&runtime.id, native)], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (cursor.active_generation, revision, messages)
+}
+
+#[test]
+fn a_member_busy_past_the_bound_is_incomplete_and_keeps_its_last_generation() {
+    let world = World::new();
+    let holder = world.shared(&[("a", "/w/a"), ("b", "/w/b")]);
+    let runtime = runtime();
+    let selection = EffectiveSelection {
+        own: SourceFilters {
+            include: Some(FilterSet {
+                projects: CwdExclusions::default(),
+                sessions: strings(&["a"]),
+            }),
+            exclude: FilterSet::default(),
+        },
+        shadowed_by: Vec::new(),
+        root_read_whole: false,
+    };
+    // An audit budget: every pass reads, whatever the database's stamp.
+    let opts = IngestOptions {
+        selections: Some(Arc::new(
+            [(runtime.id.clone(), Arc::new(selection))]
+                .into_iter()
+                .collect::<Selections>(),
+        )),
+        ..IngestOptions::default()
+    };
+    let instrument = Instrument::new();
+    let mut store = Store::open_in_memory().unwrap();
+
+    let (_, files) = crate::meta_ingest_into(
+        &STORED,
+        &runtime,
+        &world.root,
+        &mut store,
+        &opts,
+        &instrument,
+        None,
+    )
+    .unwrap();
+    crate::stream_backfill_into(
+        &STORED,
+        &runtime,
+        &world.root,
+        &mut store,
+        &files,
+        &opts,
+        &instrument,
+        None,
+    )
+    .unwrap();
+    let group: Vec<&SessionFile> = files.iter().collect();
+    assert_eq!(group.len(), 1, "the chosen session alone");
+    let first = held(&store, &runtime, "a");
+    assert_eq!(first.2, ["first"]);
+
+    let stream = |store: &mut Store| {
+        let mut report = StreamReport::default();
+        let mut file_health = BTreeMap::new();
+        let mut session_health = BTreeMap::new();
+        crate::snapshot::stream_snapshot_group_bounded(
+            &STORED,
+            &runtime,
+            &world.root,
+            store,
+            "agent.db",
+            &group,
+            &opts,
+            &instrument,
+            &mut None,
+            &mut report,
+            &mut file_health,
+            &mut session_health,
+            SHORT,
+        )
+        .unwrap();
+        (report.retries_exhausted, file_health["agent.db#a"])
+    };
+
+    // Its writer holds the database through the whole read.
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    holder
+        .execute(
+            "INSERT INTO messages (session, body) VALUES ('a', 'second')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(stream(&mut store), (1, false));
+    // No generation was made of the read that did not happen: the member
+    // keeps what it had, generation, revision and rows.
+    assert_eq!(held(&store, &runtime, "a"), first);
+
+    // The writer commits, and the next pass reads what it wrote.
+    holder.execute_batch("COMMIT").unwrap();
+    assert_eq!(stream(&mut store), (0, true));
+    let second = held(&store, &runtime, "a");
+    assert_eq!(second.2, ["first", "second"]);
+    assert_ne!(second.1, first.1);
+    assert_eq!(instrument.snapshot().get(Metric::SqliteCopies), 0);
+}

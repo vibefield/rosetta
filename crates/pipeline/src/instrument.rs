@@ -147,9 +147,15 @@ pub enum Metric {
     LiveHintNanos,
     LiveAdmitNanos,
     LiveStreamNanos,
+    /// Whole copies of an agent's database (SQLite's backup), one per read.
+    SqliteCopies,
+    /// Reads of an agent's database where it lies, each one transaction.
+    SqliteInPlaceReads,
+    /// Steps those reads took through a table or an index from end to end.
+    SqliteFullscanSteps,
 }
 
-const METRIC_COUNT: usize = 106;
+const METRIC_COUNT: usize = 109;
 
 const ALL: [(Metric, &str); METRIC_COUNT] = [
     (Metric::FilesWalked, "files walked"),
@@ -282,6 +288,9 @@ const ALL: [(Metric, &str); METRIC_COUNT] = [
     (Metric::LiveHintNanos, "live hint mapping time"),
     (Metric::LiveAdmitNanos, "live admission time"),
     (Metric::LiveStreamNanos, "live stream time"),
+    (Metric::SqliteCopies, "database copies"),
+    (Metric::SqliteInPlaceReads, "database reads in place"),
+    (Metric::SqliteFullscanSteps, "database full-scan steps"),
 ];
 
 fn index(metric: Metric) -> usize {
