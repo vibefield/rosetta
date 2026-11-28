@@ -142,6 +142,24 @@ impl StoreHandle {
         }
     }
 
+    /// Take no more renditions of this store's pictures (it is being
+    /// deleted), and wait at most `wait` for the renditions under way to end.
+    /// `false` when some were still under way at the end of the wait.
+    pub fn close_renditions(&self, wait: std::time::Duration) -> bool {
+        self.images.close(wait)
+    }
+
+    /// This handle over `other`'s image cache when both are over the same
+    /// folder: a store keeps one cache whatever handle serves it (its engine
+    /// started again, its reads held on disk meanwhile), so closing it at a
+    /// delete waits for every rendition of the store under way.
+    pub fn sharing_renditions_of(mut self, other: &StoreHandle) -> Self {
+        if self.db == other.db {
+            self.images = other.images.clone();
+        }
+        self
+    }
+
     /// Attach the store's append-only-ledger reader.
     pub fn with_raw_commands(mut self, reader: Arc<dyn RawCommandReader>) -> Self {
         self.raw_commands = Some(reader);
@@ -264,5 +282,36 @@ impl StoreSet {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<StoreHandle>>> {
         self.stores.write().expect("store set poisoned")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handle(db: &str) -> StoreHandle {
+        let db = PathBuf::from(db);
+        StoreHandle::new(
+            "alpha",
+            db.clone(),
+            Arc::new(ProjectionReader::file(db.clone())),
+            Arc::new(rosetta_search::Fts5SidecarSearch::new(db)),
+        )
+    }
+
+    #[test]
+    fn a_handle_over_the_same_folder_shares_the_image_cache_and_closes_it() {
+        let first = handle("/stores/alpha/store.db");
+        let next = handle("/stores/alpha/store.db").sharing_renditions_of(&first);
+        assert!(Arc::ptr_eq(&next.images, &first.images));
+        // Closed through the handle that serves now, the cache the first
+        // handle made takes no more work.
+        assert!(next.close_renditions(Duration::from_millis(10)));
+        assert!(first.images.enter_for_test().is_none());
+
+        // Over another folder, a handle keeps its own cache.
+        let moved = handle("/elsewhere/alpha/store.db").sharing_renditions_of(&first);
+        assert!(!Arc::ptr_eq(&moved.images, &first.images));
+        assert!(moved.images.enter_for_test().is_some());
     }
 }

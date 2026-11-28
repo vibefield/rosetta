@@ -20,8 +20,8 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
-    time::SystemTime,
+    sync::{Arc, Condvar, Mutex, Weak},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Default, Deserialize)]
@@ -108,6 +108,29 @@ pub(crate) struct ImageCache {
     locks: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>,
     disk: Mutex<()>,
     files: Mutex<BTreeMap<PathBuf, (Stamp, String)>>,
+    /// The renditions under way, and whether the cache still takes work: a
+    /// store being deleted closes its cache and waits for what is under way.
+    work: Mutex<Work>,
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct Work {
+    closed: bool,
+    busy: usize,
+}
+
+/// One rendition (or cached read) under way; it ends when this is dropped.
+struct Busy<'a>(&'a ImageCache);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        let mut work = self.0.work.lock().unwrap_or_else(|p| p.into_inner());
+        work.busy -= 1;
+        if work.busy == 0 {
+            self.0.idle.notify_all();
+        }
+    }
 }
 
 /// Rendition workers at once, across every store's cache: one daemon makes at
@@ -133,7 +156,46 @@ impl ImageCache {
             locks: Mutex::default(),
             disk: Mutex::default(),
             files: Mutex::default(),
+            work: Mutex::default(),
+            idle: Condvar::new(),
         }
+    }
+
+    /// A rendition begins, unless the cache is closed.
+    fn enter(&self) -> Option<Busy<'_>> {
+        let mut work = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        if work.closed {
+            return None;
+        }
+        work.busy += 1;
+        Some(Busy(self))
+    }
+
+    /// Whether a rendition could begin now (the test of [`Self::close`]).
+    #[cfg(test)]
+    pub(crate) fn enter_for_test(&self) -> Option<()> {
+        self.enter().map(|_| ())
+    }
+
+    /// The cache takes no more work (its store is being deleted), and waits at
+    /// most `wait` for the renditions under way to end. `false` when some
+    /// were still under way at the end of the wait.
+    pub(crate) fn close(&self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut work = self.work.lock().unwrap_or_else(|p| p.into_inner());
+        work.closed = true;
+        while work.busy > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            work = self
+                .idle
+                .wait_timeout(work, deadline - now)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        true
     }
 
     fn lock(&self, key: &Path) -> Arc<Mutex<()>> {
@@ -149,6 +211,7 @@ impl ImageCache {
 
     /// A cached projection rendition, or `None` for a miss.
     fn cached_asset(&self, name: &str, variant: ImageVariant) -> Option<Response> {
+        let _busy = self.enter()?;
         let (digest, _) = renditions::image_base(name)?;
         renditions::cached(&self.root, digest, variant).map(|bytes| response(bytes, true))
     }
@@ -158,6 +221,9 @@ impl ImageCache {
         // pixels: a recorded original reaches the browser only through the
         // plain asset URL. Missing and evicted renditions are made here from
         // the base member; the background sweep makes the rest.
+        let Some(_busy) = self.enter() else {
+            return Err(Failure::not_found("the store of this image was deleted"));
+        };
         let made =
             renditions::rendition(&self.root, name, variant, retry).map_err(
                 |error| match error {
@@ -181,6 +247,9 @@ impl ImageCache {
         variant: ImageVariant,
         retry: bool,
     ) -> Result<Response, Failure> {
+        let Some(_busy) = self.enter() else {
+            return Err(Failure::not_found("the store of this image was deleted"));
+        };
         let lock = self.lock(path);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let file = fs::File::open(path)

@@ -652,9 +652,13 @@ fn retire(stores: &Stores, db: &Path, name: &str) {
         },
     );
     if let Some(set) = stores.served_set() {
-        set.insert(Arc::new(StoreHandle::new(
-            name, paths.db, projection, search,
-        )));
+        let handle = StoreHandle::new(name, paths.db, projection, search);
+        // The store keeps the image cache its renditions go through.
+        let handle = match set.get(name) {
+            Some(held) => handle.sharing_renditions_of(&held),
+            None => handle,
+        };
+        set.insert(Arc::new(handle));
     }
 }
 

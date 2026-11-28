@@ -408,7 +408,13 @@ fn join(
     let (served_now, handle) = served(&store.name, &store.parts);
     stores.serve(&store.name, served_now);
     let order = stores.served_order();
-    let added = set.get(&store.name).is_none();
+    let held = set.get(&store.name);
+    let added = held.is_none();
+    // The store keeps the image cache its renditions go through.
+    let handle = match &held {
+        Some(held) => handle.sharing_renditions_of(held),
+        None => handle,
+    };
     // An add puts the handle in the set first, so a handle exists before its
     // partition can own a session; then the hub, then the set's order.
     set.insert(Arc::new(handle));

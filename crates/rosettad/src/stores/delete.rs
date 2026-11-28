@@ -12,7 +12,9 @@
 //! 3. it leaves the hub (every meta reader resyncs; a reader of a session it
 //!    owned resyncs, then reads another owner or `not_found`);
 //! 4. it leaves the served set, and what the daemon kept to answer for it
-//!    (its projection reader, its search, its image cache) is dropped;
+//!    (its projection reader, its search, its image cache) is dropped: the
+//!    image cache takes no more work, and the delete waits (at most ten
+//!    seconds) for the renditions under way to end;
 //! 5. its folder is renamed `.deleting-<name>-<ms>` and the parent is synced:
 //!    from here nothing of it is listed or served;
 //! 6. the renamed folder is removed. The answer waits at most five seconds for
@@ -44,6 +46,8 @@ use crate::stores::set::{Life, Stores};
 const STOP_WAIT: Duration = Duration::from_secs(60);
 /// How long the answer waits for the renamed folder to be removed.
 const REMOVE_WAIT: Duration = Duration::from_secs(5);
+/// How long a delete waits for the store's renditions under way to end.
+const RENDITION_WAIT: Duration = Duration::from_secs(10);
 
 /// The door: delete the store `name`, refused while the record on disk still
 /// names it in `stores`.
@@ -101,9 +105,16 @@ pub(crate) fn delete_locked(
     // 3. The hub first, then the set: a reader finds no session of it before
     // its handle goes.
     stores.hub().remove_store(name, now_ms());
-    // 4. Its handle, its readers and its image cache.
-    if let Some(set) = stores.served_set() {
-        set.remove(name);
+    // 4. Its handle, its readers and its image cache: the cache takes no
+    // more work, and the renditions under way end before its folder goes.
+    if let Some(set) = stores.served_set()
+        && let Some(handle) = set.remove(name)
+        && !handle.close_renditions(RENDITION_WAIT)
+    {
+        eprintln!(
+            "store {name:?}: renditions were still under way after {} s; its folder goes",
+            RENDITION_WAIT.as_secs()
+        );
     }
     stores.take_served(name);
     // 5. Out of every list and every route.

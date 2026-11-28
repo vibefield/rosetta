@@ -390,9 +390,11 @@ fn append_big_picture(path: &std::path::Path) {
 
 /// Renditions of a store's picture still being made when the store is
 /// deleted never bring its folder back: after the delete only the other
-/// store's folder is there, the deleted store is listed no more, and every
-/// rendition asked after the delete answered is 404. Three rounds, eight
-/// readers asking for a fresh rendition across each delete.
+/// store's folder is there, the deleted store is listed no more, and no
+/// rendition is answered 200 once the delete has answered (the store's image
+/// cache takes no more work and the renditions under way end before its
+/// folder goes). Three rounds, eight readers asking for a fresh rendition
+/// across each delete.
 #[test]
 fn a_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
     for round in 0..3 {
@@ -432,9 +434,14 @@ fn a_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
                 let (deleted_at, late) = (deleted_at.clone(), late.clone());
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
-                        let asked = Instant::now();
                         let code = status_of(&origin, &path);
-                        let after = deleted_at.lock().unwrap().is_some_and(|at| asked > at);
+                        let answered = Instant::now();
+                        // Answered after the delete had answered, by more
+                        // than the scheduling of the two threads.
+                        let after = deleted_at
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|at| answered > at + Duration::from_millis(5));
                         if code == 200 && after {
                             late.fetch_add(1, Ordering::SeqCst);
                         }
@@ -464,7 +471,7 @@ fn a_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
         assert_eq!(
             late.load(Ordering::SeqCst),
             0,
-            "round {round}: a rendition asked after the delete answered 200"
+            "round {round}: a rendition answered 200 after the delete had answered"
         );
         drop(daemon);
     }
@@ -529,7 +536,7 @@ fn append_read(path: &std::path::Path, picture: &std::path::Path) {
 /// Renditions of a file a session's tool read (`/read/{n}?image=`), still
 /// being made when the session's store is deleted, bring nothing of the store
 /// back: its folder stays gone and unlisted, with no rendition of the picture
-/// in it, and no rendition asked after the delete answered is 200.
+/// in it, and no rendition is answered 200 once the delete has answered.
 #[test]
 fn a_live_file_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
     for round in 0..3 {
@@ -581,9 +588,14 @@ fn a_live_file_rendition_being_made_when_its_store_is_deleted_brings_nothing_bac
                 let (deleted_at, late) = (deleted_at.clone(), late.clone());
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
-                        let asked = Instant::now();
                         let code = status_of(&origin, &path);
-                        let after = deleted_at.lock().unwrap().is_some_and(|at| asked > at);
+                        let answered = Instant::now();
+                        // Answered after the delete had answered, by more
+                        // than the scheduling of the two threads.
+                        let after = deleted_at
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|at| answered > at + Duration::from_millis(5));
                         if code == 200 && after {
                             late.fetch_add(1, Ordering::SeqCst);
                         }
@@ -613,7 +625,7 @@ fn a_live_file_rendition_being_made_when_its_store_is_deleted_brings_nothing_bac
         assert_eq!(
             late.load(Ordering::SeqCst),
             0,
-            "round {round}: a rendition asked after the delete answered 200"
+            "round {round}: a rendition answered 200 after the delete had answered"
         );
         drop(daemon);
     }
