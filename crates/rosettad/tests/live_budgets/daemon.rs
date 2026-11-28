@@ -198,6 +198,33 @@ impl Daemon {
         self.get_json("/api/status")
     }
 
+    /// Wait, reading the status every 100 ms, until the daemon is live,
+    /// published, searchable, and every one of `runtimes` runtimes has ticked
+    /// past its catch-up. False when `ceiling` passed first.
+    pub fn settle(&mut self, runtimes: usize, ceiling: Duration) -> bool {
+        let deadline = Instant::now() + ceiling;
+        loop {
+            if let Some(status) = self.status() {
+                let rows = status["daemon"]["runtimes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if status["canonical_ready"] == true
+                    && status["daemon"]["ingest"]["phase"] == "live"
+                    && status["search"]["readiness"] == "ready"
+                    && rows.len() >= runtimes
+                    && rows.iter().all(|row| row["ticks"].as_u64() >= Some(2))
+                {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// The ingest phase the status says now.
     pub fn phase(&mut self) -> Option<String> {
         self.status()?["daemon"]["ingest"]["phase"]

@@ -3,8 +3,10 @@
 //! Each budget is a stable name and a limit. A leg prints one `budget` record
 //! per budget it measures, one `warm-start` record for its measured restart,
 //! and one `stop` record per stop it sends, one JSON object per line on
-//! stdout (seen under `--nocapture`). A timed leg collects every miss and
-//! fails once at its end, listing them all, so one red budget hides no other.
+//! stdout (seen under `--nocapture`). A budget that is a count, not a time,
+//! prints its limit and figure as `limit` and `measured`, never `_ms`. A
+//! timed leg collects every miss and fails once at its end, listing them all,
+//! so one red budget hides no other.
 
 use serde::Serialize;
 
@@ -48,6 +50,21 @@ pub const ADDED_ROOT_LISTED: Budget = Budget {
 pub const STOP_HONOURED: Budget = Budget {
     name: "stop-honoured",
     limit_ms: 1_000,
+};
+
+/// A budget that is a count: a stable name and the most it allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountBudget {
+    pub name: &'static str,
+    pub limit: u64,
+}
+
+/// A session of 10,000 rows opens at its end in one request of the read by
+/// turns: the newest page holds its last prompt and last reply whole. A text
+/// kept as a member would cost one request more to read whole.
+pub const TURNS_OPEN_ONE_REQUEST: CountBudget = CountBudget {
+    name: "turns-open-one-request",
+    limit: 1,
 };
 
 /// Every budget a leg measures, in the order its records print.
@@ -182,6 +199,50 @@ impl StopRecord {
     }
 }
 
+/// A count budget judged: `measured` requests against its limit, over
+/// `samples` sessions, with the slowest request's time recorded and never
+/// judged. `held` is false when a request did not hold what the budget names
+/// whatever it cost.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CountRecord {
+    pub event: &'static str,
+    pub budget: &'static str,
+    pub leg: String,
+    pub limit: u64,
+    pub measured: u64,
+    pub samples: usize,
+    pub request_ms: f64,
+    pub pass: bool,
+}
+
+impl CountRecord {
+    pub fn new(
+        budget: CountBudget,
+        leg: &str,
+        measured: u64,
+        samples: usize,
+        request_ms: f64,
+        held: bool,
+    ) -> Self {
+        Self {
+            event: "budget",
+            budget: budget.name,
+            leg: leg.to_owned(),
+            limit: budget.limit,
+            measured,
+            samples,
+            request_ms: tenths(request_ms),
+            pass: held && measured <= budget.limit,
+        }
+    }
+}
+
+/// End the line libtest leaves open (`test <name> ... `) before a leg's first
+/// record, so every record is a line of its own under `--nocapture`.
+pub fn begin() {
+    println!();
+}
+
 /// One record as its line.
 pub fn line<T: Serialize>(record: &T) -> String {
     serde_json::to_string(record).expect("a record serializes")
@@ -213,6 +274,26 @@ impl Recorder {
 
     pub fn stop(&mut self, record: StopRecord) -> StopRecord {
         println!("{}", line(&record));
+        record
+    }
+
+    pub fn count(&mut self, record: CountRecord) -> CountRecord {
+        println!("{}", line(&record));
+        if !record.pass {
+            self.misses.push(format!(
+                "{} on {}: {} request(s) over {} samples, limit {}{}",
+                record.budget,
+                record.leg,
+                record.measured,
+                record.samples,
+                record.limit,
+                if record.measured <= record.limit {
+                    ", and a request did not hold what the budget names"
+                } else {
+                    ""
+                }
+            ));
+        }
         record
     }
 
@@ -270,6 +351,50 @@ mod tests {
             )),
             r#"{"event":"stop","leg":"no-child-30000","at":"warm-ready","phase":"live","exit_ms":14.2,"barrier_ms":null,"pass":true}"#
         );
+        assert_eq!(
+            line(&CountRecord::new(
+                TURNS_OPEN_ONE_REQUEST,
+                "turns-10000",
+                1,
+                2,
+                12.34,
+                true
+            )),
+            r#"{"event":"budget","budget":"turns-open-one-request","leg":"turns-10000","limit":1,"measured":1,"samples":2,"request_ms":12.3,"pass":true}"#
+        );
+    }
+
+    #[test]
+    fn a_count_passes_at_its_limit_and_only_when_held() {
+        assert!(CountRecord::new(TURNS_OPEN_ONE_REQUEST, "l", 1, 2, 5.0, true).pass);
+        assert!(!CountRecord::new(TURNS_OPEN_ONE_REQUEST, "l", 2, 2, 5.0, true).pass);
+        assert!(!CountRecord::new(TURNS_OPEN_ONE_REQUEST, "l", 1, 2, 5.0, false).pass);
+        let mut recorder = Recorder::default();
+        recorder.count(CountRecord::new(
+            TURNS_OPEN_ONE_REQUEST,
+            "l",
+            1,
+            2,
+            5.0,
+            false,
+        ));
+        recorder.count(CountRecord::new(
+            TURNS_OPEN_ONE_REQUEST,
+            "l",
+            3,
+            2,
+            5.0,
+            true,
+        ));
+        recorder.count(CountRecord::new(
+            TURNS_OPEN_ONE_REQUEST,
+            "l",
+            1,
+            2,
+            5.0,
+            true,
+        ));
+        assert_eq!(recorder.misses.len(), 2, "{:?}", recorder.misses);
     }
 
     #[test]

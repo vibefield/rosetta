@@ -321,6 +321,16 @@ impl Run<'_> {
             // it has recorded that miss already.
             eprintln!("# {}: stops sent {named:?} of {STOPS:?}", self.leg.name);
         }
+
+        // Budget 5 rides every timed leg, on its own history.
+        if self.leg.timed {
+            super::turns::measure(
+                super::turns::LEG,
+                &self.home.dir.join(super::turns::LEG),
+                true,
+                &mut self.recorder,
+            );
+        }
     }
 
     /// The measured restart: one line appended to the newest known
@@ -706,23 +716,8 @@ impl Run<'_> {
     /// Wait until the daemon is live, published, searchable, and every one of
     /// `runtimes` runtimes has ticked past its catch-up.
     fn settle(&self, daemon: &mut Daemon, runtimes: usize, what: &str) {
-        let deadline = Instant::now() + self.ceilings.import;
-        loop {
-            if let Some(status) = daemon.status() {
-                let rows = runtime_rows(&status);
-                if status["canonical_ready"] == true
-                    && status["daemon"]["ingest"]["phase"] == "live"
-                    && status["search"]["readiness"] == "ready"
-                    && rows.len() >= runtimes
-                    && rows.iter().all(|row| row["ticks"].as_u64() >= Some(2))
-                {
-                    return;
-                }
-            }
-            if Instant::now() >= deadline {
-                self.broken(daemon, &format!("{what} never settled"));
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        if !daemon.settle(runtimes, self.ceilings.import) {
+            self.broken(daemon, &format!("{what} never settled"));
         }
     }
 

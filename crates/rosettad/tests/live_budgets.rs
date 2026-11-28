@@ -10,11 +10,13 @@
 //! | `restart-known-session-readable`: the same line, for a conversation the store holds | 1,000 ms |
 //! | `added-root-listed`: a root added at a restart has every conversation listed | 2,000 ms |
 //! | `stop-honoured`: a SIGINT ends the daemon, in every phase (a cold build's reported ledger sync not charged) | 1,000 ms |
+//! | `turns-open-one-request`: a session of 10,000 rows opens at its end in one request of the read by turns | 1 request |
 //!
 //! One test runs every leg at a small scale on every `cargo test`, and judges
-//! no time: each wait's ceiling means broken, never slow. The timed legs are
-//! ignored, refuse a debug build, and print their records under
-//! `--nocapture`:
+//! no time: each wait's ceiling means broken, never slow. A second judges the
+//! count of `turns-open-one-request` in any build, and records the request's
+//! time without judging it. The timed legs are ignored, refuse a debug build,
+//! run the count's leg too, and print their records under `--nocapture`:
 //!
 //! ```sh
 //! cargo test -p rosettad --release --test live_budgets -- --ignored --nocapture --test-threads=1
@@ -33,7 +35,10 @@ mod corpus;
 mod daemon;
 #[path = "live_budgets/legs.rs"]
 mod legs;
+#[path = "live_budgets/turns.rs"]
+mod turns;
 
+use budgets::Recorder;
 use legs::{History, Leg};
 
 const CLAUDE: &[&str] = &["claude-code"];
@@ -65,6 +70,18 @@ fn live_budgets_run_every_leg_at_small_scale() {
     };
     // Untimed: whatever the figures, the run passes when nothing broke.
     let _ = legs::run(&leg);
+}
+
+/// Budget 5 on every `cargo test`: two sessions of 10,000 rows, one whose
+/// turns record their ends and one whose agent records none, each opened at
+/// its end in one request. A count, so it is judged in any build.
+#[test]
+fn a_session_of_ten_thousand_rows_opens_at_its_end_in_one_request() {
+    budgets::begin();
+    let work = corpus::Work::from_env();
+    let mut recorder = Recorder::default();
+    turns::measure(turns::LEG, &work.leg(turns::LEG), false, &mut recorder);
+    recorder.finish(turns::LEG);
 }
 
 /// 30,000 conversations and no child session: a projection whose statistics
