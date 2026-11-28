@@ -4,8 +4,8 @@
 use std::any::Any;
 
 use rosetta_adapter_support::{
-    AgentAdapter, FileStat, GroundTruthDoc, LineOutcome, NormalizeCtx, ProjectHint, SkimResult,
-    StreamDriver,
+    AgentAdapter, FileStat, GroundTruthDoc, LineOutcome, NamedPath, NormalizeCtx, ProjectHint,
+    ProjectTakeIn, SkimResult, StreamDriver,
 };
 use rosetta_core::rows::{Ms, SessionDelegation, SessionRole, TitleKind};
 use serde_json::Value;
@@ -80,6 +80,20 @@ impl AgentAdapter for ClaudeCodeAdapter {
         // no attachment until its source is next normalized or the projection
         // is rebuilt (docs/ARCHITECTURE.md, "Mixed representations").
         39
+    }
+
+    /// Every file a session writes names its tree's root and its own session
+    /// (see [`crate::names`]), so a pass that reads chosen sessions picks
+    /// their files by name and opens no other session's.
+    fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+        crate::names::named_path(relative_path)
+    }
+
+    /// A project folder's name is a slug of the working folder that cannot be
+    /// read back, so a take-in by project applies only where the whole root
+    /// is read, on the folder each session's transcript records.
+    fn project_take_in(&self) -> ProjectTakeIn {
+        ProjectTakeIn::None
     }
 
     fn html_artifact_hints(

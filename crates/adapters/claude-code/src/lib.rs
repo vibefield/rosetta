@@ -20,6 +20,7 @@ mod cost_state;
 mod envelope;
 mod html_artifacts;
 mod html_recovery;
+mod names;
 pub mod normalize;
 mod presented_media;
 pub mod raw;
