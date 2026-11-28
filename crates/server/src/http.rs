@@ -703,7 +703,7 @@ async fn asset(
         // in its own cache: it lives and dies with that store's folder.
         let images = match members::member_at(&state, &name) {
             Some((_, Some(store))) => store.images.clone(),
-            _ => state.images.clone(),
+            _ => state.current().images.clone(),
         };
         let response = images::asset_rendition(images, name, variant, retry).await?;
         return Ok(images::conditional(response, &headers));

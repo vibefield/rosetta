@@ -18,6 +18,7 @@ fn control_for(state: &AppState, id: &str) -> Result<Arc<dyn IngestionControl>, 
     let stores = state.stores.all();
     let controls: Vec<Arc<dyn IngestionControl>> = if stores.len() <= 1 {
         state
+            .current()
             .health
             .as_ref()
             .and_then(|health| health.ingestion())

@@ -1158,3 +1158,78 @@ fn a_lone_store_restarted_by_a_reload_reports_its_new_engine_on_its_status() {
     );
     drop(daemon);
 }
+
+/// `/api/search?q=echo` once it has a hit, or the last answer within 20 s:
+/// its status and its hit count.
+fn search_echo(daemon: &support::stores::Daemon) -> (u16, usize, serde_json::Value) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, body) = request(&daemon.origin, "GET", "/api/search?q=echo", None);
+        let hits = body["hits"].as_array().map_or(0, Vec::len);
+        if (status == 200 && hits > 0) || Instant::now() > deadline {
+            return (status, hits, body);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// What a lone store answers beside its status, from the store the set holds
+/// now: search, a project's heatmap and the library.
+fn assert_reads_the_store_that_serves(daemon: &support::stores::Daemon) {
+    let (status, hits, body) = search_echo(daemon);
+    assert_eq!((status, hits > 0), (200, true), "{body}");
+    let projects = daemon.get("/api/projects");
+    let project = projects["projects"][0]["id"].as_str().unwrap().to_string();
+    let (status, body) = request(
+        &daemon.origin,
+        "GET",
+        &format!("/api/projects/{project}/heatmap"),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = request(&daemon.origin, "GET", "/api/artifacts", None);
+    assert_eq!(status, 200, "{body}");
+}
+
+/// A reload that leaves the daemon ONE store answers search, the aggregates
+/// and the library from that store as it is now: after the first of two
+/// stores is deleted, and after a lone store is cleared by generation.
+#[test]
+fn a_lone_store_left_by_a_reload_answers_search_aggregates_and_the_library() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] },
+        { "name": "beta", "sources": [taking(&root, &[TOOL_SESSION])] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both live and canonical", |stores| {
+        live_and_canonical(stores, "alpha") && live_and_canonical(stores, "beta")
+    });
+    assert_reads_the_store_that_serves(&daemon);
+
+    // The first of two deleted.
+    home.write_record_deleting(
+        json!([{ "name": "beta", "sources": [taking(&root, &[TOOL_SESSION])] }]),
+        &["alpha"],
+    );
+    let (status, answer) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    daemon.wait_for("/api/stores", "beta alone, live and canonical", |stores| {
+        live_and_canonical(stores, "beta") && row(stores, "alpha").is_none()
+    });
+    assert_reads_the_store_that_serves(&daemon);
+
+    // The lone store cleared by generation.
+    home.write_record_deleting(
+        json!([{ "name": "beta-g2", "sources": [taking(&root, &[TOOL_SESSION])] }]),
+        &["beta"],
+    );
+    let (status, answer) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    daemon.wait_for("/api/stores", "beta-g2 alone, live and canonical", |stores| {
+        live_and_canonical(stores, "beta-g2") && row(stores, "beta").is_none()
+    });
+    assert_reads_the_store_that_serves(&daemon);
+    drop(daemon);
+}

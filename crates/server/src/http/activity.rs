@@ -98,7 +98,7 @@ pub(super) async fn activity(
     // in the mirror's order.
     let stores = state.stores.all();
     let mut groups: Vec<(std::sync::Arc<ProjectionReader>, Vec<Placed>)> = if stores.len() <= 1 {
-        vec![(state.projection.clone(), Vec::new())]
+        vec![(state.current().projection.clone(), Vec::new())]
     } else {
         stores
             .iter()

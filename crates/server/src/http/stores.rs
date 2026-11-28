@@ -296,14 +296,15 @@ pub(crate) async fn for_session(state: &AppState, session_id: &str) -> AppState 
     }
 }
 
-/// The search a state answers with. One store (or none): the state's own
-/// backend, so one store answers today's JSON. Several: one backend over every
-/// store's, in store order, that keeps a hit only from the store that owns its
-/// session (a hit of a session the hub does not know is kept).
+/// The search a state answers with. One store (or none): that store's own
+/// backend as the set holds it now (`AppState::current`), so one store
+/// answers today's JSON. Several: one backend over every store's, in store
+/// order, that keeps a hit only from the store that owns its session (a hit
+/// of a session the hub does not know is kept).
 pub(crate) fn search_backend(state: &AppState) -> Arc<dyn SearchBackend> {
     let stores = state.stores.all();
     if stores.len() <= 1 {
-        return state.search.clone();
+        return state.current().search.clone();
     }
     let hub = state.hub.clone();
     let keep: Arc<KeepHit> = Arc::new(move |store: &str, hit: &SearchHit| {
@@ -319,12 +320,13 @@ pub(crate) fn search_backend(state: &AppState) -> Arc<dyn SearchBackend> {
     ))
 }
 
-/// Whether a state reads a published projection: its own, or, over several
-/// stores, any store's (a store still building is searched as building).
+/// Whether a state reads a published projection: its one store's as the set
+/// holds it now, or, over several stores, any store's (a store still building
+/// is searched as building).
 pub(crate) fn any_published(state: &AppState) -> bool {
     let stores = state.stores.all();
     if stores.len() <= 1 {
-        return state.projection.is_published();
+        return state.current().projection.is_published();
     }
     stores.iter().any(|store| store.projection.is_published())
 }

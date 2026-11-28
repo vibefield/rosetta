@@ -52,6 +52,8 @@ fn require_canonical_aggregates(projection: &ProjectionReader) -> Result<(), Fai
 fn published(state: &AppState) -> Result<Vec<(String, Arc<ProjectionReader>)>, Failure> {
     let stores = state.stores.all();
     if stores.len() <= 1 {
+        // The one store as the set holds it now (`AppState::current`).
+        let state = &state.current();
         require_canonical_aggregates(&state.projection)?;
         let name = stores
             .first()
