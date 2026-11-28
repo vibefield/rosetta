@@ -830,7 +830,7 @@ fn tail_records(transcript: &Path) -> io::Result<(Value, Value)> {
 
 /// Milliseconds since the epoch of a `YYYY-MM-DDTHH:MM:SS[.fff]Z` stamp, the
 /// form [`clock::iso8601`] writes; `None` for anything else.
-fn parse_iso8601(stamp: &str) -> Option<i64> {
+pub(crate) fn parse_iso8601(stamp: &str) -> Option<i64> {
     let bytes = stamp.as_bytes();
     if bytes.len() < 20 || bytes[4] != b'-' || bytes[10] != b'T' || !stamp.ends_with('Z') {
         return None;

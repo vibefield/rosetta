@@ -66,7 +66,8 @@ pub struct Home {
 }
 
 impl Home {
-    fn at(dir: &Path) -> Self {
+    /// A leg's folders under `dir`, with no history in them yet.
+    pub fn at(dir: &Path) -> Self {
         let db = dir.join("idx/rosetta.db");
         std::fs::create_dir_all(db.parent().unwrap()).expect("the index folder");
         Self {

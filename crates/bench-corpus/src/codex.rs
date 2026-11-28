@@ -539,6 +539,70 @@ impl Session {
     }
 }
 
+/// Append one reply holding `text` to a rollout, as Codex writes a reply:
+/// the completed `AgentMessage` and its assistant `message` response item,
+/// sharing one id, a line each, one and two seconds after the rollout's last
+/// line, each `ordinal` its line's index. Both take the shape of the
+/// rollout's own last reply, so only the id, the text, the stamps and the
+/// ordinals are new; the id derives from the last line and the text, so no
+/// clock and no draw.
+pub fn append_assistant_message(rollout: &Path, text: &str) -> io::Result<()> {
+    let body = fs::read_to_string(rollout)?;
+    let lines: Vec<Value> = body
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .map_err(io::Error::other)?;
+    let last = lines
+        .last()
+        .ok_or_else(|| io::Error::other("an empty rollout"))?;
+    let completed = lines
+        .iter()
+        .rev()
+        .find(|line| {
+            line["payload"]["type"] == "item_completed"
+                && line["payload"]["item"]["type"] == "AgentMessage"
+        })
+        .ok_or_else(|| io::Error::other("the rollout holds no completed reply"))?;
+    let item = lines
+        .iter()
+        .rev()
+        .find(|line| line["payload"]["type"] == "message" && line["payload"]["role"] == "assistant")
+        .ok_or_else(|| io::Error::other("the rollout holds no assistant message"))?;
+    let at = last["timestamp"]
+        .as_str()
+        .and_then(crate::claude_code::parse_iso8601)
+        .ok_or_else(|| io::Error::other("the rollout's last line has no stamp"))?;
+    let mut seed = 0xcbf2_9ce4_8422_2325u64;
+    for byte in last.to_string().bytes().chain([0]).chain(text.bytes()) {
+        seed = (seed ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let id = format!("msg_{}", Rng::new(seed).uuid(7));
+
+    let mut reply = completed.clone();
+    reply["timestamp"] = json!(clock::iso8601(at + 1_000));
+    reply["ordinal"] = json!(lines.len());
+    reply["payload"]["item"]["id"] = json!(id);
+    reply["payload"]["item"]["content"] = json!([{ "type": "Text", "text": text }]);
+    reply["payload"]["started_at_ms"] = json!(at + 1_000);
+    reply["payload"]["completed_at_ms"] = json!(at + 1_000);
+    let mut message = item.clone();
+    message["timestamp"] = json!(clock::iso8601(at + 2_000));
+    message["ordinal"] = json!(lines.len() + 1);
+    message["payload"]["id"] = json!(id);
+    message["payload"]["content"] = json!([{ "type": "output_text", "text": text }]);
+
+    let mut appended = String::new();
+    for line in [reply, message] {
+        appended.push_str(&serde_json::to_string(&line).map_err(io::Error::other)?);
+        appended.push('\n');
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(rollout)?
+        .write_all(appended.as_bytes())
+}
+
 fn user_message_item(rng: &mut Rng, text: &str) -> Value {
     json!({
         "type": "UserMessage",
@@ -549,7 +613,8 @@ fn user_message_item(rng: &mut Rng, text: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::Session;
+    use super::{Session, append_assistant_message, generate};
+    use crate::CorpusSpec;
     use crate::prng::Rng;
     use crate::report::LineSink;
     use serde_json::Value;
@@ -679,6 +744,52 @@ mod tests {
     fn the_tool_ratio_is_honoured() {
         assert_eq!(function_calls(&session_lines(600, 33, 0.0)), 0);
         assert!(function_calls(&session_lines(600, 33, 1.0)) > 10);
+    }
+
+    #[test]
+    fn a_reply_appended_to_a_rollout_is_two_lines_of_its_own_shape() {
+        let dir = std::env::temp_dir().join(format!(
+            "rosetta-bench-corpus-codex-append-{}",
+            std::process::id()
+        ));
+        let spec = CorpusSpec::new(crate::Agent::Codex, 1, 60, 7);
+        let counts = crate::session_line_counts(&spec);
+        generate(&spec, &counts, &dir).unwrap();
+        let rollout = crate::snapshot::files_below(&dir)
+            .unwrap()
+            .into_iter()
+            .find(|path| path.ends_with(".jsonl"))
+            .map(|path| dir.join(path))
+            .unwrap();
+        let before: Vec<Value> = std::fs::read_to_string(&rollout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        append_assistant_message(&rollout, "the appended reply").unwrap();
+        append_assistant_message(&rollout, "and another").unwrap();
+        let after: Vec<Value> = std::fs::read_to_string(&rollout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(after.len(), before.len() + 4);
+        for (index, line) in after.iter().enumerate() {
+            assert_eq!(line["ordinal"], index, "ordinal is the line index");
+        }
+        let new = &after[before.len()..];
+        assert_eq!(
+            new[0]["payload"]["item"]["content"][0]["text"],
+            "the appended reply"
+        );
+        assert_eq!(
+            new[1]["payload"]["content"][0]["text"],
+            "the appended reply"
+        );
+        assert_eq!(new[0]["payload"]["item"]["id"], new[1]["payload"]["id"]);
+        assert_ne!(new[1]["payload"]["id"], new[3]["payload"]["id"]);
+        assert_eq!(new[3]["payload"]["role"], "assistant");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn function_calls(lines: &[Value]) -> usize {

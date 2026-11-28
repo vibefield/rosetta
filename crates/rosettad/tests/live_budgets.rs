@@ -39,6 +39,8 @@
 mod account;
 #[path = "live_budgets/budgets.rs"]
 mod budgets;
+#[path = "live_budgets/codex.rs"]
+mod codex;
 #[path = "live_budgets/corpus.rs"]
 mod corpus;
 #[path = "live_budgets/daemon.rs"]
@@ -92,6 +94,34 @@ fn a_session_of_ten_thousand_rows_opens_at_its_end_in_one_request() {
     let mut recorder = Recorder::default();
     turns::measure(turns::LEG, &work.leg(turns::LEG), false, &mut recorder);
     recorder.finish(turns::LEG);
+}
+
+/// Codex's restart figure at a small scale on every `cargo test`: a reply
+/// appended to a rollout at a warm restart's ready line becomes readable.
+#[test]
+fn a_reply_appended_to_a_rollout_at_a_restart_is_readable() {
+    budgets::begin();
+    let work = corpus::Work::from_env();
+    codex::measure("codex-20", &work.leg("codex-20"), 20, 600, 64, false);
+}
+
+/// Codex's restart figure on 30,000 rollouts: recorded, never judged.
+#[test]
+#[ignore = "release-only timed figure"]
+fn codex_restart_on_a_history_of_rollouts() {
+    if cfg!(debug_assertions) {
+        panic!("the timed budgets run with --release");
+    }
+    budgets::begin();
+    let work = corpus::Work::from_env();
+    codex::measure(
+        "codex-30000",
+        &work.leg("codex-30000"),
+        30_000,
+        900_000,
+        64,
+        true,
+    );
 }
 
 /// 30,000 conversations and no child session: a projection whose statistics
