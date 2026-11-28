@@ -87,8 +87,7 @@ impl AgentAdapter for Named {
         let Some(record) = head
             .split(|byte| *byte == b'\n')
             .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .filter(|record| record["type"] == "meta")
-            .last()
+            .rfind(|record| record["type"] == "meta")
         else {
             return SkimResult::default();
         };
