@@ -550,8 +550,11 @@ fn found_in(
             }
         }
     }
-    // Down the parent column, a generation at a time.
+    // Down the parent column, a generation at a time, never into a folder
+    // the source leaves out. Where no folders statement was read, each new
+    // generation's own rows give its folders, read bound to it alone.
     if let Some(children) = &plan.children_sql {
+        let rows_give_folders = !found.by_folder && !take_in.excluded_projects.is_empty();
         let mut frontier = found.open.clone();
         for _ in 0..MAX_TREE_DEPTH {
             if frontier.is_empty() {
@@ -563,10 +566,25 @@ fn found_in(
                 let Some(child) = value["native_session_id"].as_str() else {
                     continue;
                 };
-                if !left_out.contains(child) && found.open.insert(child.to_owned()) {
+                if !left_out.contains(child) && !found.open.contains(child) {
                     next.insert(child.to_owned());
                 }
             }
+            if rows_give_folders && !next.is_empty() {
+                for row in txn.query_rows(&plan.sessions_sql, Some(&json_ids(&next)))? {
+                    let skim = adapter.snapshot_session(stream_id, &parse(&row)?);
+                    if let Some(native) = skim.session_id
+                        && skim
+                            .cwd
+                            .as_deref()
+                            .is_some_and(|cwd| take_in.excluded_projects.excludes(cwd))
+                    {
+                        left_out.insert(native);
+                    }
+                }
+                next.retain(|child| !left_out.contains(child));
+            }
+            found.open.extend(next.iter().cloned());
             frontier = next;
         }
     }

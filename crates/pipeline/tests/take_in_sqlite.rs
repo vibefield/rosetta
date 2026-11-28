@@ -854,10 +854,21 @@ fn a_named_session_whose_folder_is_left_out_is_never_opened_with_no_project_take
     drop(world.shared(&[
         ("a", None, None, "/w/secret/x", "secret body"),
         ("b", None, None, "/w/b", "beta body"),
+        (
+            "d",
+            Some("b"),
+            Some("b"),
+            "/w/secret/d",
+            "secret child body",
+        ),
     ]));
     let a_own = world.owned("a", &["a"], "secret own body");
     let a_notes = world.notes("a", "secret notes");
-    let locked = Locked::new(&world.root, &[&a_own, &a_notes]);
+    // A child of the other chosen session, recorded under the left-out
+    // folder: found down the parent column, it is left out by its own row.
+    let d_own = world.owned("d", &["d"], "secret child own body");
+    let d_notes = world.notes("d", "secret child notes");
+    let locked = Locked::new(&world.root, &[&a_own, &a_notes, &d_own, &d_notes]);
     locked.hold_against_a_whole_read(&world);
 
     let mut run = Run::new();
