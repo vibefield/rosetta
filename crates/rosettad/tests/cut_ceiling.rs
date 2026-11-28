@@ -454,6 +454,10 @@ fn turn(session: &str, agent: Option<&str>, index: usize) -> [String; 2] {
     ]
 }
 
+/// The rows one [`turn`] projects: the prompt, the reply, and the turn's
+/// end, which the reply's `end_turn` gives it.
+const ROWS_PER_TURN: i64 = 3;
+
 fn lines(records: &[String]) -> String {
     records.iter().map(|record| format!("{record}\n")).collect()
 }
@@ -587,10 +591,14 @@ fn growth_after_the_skim_publishes_at_the_cut() {
                 // Before publication: exactly the pre-growth records.
                 assert_eq!(
                     session(&canonical, "m"),
-                    (2 * TURNS as i64, expected_state.to_string()),
+                    (ROWS_PER_TURN * TURNS as i64, expected_state.to_string()),
                     "{label}"
                 );
-                assert_eq!(session(&canonical, "n"), (4, "indexed".into()), "{label}");
+                assert_eq!(
+                    session(&canonical, "n"),
+                    (2 * ROWS_PER_TURN, "indexed".into()),
+                    "{label}"
+                );
                 ledger.flush().unwrap();
                 assert_eq!(
                     raw_records(ledger_dir.path(), MAIN),
@@ -601,7 +609,7 @@ fn growth_after_the_skim_publishes_at_the_cut() {
                 catch_up(built, &mut canonical, Some(ledger));
                 assert_eq!(
                     session(&canonical, "m"),
-                    (2 * (TURNS as i64 + 2), "indexed".into()),
+                    (ROWS_PER_TURN * (TURNS as i64 + 2), "indexed".into()),
                     "{label}: catch-up lands the growth once"
                 );
                 assert_eq!(
@@ -613,7 +621,7 @@ fn growth_after_the_skim_publishes_at_the_cut() {
                 let fresh = fresh_build(&ClaudeCodeAdapter, home.path());
                 assert_eq!(
                     session(&fresh, "m"),
-                    (2 * (TURNS as i64 + 2), "indexed".into())
+                    (ROWS_PER_TURN * (TURNS as i64 + 2), "indexed".into())
                 );
                 assert_same_projection(&label, &fresh, &canonical);
             }
@@ -695,7 +703,11 @@ fn a_session_named_past_its_cut_publishes_streaming_and_catch_up_completes_it() 
             assert_eq!(session(&canonical, "m"), (0, "streaming".into()), "{label}");
             canonical.finish_bulk_load().unwrap();
             catch_up(built, &mut canonical, None);
-            assert_eq!(session(&canonical, "m"), (6, "indexed".into()), "{label}");
+            assert_eq!(
+                session(&canonical, "m"),
+                (3 * ROWS_PER_TURN, "indexed".into()),
+                "{label}"
+            );
             assert_same_projection(
                 &label,
                 &fresh_build(&ClaudeCodeAdapter, home.path()),
