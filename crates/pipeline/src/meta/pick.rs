@@ -124,6 +124,25 @@ impl PickNames {
             .is_some_and(|name| self.picks(adapter, relative_path, &name))
     }
 
+    /// Whether these names pick the member `native` of the file at `file`
+    /// (rostered as `<file>#<native>`). A member of a database the pick
+    /// keeps is picked only when the databases' answer opens its session: a
+    /// shared database kept for one session holds others the pass does not
+    /// read. Any other member goes with its file, as a document's members go
+    /// with the document its name picks. Pure: nothing is opened.
+    pub(crate) fn admits_member(
+        &self,
+        adapter: &dyn AgentAdapter,
+        file: &str,
+        native: &str,
+    ) -> bool {
+        if bound_db::keeps_database(adapter, file, &self.db) {
+            self.db.sessions.contains(native)
+        } else {
+            self.admits(adapter, file)
+        }
+    }
+
     /// Every native id the pass picked.
     pub(crate) fn ids(&self) -> &BTreeSet<String> {
         &self.ids

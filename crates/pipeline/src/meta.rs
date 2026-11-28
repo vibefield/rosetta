@@ -166,18 +166,27 @@ impl MetaReport {
     /// `relative_path`, or would read one that appeared there. Nothing is
     /// opened to answer.
     ///
-    /// `relative_path` is the path a source is rostered by
-    /// ([`SessionFile::relative_path`]); a member of a document or of a
-    /// shared database is asked by the file that holds it.
+    /// `relative_path` is the path a source is rostered by, exactly as the
+    /// caller holds it ([`SessionFile::relative_path`]), a member's
+    /// `<file>#<native id>` included. The caller never maps a member to its
+    /// file: the door does, at the first `#`.
     ///
     /// - A pass with no selection, or one that read its whole root: every
     ///   path.
     /// - A pass that opened only chosen sessions: a path its names admit,
-    ///   unless the pass refused the transcript there for what it held. A
-    ///   document or a database one of whose members was refused is still
-    ///   considered: the pass read its other members.
+    ///   unless the pass refused the source there for what it held. A member
+    ///   is considered only when the names admit its file, when, for a
+    ///   database the pick keeps, the databases' answer opens the member's
+    ///   session, and when the pass did not refuse that member, by its own
+    ///   key. A member of a document goes with its document. So every path
+    ///   the pass rostered is considered by its own key, save the one limit
+    ///   below.
     /// - A runtime with no selection: no path.
     /// - A report no inventory made: no path.
+    ///
+    /// The door has no stream for the path, so it tells a member by the `#`
+    /// alone: a transcript whose own path holds a `#` is answered as a member
+    /// of the file before it.
     ///
     /// The answer travels with [`MetaReport::admission_sources`]: once they
     /// are taken from the report, it answers as a report no inventory made.

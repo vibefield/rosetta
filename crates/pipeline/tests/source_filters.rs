@@ -1063,6 +1063,182 @@ fn a_stray_copy_of_a_chosen_sessions_transcript_is_refused_alone() {
     assert_eq!(identity(&run, &id), identity(&whole, &id));
 }
 
+/// The agent of documents, `docs/<owner>/index.json`: one document for each
+/// tree, named for the session that owns the tree, holding that session and
+/// others. A member is rostered as `<document>#<native id>`, and its name is
+/// its document's, which gives only the tree.
+struct Documents;
+
+fn document_layout() -> &'static GroundTruthDoc {
+    static LAYOUT: OnceLock<GroundTruthDoc> = OnceLock::new();
+    LAYOUT.get_or_init(|| {
+        GroundTruthDoc::parse(
+            r#"{"agent":"named","data_root":"~/.named","streams":[
+                {"id":"index","glob":"docs/*/index.json","file_format":"json",
+                 "discipline":"rewrite_in_place","evidence":"fixture"}]}"#,
+        )
+        .unwrap()
+    })
+}
+
+/// A document's sessions: each `{"id", "cwd"?, "parent"?, "body"}`.
+fn document_entries(document: &[u8]) -> Vec<Value> {
+    serde_json::from_slice::<Value>(document)
+        .ok()
+        .and_then(|value| value["sessions"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+impl AgentAdapter for Documents {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn layout(&self) -> &GroundTruthDoc {
+        document_layout()
+    }
+
+    fn stream_driver(&self, stream_id: &str) -> Option<StreamDriver> {
+        (stream_id == "index").then_some(StreamDriver::DocumentSnapshot)
+    }
+
+    fn normalizer_version(&self) -> u32 {
+        1
+    }
+
+    fn skim(&self, _stream_id: &str, _stat: &FileStat, _head: &[u8], _tail: &[u8]) -> SkimResult {
+        SkimResult::default()
+    }
+
+    fn document_sessions(
+        &self,
+        _stream_id: &str,
+        _stat: &FileStat,
+        document: &[u8],
+    ) -> Vec<SkimResult> {
+        document_entries(document)
+            .iter()
+            .filter_map(|entry| {
+                let text = |key: &str| entry[key].as_str().map(str::to_owned);
+                Some(SkimResult {
+                    session_id: Some(text("id")?),
+                    parent_session_id: text("parent"),
+                    cwd: text("cwd"),
+                    started_at: Some(1_000),
+                    updated_at: Some(2_000),
+                    ..SkimResult::default()
+                })
+            })
+            .collect()
+    }
+
+    fn document_records(
+        &self,
+        _stream_id: &str,
+        native_session_id: &str,
+        document: &[u8],
+    ) -> Vec<Vec<u8>> {
+        document_entries(document)
+            .iter()
+            .filter(|entry| entry["id"].as_str() == Some(native_session_id))
+            .map(|entry| {
+                let body = entry["body"].as_str().unwrap_or_default();
+                serde_json::to_vec(&message(native_session_id, body)).unwrap()
+            })
+            .collect()
+    }
+
+    fn ingest_line(&self, ctx: &mut NormalizeCtx, _stream_id: &str, line: &[u8]) -> LineOutcome {
+        ingest_line(ctx, line)
+    }
+
+    fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+        match relative_path.split('/').collect::<Vec<_>>().as_slice() {
+            ["docs", owner, "index.json"] => Some(NamedPath {
+                owner: (*owner).to_owned(),
+                session: None,
+                confirm: false,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The document of `owner`'s tree, holding `sessions`.
+fn document(world: &World, owner: &str, sessions: Value) -> String {
+    let relative = format!("docs/{owner}/index.json");
+    let path = world.root.join(&relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        serde_json::to_vec(&json!({ "sessions": sessions })).unwrap(),
+    )
+    .unwrap();
+    relative
+}
+
+#[test]
+fn a_member_of_a_document_is_considered_by_its_own_key() {
+    let world = World::new();
+    // `a`'s document holds `a`, a child of it, and a session of no tree of
+    // `a`'s; `b`'s document holds `b`.
+    let a = document(
+        &world,
+        "a",
+        json!([
+            {"id": "a", "cwd": "/w/app", "body": "alpha body"},
+            {"id": "a-child", "parent": "a", "body": "child body"},
+            {"id": "stray", "cwd": "/w/app", "body": "stray body"},
+        ]),
+    );
+    let b = document(
+        &world,
+        "b",
+        json!([{"id": "b", "cwd": "/w/app", "body": "beta body"}]),
+    );
+    let member = |document: &str, native: &str| format!("{document}#{native}");
+    let (own, child, stray) = (member(&a, "a"), member(&a, "a-child"), member(&a, "stray"));
+
+    let mut run = Run::new();
+    let opts = world.options(taking_in(&[], &["a"]));
+    let (report, files) = run.ingest(&world, &Documents, &opts).unwrap();
+
+    // The pass read `a`'s document alone and kept the two members of `a`'s
+    // tree. The stray is refused with its session.
+    assert_eq!(
+        paths(&files),
+        BTreeSet::from([own.as_str(), child.as_str()])
+    );
+    assert_eq!(report.files_mismatched, 1);
+    assert_eq!(report.excluded_sessions, ids_of(&world, &["stray"]));
+    assert_eq!(selected(&report), ["a"]);
+    assert_eq!(run.natives(), natives(&["a", "a-child"]));
+
+    // A member the pass rostered is considered by its own key, as the
+    // caller holds it.
+    assert!(report.considered(&Documents, &own));
+    assert!(report.considered(&Documents, &child));
+    // The same shape of key under a document the names do not admit is not,
+    // whichever session it names.
+    assert!(!report.considered(&Documents, &b));
+    assert!(!report.considered(&Documents, &member(&b, "b")));
+    assert!(!report.considered(&Documents, &member(&b, "a")));
+    // The member the pass refused is not considered. Its document is, and so
+    // are the document's other members, one that appears there later among
+    // them.
+    assert!(!report.considered(&Documents, &stray));
+    assert!(report.considered(&Documents, &a));
+    assert!(report.considered(&Documents, &member(&a, "later")));
+    // Every path the pass rostered is considered, by its own key.
+    for file in &files {
+        assert!(
+            report.considered(&Documents, &file.relative_path),
+            "{}",
+            file.relative_path
+        );
+    }
+}
+
 #[test]
 fn case_05_exclude_wins_over_include_and_an_earlier_stores_source_subtracts() {
     let world = World::new();

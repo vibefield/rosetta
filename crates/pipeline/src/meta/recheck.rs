@@ -27,8 +27,11 @@ pub struct AdmissionSources {
     pick: Option<PickNames>,
     /// The inventory's runtime has no selection, so it opened nothing.
     opened_nothing: bool,
-    /// The transcripts the inventory refused for what they held, by the path
-    /// each is rostered by. Only [`AdmissionSources::considered`] reads them.
+    /// The sources the inventory refused for what they held, by the path
+    /// each is rostered by: a transcript's own path, and a member of a
+    /// document or of a database by its own `<file>#<native id>`, never by
+    /// the file that holds it. Only [`AdmissionSources::considered`] reads
+    /// them.
     refused: BTreeSet<String>,
 }
 
@@ -71,6 +74,11 @@ impl AdmissionSources {
 
     /// [`super::MetaReport::considered`]: whether the finished inventory read
     /// a source at `relative_path`, or would read one that appeared there.
+    ///
+    /// `relative_path` is the rostered path as the caller holds it. A
+    /// member's `<file>#<native id>` is split here at its first `#`, as the
+    /// pipeline's own mappers split it: the names are asked by the file, and
+    /// the refused paths by the member's own key.
     pub(super) fn considered(&self, adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
         if !self.complete || self.opened_nothing {
             return false;
@@ -78,7 +86,11 @@ impl AdmissionSources {
         match &self.pick {
             None => true,
             Some(names) => {
-                names.admits(adapter, relative_path) && !self.refused.contains(relative_path)
+                !self.refused.contains(relative_path)
+                    && match relative_path.split_once('#') {
+                        None => names.admits(adapter, relative_path),
+                        Some((file, native)) => names.admits_member(adapter, file, native),
+                    }
             }
         }
     }
