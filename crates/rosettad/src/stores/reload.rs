@@ -572,9 +572,9 @@ fn listed_of(
         let Ok(conn) = read_only(&StorePaths::of(db, store).db) else {
             continue;
         };
-        let Ok(mut query) = conn.prepare_cached(
-            "SELECT 1 FROM session WHERE id = ?1 AND stream_state <> 'pending'",
-        ) else {
+        let Ok(mut query) = conn
+            .prepare_cached("SELECT 1 FROM session WHERE id = ?1 AND stream_state <> 'pending'")
+        else {
             continue;
         };
         for id in ids {

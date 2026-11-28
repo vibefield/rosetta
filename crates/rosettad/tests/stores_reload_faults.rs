@@ -304,9 +304,11 @@ fn a_reload_naming_a_folder_on_another_schema_rebuilds_it_and_the_daemon_serves_
         "the daemon ended in the reload\nstderr:\n{}",
         daemon.stderr()
     );
-    let stores = daemon.wait_for("/api/stores", "beta rebuilt, live and canonical", |stores| {
-        live_and_canonical(stores, "beta")
-    });
+    let stores = daemon.wait_for(
+        "/api/stores",
+        "beta rebuilt, live and canonical",
+        |stores| live_and_canonical(stores, "beta"),
+    );
     assert_eq!(row(&stores, "beta")["sessions"], 1, "{stores}");
     assert!(daemon.interrupt().success());
 }
@@ -330,7 +332,9 @@ fn a_reload_naming_a_folder_on_another_schema_rebuilds_it_beside_a_running_store
     another_schema(&home, "beta");
     home.write_record(json!([alpha.clone()]));
     let daemon = home.spawn(&[]);
-    daemon.wait_for("/api/stores", "alpha live", |stores| live(stores, &["alpha"]));
+    daemon.wait_for("/api/stores", "alpha live", |stores| {
+        live(stores, &["alpha"])
+    });
 
     home.write_record(json!([alpha, beta]));
     let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=2000", &json!({}));
@@ -423,6 +427,10 @@ fn a_reload_with_no_wait_answers_at_once_while_its_store_reads_what_it_names() {
     let stores = daemon.wait_for("/api/stores", "alpha lists every session", |stores| {
         live_and_canonical(stores, "alpha") && row(stores, "alpha")["sessions"] == ids.len()
     });
-    assert_eq!(row(&stores, "alpha")["error"], serde_json::Value::Null, "{stores}");
+    assert_eq!(
+        row(&stores, "alpha")["error"],
+        serde_json::Value::Null,
+        "{stores}"
+    );
     drop(daemon);
 }

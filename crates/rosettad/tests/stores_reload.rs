@@ -971,7 +971,10 @@ fn a_move_listed_after_its_wait_is_purged_before_the_next_reload_clears_its_stor
     let tool = listed_id(&daemon, TOOL_SESSION);
 
     // The tool session moves to a new store; the answer does not wait.
-    home.write_record(json!([take("beta", &[TOOL_SESSION]), take("alpha", &[BASIC_SESSION])]));
+    home.write_record(json!([
+        take("beta", &[TOOL_SESSION]),
+        take("alpha", &[BASIC_SESSION])
+    ]));
     let (status, moved) = daemon.post("/api/enrollment/reload?wait_ms=0", &json!({}));
     assert_eq!(status, 200, "{moved}");
     daemon.wait_for("/api/stores", "beta lists the session", |stores| {
@@ -1020,7 +1023,10 @@ fn a_move_not_listed_when_its_store_is_cleared_leaves_the_session_where_it_was()
     let tool = listed_id(&daemon, TOOL_SESSION);
     std::fs::remove_file(transcript(&r, TOOL_SESSION)).unwrap();
 
-    home.write_record(json!([take("beta", &[TOOL_SESSION]), take("alpha", &[BASIC_SESSION])]));
+    home.write_record(json!([
+        take("beta", &[TOOL_SESSION]),
+        take("alpha", &[BASIC_SESSION])
+    ]));
     let (status, moved) = daemon.post(RELOAD, &json!({}));
     assert_eq!(status, 200, "{moved}");
     daemon.wait_for("/api/stores", "beta live", |stores| live(stores, &["beta"]));
@@ -1141,10 +1147,14 @@ fn a_lone_store_restarted_by_a_reload_reports_its_new_engine_on_its_status() {
     daemon.wait_for("/api/stores", "alpha live and canonical again", |stores| {
         live_and_canonical(stores, "alpha")
     });
-    let after = daemon.wait_for("/api/status", "the daemon block reads two runtimes", |status| {
-        status["daemon"]["runtimes"].as_array().map_or(0, Vec::len) == 2
-            || status["canonical_ready"] == true
-    });
+    let after = daemon.wait_for(
+        "/api/status",
+        "the daemon block reads two runtimes",
+        |status| {
+            status["daemon"]["runtimes"].as_array().map_or(0, Vec::len) == 2
+                || status["canonical_ready"] == true
+        },
+    );
     let after = if after["daemon"]["runtimes"].as_array().map_or(0, Vec::len) == 2 {
         after
     } else {
@@ -1227,9 +1237,11 @@ fn a_lone_store_left_by_a_reload_answers_search_aggregates_and_the_library() {
     );
     let (status, answer) = daemon.post(RELOAD, &json!({}));
     assert_eq!(status, 200, "{answer}");
-    daemon.wait_for("/api/stores", "beta-g2 alone, live and canonical", |stores| {
-        live_and_canonical(stores, "beta-g2") && row(stores, "beta").is_none()
-    });
+    daemon.wait_for(
+        "/api/stores",
+        "beta-g2 alone, live and canonical",
+        |stores| live_and_canonical(stores, "beta-g2") && row(stores, "beta").is_none(),
+    );
     assert_reads_the_store_that_serves(&daemon);
     drop(daemon);
 }
