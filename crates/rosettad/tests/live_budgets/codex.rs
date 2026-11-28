@@ -4,8 +4,8 @@
 //! Codex keeps a session as a rollout under dated folders, never as one file
 //! a warm start tails before its inventory, so a rollout's later lines are
 //! read once that start has looked its folders over. The figure is recorded
-//! in the restart budgets' records and never judged against them: those hold
-//! agents that keep a session in one file.
+//! as a `figure` record, held to no budget: the restart budgets hold agents
+//! that keep a session in one file.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,10 +15,7 @@ use rosetta_bench_corpus::codex::append_assistant_message;
 use rosetta_bench_corpus::{Agent, CorpusSpec, generate};
 use rosetta_core::ids;
 
-use super::budgets::{
-    BudgetRecord, RESTART_APPEND_READABLE, RESTART_KNOWN_SESSION_READABLE, Recorder,
-    WarmStartRecord,
-};
+use super::budgets::{FigureRecord, RESTART_APPEND_READABLE, Recorder, WarmStartRecord};
 use super::corpus::Home;
 use super::daemon::{Daemon, counters_moved};
 
@@ -125,11 +122,11 @@ pub fn measure(leg: &str, dir: &Path, sessions: u64, lines: u64, seed: u64, time
         );
     };
     let ms = readable.as_secs_f64() * 1_000.0;
-    // Recorded, never judged: a recorder of its own, whose misses are dropped.
+    // Recorded, never judged: a figure, with no limit and no pass. The one
+    // thing measured is the append readable at the restart, so it is one
+    // figure under that measurement's name.
     let mut recorder = Recorder::default();
-    for budget in [RESTART_APPEND_READABLE, RESTART_KNOWN_SESSION_READABLE] {
-        recorder.budget(BudgetRecord::new(budget, leg, ms, 1));
-    }
+    recorder.figure(FigureRecord::new(RESTART_APPEND_READABLE.name, leg, ms, 1));
     if !daemon.settle(1, wait) {
         broken(&daemon, leg, "the measured restart never settled");
     }

@@ -4,8 +4,10 @@
 //! per budget it measures, one `warm-start` record for its measured restart,
 //! and one `stop` record per stop it sends, one JSON object per line on
 //! stdout (seen under `--nocapture`). A budget that is a count, not a time,
-//! prints its limit and figure as `limit` and `measured`, never `_ms`. A leg
-//! that cannot run where it is asked prints one `skip` record and passes. A
+//! prints its limit and figure as `limit` and `measured`, never `_ms`. A figure
+//! that is recorded and held to no budget prints a `figure` record, with no
+//! limit and no `pass`. A leg that cannot run where it is asked prints one
+//! `skip` record and passes. A
 //! timed leg collects every miss and fails once at its end, listing them all,
 //! so one red budget hides no other.
 
@@ -256,6 +258,29 @@ impl SkipRecord {
     }
 }
 
+/// A figure recorded and held to no budget: it has no limit and no `pass`,
+/// so a reader of the records never counts it as a budget met or missed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FigureRecord {
+    pub event: &'static str,
+    pub figure: &'static str,
+    pub leg: String,
+    pub measured_ms: f64,
+    pub samples: usize,
+}
+
+impl FigureRecord {
+    pub fn new(figure: &'static str, leg: &str, measured_ms: f64, samples: usize) -> Self {
+        Self {
+            event: "figure",
+            figure,
+            leg: leg.to_owned(),
+            measured_ms: tenths(measured_ms),
+            samples,
+        }
+    }
+}
+
 /// End the line libtest leaves open (`test <name> ... `) before a leg's first
 /// record, so every record is a line of its own under `--nocapture`.
 pub fn begin() {
@@ -317,6 +342,12 @@ impl Recorder {
     }
 
     pub fn skip(&mut self, record: SkipRecord) -> SkipRecord {
+        println!("{}", line(&record));
+        record
+    }
+
+    /// A figure is printed and judged by nothing: it is never a miss.
+    pub fn figure(&mut self, record: FigureRecord) -> FigureRecord {
         println!("{}", line(&record));
         record
     }
@@ -393,6 +424,22 @@ mod tests {
             )),
             r#"{"event":"skip","leg":"macbook-shape-v1","reason":"ROSETTA_BUDGET_SNAPSHOT is not set"}"#
         );
+        assert_eq!(
+            line(&FigureRecord::new(
+                "restart-append-readable",
+                "codex-30000",
+                7_398.04,
+                1
+            )),
+            r#"{"event":"figure","figure":"restart-append-readable","leg":"codex-30000","measured_ms":7398.0,"samples":1}"#
+        );
+    }
+
+    #[test]
+    fn a_figure_is_never_a_miss() {
+        let mut recorder = Recorder::default();
+        recorder.figure(FigureRecord::new("restart-append-readable", "l", 1e6, 1));
+        assert!(recorder.misses.is_empty(), "{:?}", recorder.misses);
     }
 
     #[test]
