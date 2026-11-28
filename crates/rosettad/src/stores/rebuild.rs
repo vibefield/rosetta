@@ -192,7 +192,7 @@ pub(crate) fn rebuild_locked(
 
     let mut store = Store::open(&paths.db)
         .map_err(|error| format!("opening rebuilt {}: {error:?}", paths.db.display()))?;
-    rebuilt.given_up = given_up(db, record, name, store.conn())?;
+    rebuilt.given_up = given_up(db, record, name, store.conn(), None)?;
     let purged = store
         .purge_sessions(&rebuilt.given_up)
         .map_err(|error| format!("store {name:?}: purging what it gave up: {error}"))?;
@@ -273,14 +273,18 @@ fn holds_a_session(db: &Path) -> Result<bool, String> {
 /// selection no longer takes and that another store of the record takes and
 /// holds listed and published (its row there is past pending): each has
 /// moved, and the ledger's copy of it here is not read again. A session the
-/// other store holds only as pending is no copy yet, and stays.
+/// other store holds only as pending is no copy yet, and stays. With `keep`,
+/// a session that record gives this store again stays too: under the record
+/// about to be applied it has not moved.
 pub(crate) fn given_up(
     db: &Path,
     record: &Record,
     name: &str,
     conn: &rusqlite::Connection,
+    keep: Option<&Record>,
 ) -> Result<Vec<String>, String> {
     let mine = RecordSelection::of(record, name);
+    let kept = keep.map(|keep| RecordSelection::of(keep, name));
     let others: Vec<(RecordSelection, rusqlite::Connection)> = record
         .stores
         .iter()
@@ -319,7 +323,11 @@ pub(crate) fn given_up(
     };
     let mut given = Vec::new();
     for (id, runtime, native, cwd) in sessions {
-        if mine.selects(&runtime, &native, cwd.as_deref()) {
+        if mine.selects(&runtime, &native, cwd.as_deref())
+            || kept
+                .as_ref()
+                .is_some_and(|kept| kept.selects(&runtime, &native, cwd.as_deref()))
+        {
             continue;
         }
         let moved = others.iter().any(|(selection, other)| {

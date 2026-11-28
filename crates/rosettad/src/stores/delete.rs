@@ -77,11 +77,15 @@ pub(crate) fn delete(stores: &Stores, name: &str) -> Result<DeleteStoreResponse,
     // A move made under the record the daemon runs whose gaining store lists
     // the session by now is purged from the store that lost it first, as a
     // reload's step 0 does: the store deleted next may be the one that gained
-    // it. A purge that fails is said, and the delete goes on.
+    // it. A session the record on disk gives back to the store that holds it
+    // stays. A purge that fails is said, and the delete goes on.
     let running = std::sync::Arc::new(stores.record());
-    if let Err(error) =
-        crate::stores::reload::purge_moves(stores, &running, &mut std::collections::BTreeSet::new())
-    {
+    if let Err(error) = crate::stores::reload::purge_moves(
+        stores,
+        &running,
+        Some(&record),
+        &mut std::collections::BTreeSet::new(),
+    ) {
         eprintln!("before deleting store {name:?}, a move's purge failed: {error}");
     }
     delete_locked(stores, name)

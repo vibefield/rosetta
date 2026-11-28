@@ -1044,6 +1044,76 @@ fn a_move_not_listed_when_its_store_is_cleared_leaves_the_session_where_it_was()
     drop(daemon);
 }
 
+/// A session that moved to a new store and was listed there after the
+/// reload's wait, whose agent file is then gone, is given BACK to the store
+/// that still holds it by the record that clears the new store. Under that
+/// record nothing moved, so nothing is purged: the session stays where it
+/// was, listed and readable. Purging it there before the clear would lose it
+/// from every store, since nothing can copy it any more.
+#[test]
+fn a_session_given_back_to_its_store_when_the_store_it_moved_to_is_cleared_stays() {
+    let home = Home::new();
+    let r = home.root("r", &["basic-chat", "tool-use"]);
+    let take = |name: &str, ids: &[&str]| json!({ "name": name, "sources": [taking(&r, ids)] });
+    home.write_record(json!([take("alpha", &[BASIC_SESSION, TOOL_SESSION])]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha holds two", |stores| {
+        row(stores, "alpha").is_some_and(|row| {
+            row["state"] == "live" && row["canonical_ready"] == true && row["sessions"] == 2
+        })
+    });
+    let tool = listed_id(&daemon, TOOL_SESSION);
+    let alpha_db = home.store("alpha").join("store.db");
+
+    // The tool session moves to a new store; the answer does not wait.
+    home.write_record(json!([
+        take("beta", &[TOOL_SESSION]),
+        take("alpha", &[BASIC_SESSION])
+    ]));
+    let (status, moved) = daemon.post("/api/enrollment/reload?wait_ms=0", &json!({}));
+    assert_eq!(status, 200, "{moved}");
+    daemon.wait_for("/api/stores", "beta lists the session", |stores| {
+        row(stores, "beta").is_some_and(|row| {
+            row["state"] == "live" && row["canonical_ready"] == true && row["sessions"] == 1
+        })
+    });
+    assert!(
+        projection_native_sessions(&alpha_db).contains(&TOOL_SESSION.to_string()),
+        "the move was purged within its own reload; this case needs it held"
+    );
+    std::fs::remove_file(transcript(&r, TOOL_SESSION)).unwrap();
+
+    // One record gives the session back to alpha and clears beta.
+    home.write_record_deleting(
+        json!([take("alpha", &[BASIC_SESSION, TOOL_SESSION])]),
+        &["beta"],
+    );
+    let (status, cleared) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{cleared}");
+    assert_eq!(change(&cleared, "beta"), "deleted", "{cleared}");
+    assert_eq!(cleared["removed_sessions"], 0, "{cleared}");
+    assert_eq!(
+        sorted(
+            projection_native_sessions(&alpha_db)
+                .iter()
+                .map(String::as_str)
+                .collect()
+        ),
+        sorted(vec![BASIC_SESSION, TOOL_SESSION]),
+        "alpha lost the session it was given back"
+    );
+    assert!(
+        daemon.session_ids().contains(&tool),
+        "{}",
+        daemon.get("/api/sessions")
+    );
+    assert_eq!(
+        status_of(&daemon.origin, &format!("/api/sessions/{tool}/timeline")),
+        200
+    );
+    drop(daemon);
+}
+
 fn live_and_canonical(stores: &serde_json::Value, name: &str) -> bool {
     row(stores, name).is_some_and(|row| row["state"] == "live" && row["canonical_ready"] == true)
 }

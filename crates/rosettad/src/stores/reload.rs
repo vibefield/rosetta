@@ -123,8 +123,9 @@ fn apply_locked(
     // 0. A move an earlier reload made whose gaining store lists the session
     // by now is purged from the store that lost it, under the record that
     // move was made under, before this record can retire or delete the store
-    // that gained it.
-    let mut removed_sessions = purge_moves(stores, &old, stopped)?;
+    // that gained it. A session the new record gives back to the store that
+    // still holds it has not moved, and stays there.
+    let mut removed_sessions = purge_moves(stores, &old, Some(new.as_ref()), stopped)?;
 
     // What changed, store by store. A store the record names whose engine is
     // not running (a reload that failed part way left it so) starts again,
@@ -248,7 +249,7 @@ fn apply_locked(
     }
 
     // 4. Moves: copy, then purge.
-    removed_sessions += purge_moves(stores, &new, stopped)?;
+    removed_sessions += purge_moves(stores, &new, None, stopped)?;
 
     // 5. Stores the record no longer names.
     let mut deleted = BTreeSet::new();
@@ -339,10 +340,13 @@ fn apply_locked(
 /// held on its projection on disk; its engine stops, the sessions are purged
 /// and the hub learns it, then the engine starts again under `record`, whether
 /// or not the purge stood. A store that failed, is being rebuilt or has no
-/// projection yet is passed. Answers how many sessions were purged.
+/// projection yet is passed. With `keep` (the record about to be applied), a
+/// session it gives the losing store again is not purged. Answers how many
+/// sessions were purged.
 pub(crate) fn purge_moves(
     stores: &Stores,
     record: &Arc<Record>,
+    keep: Option<&Record>,
     stopped: &mut BTreeSet<String>,
 ) -> Result<u64, ControlError> {
     let db = stores.root_db();
@@ -358,7 +362,8 @@ pub(crate) fn purge_moves(
         }
         let ids = {
             let conn = read_only(&paths.db).map_err(internal)?;
-            crate::stores::rebuild::given_up(&db, record, &store.name, &conn).map_err(internal)?
+            crate::stores::rebuild::given_up(&db, record, &store.name, &conn, keep)
+                .map_err(internal)?
         };
         if ids.is_empty() {
             continue;
