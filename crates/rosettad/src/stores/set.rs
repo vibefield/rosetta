@@ -7,6 +7,12 @@
 //! stores come first in its order, then the folders it neither names nor
 //! deletes (retired: served read-only, no engine), in name order. A folder the
 //! record names in `delete` reads `deleting` until it is gone.
+//!
+//! A daemon of one store has a control too ([`Stores::home`]): it lists its
+//! one store in format 1 with the sources its engine reads (what the file, the
+//! flags and the roll call made of the agents' roots, as the engine says it in
+//! [`Reading`]), lists that store's sessions, and refuses a reload and a
+//! delete, as a state with no control would.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,9 +30,11 @@ use rosetta_server::{
 };
 
 use crate::engine::now_ms;
+use crate::enroll::RuntimeTarget;
 use crate::runtime_ledger::is_layout_root;
 use crate::stores::Record;
 use crate::stores::paths::stores_root;
+use crate::stores::spec::StoreSpec;
 
 /// The most sessions one page of [`StoreControl::sessions`] answers.
 pub(crate) const MAX_SESSIONS_PAGE: usize = 5_000;
@@ -57,6 +65,38 @@ struct Entry {
     served: Option<Served>,
 }
 
+/// The sources an engine reads, as it says them once this start's consent is
+/// settled (and again when a roll call grants more): one per runtime it
+/// reads, in its census order. Empty until then.
+#[derive(Default)]
+pub(crate) struct Reading(Mutex<Vec<StoreSource>>);
+
+impl Reading {
+    /// What the engine reads now: `targets` it was given consent for.
+    pub(crate) fn say<'a>(&self, targets: impl Iterator<Item = &'a RuntimeTarget>) {
+        let sources = targets
+            .map(|target| StoreSource {
+                kind: target.kind().to_string(),
+                root: target
+                    .is_enrolled()
+                    .then(|| target.runtime.data_root.clone()),
+                runtime_id: target.id().to_string(),
+                label: target.label.clone(),
+                state: if target.root.is_dir() {
+                    StoreSourceState::Active
+                } else {
+                    StoreSourceState::Missing
+                },
+            })
+            .collect();
+        *lock(&self.0) = sources;
+    }
+
+    fn sources(&self) -> Vec<StoreSource> {
+        lock(&self.0).clone()
+    }
+}
+
 /// The store set's controller, which the transport holds as its
 /// [`StoreControl`].
 pub(crate) struct Stores {
@@ -67,9 +107,33 @@ pub(crate) struct Stores {
     entries: Mutex<BTreeMap<String, Entry>>,
     /// Held by a reload and a delete for as long as they change the set.
     enrollment: Mutex<()>,
+    /// A daemon of one store: what its engine reads, which its one row lists
+    /// as its sources. `None` for a record of stores, whose rows list the
+    /// record's sources.
+    reading: Option<Arc<Reading>>,
 }
 
 impl Stores {
+    /// The one store of a daemon of one store, `_home`, served into `hub`;
+    /// its sources are what its engine says it reads.
+    pub(crate) fn home(db: &Path, hub: Arc<Hub>, reading: Arc<Reading>) -> Self {
+        let record = Record {
+            path: PathBuf::new(),
+            format: crate::enroll::ENROLLMENT_FORMAT,
+            stores: vec![StoreSpec {
+                name: HOME_STORE.to_string(),
+                sources: Vec::new(),
+            }],
+            delete: Vec::new(),
+            warnings: Vec::new(),
+            format1: None,
+        };
+        Self {
+            reading: Some(reading),
+            ..Self::new(db, record, hub)
+        }
+    }
+
     /// The stores of `record`, served from `db`'s store folder into `hub`.
     pub(crate) fn new(db: &Path, record: Record, hub: Arc<Hub>) -> Self {
         let entries = record
@@ -91,7 +155,14 @@ impl Stores {
             hub,
             entries: Mutex::new(entries),
             enrollment: Mutex::new(()),
+            reading: None,
         }
+    }
+
+    /// Whether this is a daemon of one store, which reads its sets from no
+    /// record of stores.
+    fn one_store(&self) -> bool {
+        lock(&self.record).format == crate::enroll::ENROLLMENT_FORMAT
     }
 
     /// The record the daemon runs.
@@ -181,8 +252,12 @@ impl Stores {
                 },
             }
         };
-        let sources = spec
-            .map(|spec| {
+        let sources = match &self.reading {
+            Some(reading) if name == HOME_STORE => Some(reading.sources()),
+            _ => None,
+        };
+        let sources = sources.unwrap_or_else(|| {
+            spec.map(|spec| {
                 spec.sources
                     .iter()
                     .map(|source| StoreSource {
@@ -198,7 +273,8 @@ impl Stores {
                     })
                     .collect()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+        });
         let storage = served
             .and_then(|served| served.footprint.as_ref())
             .and_then(|footprint| footprint().storage);
@@ -341,10 +417,25 @@ impl StoreControl for Stores {
     }
 
     fn reload(&self, wait: Duration) -> Result<ReloadResponse, ControlError> {
+        if self.one_store() {
+            return Err(ControlError::Invalid(
+                "this daemon reads its sets from a file of format 1; a reload needs a record of stores"
+                    .to_string(),
+            ));
+        }
         crate::stores::reload::apply(self, wait)
     }
 
     fn delete(&self, name: &str) -> Result<DeleteStoreResponse, ControlError> {
+        if self.one_store() {
+            return Err(if name == HOME_STORE {
+                ControlError::Invalid(
+                    "the home store is deleted with its data root, never alone".to_string(),
+                )
+            } else {
+                ControlError::NotFound(format!("no store named {name:?}"))
+            });
+        }
         crate::stores::delete::delete(self, name)
     }
 }

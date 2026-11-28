@@ -427,6 +427,21 @@ impl engine::Transport for ServeTransport<'_> {
         if let Some(root) = self.export_root.take() {
             state = state.with_export_root(root);
         }
+        // The store routes are answered by the daemon's control, set after
+        // the last builder: a daemon of one store lists its one store in
+        // format 1 with the sources its engine reads.
+        let home =
+            crate::stores::set::Stores::home(self.db, self.hub.clone(), parts.reading.clone());
+        home.serve(
+            engine::HOME_STORE,
+            crate::stores::set::Served {
+                projection: parts.projection.clone(),
+                search: state.search.clone(),
+                health: Some(parts.health.clone()),
+                footprint: Some(parts.footprint.clone()),
+            },
+        );
+        state.control = Some(Arc::new(home));
         let server = tokio_runtime.spawn({
             let router = router(state);
             async move {

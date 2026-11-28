@@ -375,6 +375,169 @@ fn a_store_that_selects_one_session_of_two_reads_only_that_one() {
     );
 }
 
+/// The library revision a store's own projection holds.
+fn library_revision(db: &Path) -> u64 {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    rosetta_store::html_artifacts::revision(&conn).unwrap()
+}
+
+/// Read frames of one session's socket until a mutation holds `token`.
+async fn delivered(origin: &str, session: &str, token: &str, append: impl FnOnce()) -> String {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let address = origin.strip_prefix("http://").unwrap();
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{address}/ws/sessions/{session}"))
+            .await
+            .unwrap();
+    let mut seen = Vec::new();
+    let mut append = Some(append);
+    let deadline = tokio::time::Instant::now() + support::stores::CEILING;
+    loop {
+        let message = tokio::time::timeout_at(deadline, socket.next())
+            .await
+            .unwrap_or_else(|_| panic!("no mutation holding {token}; frames: {seen:?}"));
+        let Some(Ok(Message::Text(text))) = message else {
+            panic!("the socket ended; frames: {seen:?}");
+        };
+        let frame: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+        if frame["frame"] == "mutation" && text.as_str().contains(token) {
+            return text.as_str().to_string();
+        }
+        // The line is appended once the socket holds its snapshot, so the
+        // row can only reach it as a live mutation.
+        if frame["frame"] == "timeline_snapshot"
+            && let Some(append) = append.take()
+        {
+            append();
+        }
+        seen.push(frame["frame"].clone());
+    }
+}
+
+/// A live line in a session of the SECOND store reaches that session's
+/// reader as a mutation (every absorb is made in its store's name), and the
+/// library value counts each store once: the sum over the two stores of each
+/// one's revision + 1, with no third partition beside them.
+#[test]
+fn a_live_line_of_the_second_store_reaches_its_reader_and_the_library_counts_each_store_once() {
+    let home = Home::new();
+    let root = home.root("other", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both stores live", every_store_live);
+    let sessions = daemon.get("/api/sessions");
+    let session = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["native_session_id"] == TOOL_SESSION)
+        .unwrap_or_else(|| panic!("{sessions}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        daemon.get("/api/stores/beta/sessions")["sessions"][0]["session_id"],
+        session.as_str()
+    );
+
+    let token = "a-line-only-the-second-store-reads";
+    let file = transcript(&root, TOOL_SESSION);
+    let frame = tokio::runtime::Runtime::new().unwrap().block_on(delivered(
+        &daemon.origin,
+        &session,
+        token,
+        || {
+            rosetta_bench_corpus::claude_code::append_assistant_line(&file, token).unwrap();
+        },
+    ));
+    assert!(frame.contains(&session), "{frame}");
+
+    let expected = ["alpha", "beta"]
+        .iter()
+        .map(|name| library_revision(&home.store(name).join("store.db")) + 1)
+        .sum::<u64>();
+    let status = daemon.get("/api/status");
+    assert_eq!(status["artifacts_revision"], expected, "{status}");
+}
+
+/// A daemon of one store answers the store routes itself: one row, `_home`,
+/// in format 1, whose sources are what its engine reads (the discovered root
+/// and the file's enrolled root with its label); its sessions; and a reload
+/// and a delete refused as a state with no control refuses them.
+#[test]
+fn a_daemon_of_one_store_lists_its_store_with_the_sources_it_reads() {
+    let home = Home::new();
+    let root = home.root("other", &["tool-use"]);
+    std::fs::write(
+        &home.record,
+        serde_json::to_vec(&json!({
+            "format": 1,
+            "enabled_kinds": ["claude-code"],
+            "runtimes": [{ "kind": "claude-code", "data_root": root, "label": "Other" }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let daemon = home.spawn(&[]);
+    let stores = daemon.wait_for("/api/stores", "the store live", every_store_live);
+    assert_eq!(stores["format"], 1, "{stores}");
+    let names: Vec<&str> = store_rows(&stores)
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["_home"], "{stores}");
+    let home_row = row(&stores, "_home");
+    assert_eq!(home_row["sessions"], 2, "{stores}");
+    let sources = home_row["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2, "{stores}");
+    let own = sources
+        .iter()
+        .find(|source| source["root"].is_null())
+        .unwrap_or_else(|| panic!("no own root: {stores}"));
+    assert_eq!(own["kind"], "claude-code", "{stores}");
+    assert_eq!(own["state"], "active", "{stores}");
+    let enrolled = sources
+        .iter()
+        .find(|source| source["label"] == "Other")
+        .unwrap_or_else(|| panic!("no enrolled root: {stores}"));
+    assert!(
+        enrolled["root"]
+            .as_str()
+            .is_some_and(|spelled| spelled.ends_with("roots/other")),
+        "{stores}"
+    );
+    assert_eq!(enrolled["state"], "active", "{stores}");
+    let runtimes = daemon.get("/api/runtimes");
+    for source in sources {
+        assert!(
+            runtimes["runtimes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|runtime| runtime["id"] == source["runtime_id"]),
+            "{source} not in {runtimes}"
+        );
+    }
+
+    let listed = daemon.get("/api/stores/_home/sessions");
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 2, "{listed}");
+    let (status, body) =
+        support::stores::request(&daemon.origin, "GET", "/api/stores/beta/sessions", None);
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = daemon.post("/api/enrollment/reload", &json!({}));
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = daemon.post("/api/stores/_home/delete", &json!({}));
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = daemon.post("/api/stores/beta/delete", &json!({}));
+    assert_eq!(status, 404, "{body}");
+}
+
 /// A store says once for a runtime it holds that no source names any more,
 /// reads it no further, and keeps what it holds.
 #[test]

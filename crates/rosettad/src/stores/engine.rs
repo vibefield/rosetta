@@ -113,6 +113,9 @@ pub(crate) struct EngineParts {
     pub(crate) cancel: Option<Arc<AtomicBool>>,
     /// What the store keeps on disk, read when it is asked.
     pub(crate) footprint: rosetta_server::FootprintSource,
+    /// The runtimes the engine reads, said once its consent is settled: a
+    /// daemon of one store lists them as its store's sources.
+    pub(crate) reading: Arc<crate::stores::set::Reading>,
 }
 
 /// The daemon's side of an engine.
@@ -360,6 +363,7 @@ pub(crate) fn run(
         stop: stop.clone(),
         cancel: control.as_ref().map(|control| control.cancel()),
         footprint: footprint.source(),
+        reading: Arc::default(),
     };
     // Bound before any ingest work, and ready before control waits or
     // discovery runs. Closed when this returns, from wherever it returns.
@@ -599,6 +603,7 @@ pub(crate) fn run(
             crate::ingest_metrics::consent_granted(started, flags.json);
         }
     }
+    parts.reading.say(consented_targets(&targets, &consented));
     for target in consented_targets(&targets, &consented) {
         if target.active() {
             // Meter denominators are the STREAMABLE census — the files the

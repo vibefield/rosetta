@@ -100,6 +100,7 @@ impl Transport for StoreTransport {
                 stop: parts.stop.clone(),
                 cancel: parts.cancel.clone(),
                 footprint: parts.footprint.clone(),
+                reading: parts.reading.clone(),
             },
             go,
         };
