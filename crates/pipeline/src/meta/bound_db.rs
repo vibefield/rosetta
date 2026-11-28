@@ -290,12 +290,30 @@ pub(crate) fn keeps_database(
     relative_path: &str,
     sel: &DbSelection,
 ) -> bool {
+    let database = database_of(relative_path);
+    sel.kept.contains_key(database) || (sel.asked && is_bound_shared(adapter, database))
+}
+
+/// Whether the database at `relative_path` opened the session `native` when
+/// the pick asked it, so that its member `<db>#<native>` is one the pass
+/// reads. A database that did not answer the pick, or that the pick did not
+/// keep, opened nothing, and one kept for some sessions opened only those,
+/// whatever another database of the runtime opened. A sidecar goes with its
+/// database, as in [`keeps_database`]. Pure: nothing is opened.
+pub(crate) fn opens(relative_path: &str, native: &str, sel: &DbSelection) -> bool {
+    sel.kept
+        .get(database_of(relative_path))
+        .is_some_and(|opened| opened.contains(native))
+}
+
+/// The database a path is of: a member's (`<db>#<native id>`) and a
+/// sidecar's (`-wal`, `-shm`, `-journal`) own, or the path itself.
+fn database_of(relative_path: &str) -> &str {
     let database = crate::snapshot::virtual_db_path(relative_path).unwrap_or(relative_path);
-    let database = ["-wal", "-shm", "-journal"]
+    ["-wal", "-shm", "-journal"]
         .iter()
         .find_map(|suffix| database.strip_suffix(suffix))
-        .unwrap_or(database);
-    sel.kept.contains_key(database) || (sel.asked && is_bound_shared(adapter, database))
+        .unwrap_or(database)
 }
 
 /// Whether the file at `relative_path` is, by its path, a shared database

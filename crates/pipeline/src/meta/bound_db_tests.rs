@@ -907,5 +907,70 @@ fn a_database_busy_when_the_pick_asks_it_is_not_read_in_that_pass() {
     assert!(report.considered(&adapter, "agent.db"));
 }
 
+#[test]
+fn a_member_of_a_shared_database_that_did_not_answer_the_pick_is_not_considered() {
+    let world = World::new();
+    drop(world.shared(&[("a", "/w/a")]));
+    // A second shared database of the agent holds the same session, and is
+    // busy when the pick asks it.
+    std::fs::copy(world.root.join("agent.db"), world.root.join("agent.db2")).unwrap();
+    let holder = rusqlite::Connection::open(world.root.join("agent.db2")).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let runtime = runtime();
+    let selection = EffectiveSelection {
+        own: SourceFilters {
+            include: Some(FilterSet {
+                projects: CwdExclusions::default(),
+                sessions: strings(&["a"]),
+            }),
+            exclude: FilterSet::default(),
+        },
+        shadowed_by: Vec::new(),
+        root_read_whole: false,
+    };
+    let opts = IngestOptions {
+        selections: Some(Arc::new(
+            [(runtime.id.clone(), Arc::new(selection))]
+                .into_iter()
+                .collect::<Selections>(),
+        )),
+        ..IngestOptions::default()
+    };
+    let instrument = Instrument::new();
+    let mut store = Store::open_in_memory().unwrap();
+
+    PICK_BOUNDS.with(|bounds| bounds.set(Some(SHORT)));
+    let (report, files) = crate::meta_ingest_into(
+        &STORED,
+        &runtime,
+        &world.root,
+        &mut store,
+        &opts,
+        &instrument,
+        None,
+    )
+    .unwrap();
+    PICK_BOUNDS.with(|bounds| bounds.set(None));
+    drop(holder);
+
+    // The database that answered opened `a`: its member is read and
+    // considered. The one that did not answer opened nothing, and nothing
+    // of it is read in this pass: its member of the same session is not
+    // considered, though its path is still one the names admit.
+    let rostered: Vec<&str> = files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert_eq!(rostered, ["agent.db#a"]);
+    assert!(report.considered(&STORED, "agent.db#a"));
+    assert!(!report.considered(&STORED, "agent.db2#a"));
+    assert!(report.considered(&STORED, "agent.db2"));
+    assert_eq!(
+        instrument.snapshot().get(Metric::SqliteInPlaceReads),
+        3,
+        "the pick's read of each, and the pass's read of the one that answered"
+    );
+}
+
 #[path = "bound_db_live_tests.rs"]
 mod live;

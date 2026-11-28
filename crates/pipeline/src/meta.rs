@@ -176,8 +176,8 @@ impl MetaReport {
     /// - A pass that opened only chosen sessions: a path its names admit,
     ///   unless the pass refused the source there for what it held. A member
     ///   is considered only when the names admit its file, when, for a
-    ///   database the pick keeps, the databases' answer opens the member's
-    ///   session, and when the pass did not refuse that member, by its own
+    ///   database the pick keeps, that database opened the member's session
+    ///   for the pick, and when the pass did not refuse that member, by its own
     ///   key, nor the file that holds it, by the file's own path. A member of
     ///   a document goes with its document. So every path
     ///   the pass rostered is considered by its own key, save the one limit

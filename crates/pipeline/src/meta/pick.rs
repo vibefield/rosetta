@@ -140,10 +140,11 @@ impl PickNames {
 
     /// Whether these names pick the member `native` of the file at `file`
     /// (rostered as `<file>#<native>`). A member of a database the pick
-    /// keeps is picked only when the databases' answer opens its session: a
-    /// shared database kept for one session holds others the pass does not
-    /// read. Any other member goes with its file, as a document's members go
-    /// with the document its name picks. Pure: nothing is opened.
+    /// keeps is picked only when that database opened its session for the
+    /// pick: a shared database kept for one session holds others the pass
+    /// does not read, and one that did not answer the pick opened nothing.
+    /// Any other member goes with its file, as a document's members go with
+    /// the document its name picks. Pure: nothing is opened.
     pub(crate) fn admits_member(
         &self,
         adapter: &dyn AgentAdapter,
@@ -151,7 +152,7 @@ impl PickNames {
         native: &str,
     ) -> bool {
         if bound_db::keeps_database(adapter, file, &self.db) {
-            self.db.sessions.contains(native)
+            bound_db::opens(file, native, &self.db)
         } else {
             self.admits(adapter, file)
         }

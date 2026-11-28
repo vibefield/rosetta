@@ -1122,6 +1122,9 @@ fn a_live_writer_never_waits_on_the_take_in_and_the_chosen_rows_are_read() {
     assert!(!run.ledger_text().contains("beta"));
 }
 
+#[path = "take_in_sqlite/door.rs"]
+mod door;
+
 #[path = "take_in_sqlite/left_out.rs"]
 mod left_out;
 
