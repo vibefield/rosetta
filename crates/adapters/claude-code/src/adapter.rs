@@ -79,7 +79,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
         // the tool row is otherwise unchanged. A row normalized earlier keeps
         // no attachment until its source is next normalized or the projection
         // is rebuilt (docs/ARCHITECTURE.md, "Mixed representations").
-        39
+        // 40: a turn's end is a `turn_ended` row (a terminal stop reason
+        // finishes, an API error record fails with its text and is no reply,
+        // an interruption's marker stops and is no prompt), and an MCP
+        // server's call carries `namespace: "mcp"` and its server as
+        // `provider` (crate::turn_end). Bumped, though it re-streams every
+        // source once: a turn read derives "cut off" from a LATER turn's end,
+        // so an appended session whose older turns were normalized without
+        // ends would read them wrongly.
+        40
     }
 
     /// Every file a session writes names its tree's root and its own session

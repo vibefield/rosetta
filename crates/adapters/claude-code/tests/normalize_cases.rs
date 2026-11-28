@@ -162,11 +162,21 @@ fn user(content: Value, extra: Value) -> Value {
     line
 }
 
+/// The rows the records project, a turn's end left out: every assistant
+/// record here ends `end_turn`, and the end rows are `turn_ends.rs`'s cases.
 fn messages(ops: &[IngestOp]) -> Vec<&TimelineEntry> {
     ops.iter()
         .filter_map(|op| match op {
             IngestOp::Message(row) => Some(&**row),
             _ => None,
+        })
+        .filter(|row| {
+            !matches!(
+                row.body,
+                TimelineBody::Notice {
+                    notice: Notice::TurnEnded { .. }
+                }
+            )
         })
         .collect()
 }

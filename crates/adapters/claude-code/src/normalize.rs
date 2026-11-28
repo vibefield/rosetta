@@ -27,7 +27,7 @@ use rosetta_core::timeline::{
     Provenance, ResponseGroup, StatusBasis, TASK_SNAPSHOT_LIMIT, TaskOp, TaskSnapshot,
     TaskSnapshotItem, TimelineBody, TimelineEntry, TimelineGroup, ToolAction, ToolFailure,
     ToolOutcomePatch, ToolRequestPatch, ToolStatus, ToolStatusFact, ToolTiming, ToolUpdatePatch,
-    WorkflowUsage,
+    TurnEndOutcome, WorkflowUsage,
 };
 use rosetta_core::{IngestOp, fold, ids};
 use serde::{Deserialize, Serialize};
@@ -800,6 +800,10 @@ fn user_line(emit: &mut Emit, line: &UserLine) {
         }
     }
 
+    // A person's interruption leaves a marker that ends the turn it stopped.
+    // It is no prompt, so it opens no turn (crate::turn_end).
+    let interrupted = crate::turn_end::is_interruption(line.turn_origin.as_deref(), &text);
+
     // The API-shaped `user` role also carries coordinator assignments, peer
     // deliveries, and top-level Agent Team envelopes. Classify those before
     // the human-message boundary; nested envelopes stay inside their owning
@@ -808,7 +812,9 @@ fn user_line(emit: &mut Emit, line: &UserLine) {
         .origin
         .as_ref()
         .is_some_and(|origin| matches!(origin.kind.as_str(), "peer" | "coordinator"));
-    let collaboration = if structured_delivery
+    let collaboration = if interrupted {
+        None
+    } else if structured_delivery
         || (!has_other_block && (!text.is_empty() || !media_sources.is_empty()))
     {
         if media_sources.is_empty()
@@ -877,7 +883,8 @@ fn user_line(emit: &mut Emit, line: &UserLine) {
         }
     // A turn made only of tool_results is the report-back for a tool call — it
     // folds into that call's row instead of becoming a row of its own.
-    } else if !text.is_empty() || !media_sources.is_empty() || has_other_block || results.is_empty()
+    } else if !interrupted
+        && (!text.is_empty() || !media_sources.is_empty() || has_other_block || results.is_empty())
     {
         let mut row = emit.row(&seed, MessageKind::User, &line.uuid);
         row.content = (!text.is_empty()).then_some(text);
@@ -910,6 +917,24 @@ fn user_line(emit: &mut Emit, line: &UserLine) {
             single_result,
         );
     }
+    if interrupted {
+        push_turn_end(emit, &seed, &line.uuid, TurnEndOutcome::Stopped, None);
+    }
+}
+
+/// A turn's end, as a `system` row after every row drawn before it
+/// (crate::turn_end). `id` keys it: a record's uuid, or a response's id.
+fn push_turn_end(
+    emit: &mut Emit,
+    seed: &Seed,
+    id: &str,
+    outcome: TurnEndOutcome,
+    reason: Option<String>,
+) {
+    let discriminator = crate::turn_end::discriminator(id);
+    let row = emit.row(seed, MessageKind::System, &discriminator);
+    emit.ops
+        .extend(crate::turn_end::op(row, &discriminator, outcome, reason));
 }
 
 fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
@@ -922,6 +947,10 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
         model: Some(&line.message.model),
         effort: line.effort.as_deref(),
     };
+
+    // The record Claude writes in place of a reply when the API call failed:
+    // its text is the turn's failure, never a reply (crate::turn_end).
+    let api_error = line.is_api_error_message == Some(true);
 
     let mut rows: Vec<(MessageRow, Option<FileEditRow>)> = Vec::new();
     let mut block_identities = Vec::new();
@@ -937,7 +966,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
             .and_then(|index| u32::try_from(index).ok());
         match block {
             AssistantContentBlock::Known(KnownAssistantBlock::Text { text, .. })
-                if !text.trim().is_empty() =>
+                if !api_error && !text.trim().is_empty() =>
             {
                 let mut row = emit.row(&seed, MessageKind::Agent, &discriminator);
                 row.content = Some(text.clone());
@@ -992,14 +1021,17 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
                                 ts,
                                 Some(&line.version),
                             );
+                            // An MCP server's tool keeps its name and says its
+                            // server (crate::turn_end).
+                            let server = crate::turn_end::mcp_server(name);
                             (
                                 unknown_interaction(
                                     id,
                                     CorrelationDerivation::NativeId,
                                     Some(id.clone()),
-                                    None,
+                                    server.map(|_| crate::turn_end::MCP_NAMESPACE.to_owned()),
                                     name,
-                                    None,
+                                    server.map(str::to_owned),
                                 ),
                                 false,
                                 false,
@@ -1221,6 +1253,20 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
         emit.remember_response_usage(&line.message.id, plan.remember);
     }
     emit.ops.extend(iteration_ops);
+
+    // A turn's end follows the response's rows (crate::turn_end).
+    if api_error {
+        let reason = crate::turn_end::failure_reason(&line.message.content);
+        push_turn_end(emit, &seed, &line.uuid, TurnEndOutcome::Failed, reason);
+    } else if crate::turn_end::finishes(line.message.stop_reason.as_deref(), &line.message.model) {
+        push_turn_end(
+            emit,
+            &seed,
+            &line.message.id,
+            TurnEndOutcome::Finished,
+            None,
+        );
+    }
 }
 
 /// One usage fact on its target: a replacement op on the owning row, or a

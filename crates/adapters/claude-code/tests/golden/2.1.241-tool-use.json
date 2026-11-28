@@ -245,6 +245,52 @@
           "web_searches": 0
         },
         "ts": 1787625319145
+      },
+      {
+        "at": 1787625319145,
+        "block_index": null,
+        "body": {
+          "notice": {
+            "outcome": "finished",
+            "reason": null,
+            "type": "turn_ended"
+          },
+          "type": "notice"
+        },
+        "effort": null,
+        "group": {
+          "derivation": "native",
+          "id": "msg_mock_0002#turn-end",
+          "kind": "system_cycle"
+        },
+        "model": null,
+        "native_id": "85acd8c4-dd52-415f-b562-fc3de3418ed7",
+        "op": "message",
+        "ordinal": 3,
+        "parent_native_id": "54b4d4ef-7e2f-4b5c-bf99-3eac23837fca",
+        "parent_tool_native_id": null,
+        "provenance": {
+          "agent_version": "2.1.241",
+          "src_cursor": 7,
+          "src_offset": 2676
+        },
+        "response": null,
+        "session_id": "041f1d1aff79bf7a4ddee35e5bd90cc8bda4af2bdbdfb5c28cc11d8ca0b3dbd7",
+        "timeline_id": "ef41ec16045ee5d95f04916ba9d778c306ac903337daf92443a5353e7967f6ba",
+        "usage": {
+          "billed_pico_usd": null,
+          "cache_read": null,
+          "cache_write": null,
+          "cache_write_1h": null,
+          "input": null,
+          "output": null,
+          "requests": null,
+          "route": null,
+          "scope": "request",
+          "service_tier": null,
+          "thinking": null,
+          "web_searches": null
+        }
       }
     ],
     "transcript": "projects/-private-tmp-rosetta-farm-tool-use-project/13f3a252-bd0a-415b-a20b-d6d6b139aaa1.jsonl"
