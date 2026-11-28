@@ -229,10 +229,6 @@ impl Run<'_> {
             self.leg.name,
             corpus::parent_statistic(&self.home.db)
         );
-        let runtime = ids::runtime_id("claude-code", "~/.claude");
-        for line in corpus::cursor_plans(&self.home.db, &runtime) {
-            eprintln!("# {}: the cursor table: {line}", self.leg.name);
-        }
 
         // 3. Restarts.
         let mut daemon = self.start(&native);
@@ -353,6 +349,13 @@ impl Run<'_> {
             }
         }
 
+        // The cursor table's plans, once the measured restart's catch-up
+        // has read the table: read before it, they would warm the very
+        // pages that catch-up reads.
+        let runtime = ids::runtime_id("claude-code", "~/.claude");
+        for line in corpus::cursor_plans(&self.home.db, &runtime) {
+            eprintln!("# {}: the cursor table: {line}", self.leg.name);
+        }
         eprintln!(
             "# {}: the daemon's own footprint: {}",
             self.leg.name,

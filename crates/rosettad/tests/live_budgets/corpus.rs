@@ -313,6 +313,16 @@ pub fn cursor_plans(db: &Path, runtime_id: &str) -> Vec<String> {
         })
         .unwrap_or_default();
     out.push(format!("statistics: {}", stats.join(" · ")));
+    // Where each of the cursor table's b-trees lies in the file: a b-tree
+    // in fewer, longer runs of pages is read from end to end with fewer
+    // seeks when it is cold.
+    for name in [
+        "ingest_cursor",
+        "sqlite_autoindex_ingest_cursor_1",
+        "ingest_cursor_session",
+    ] {
+        out.push(format!("{name}: {}", page_runs(&conn, name)));
+    }
     let Ok((session, path)) = conn.query_row(
         "SELECT session_id, path FROM ingest_cursor
          WHERE runtime_id = ?1 AND session_id IS NOT NULL ORDER BY id DESC LIMIT 1",
@@ -362,6 +372,30 @@ pub fn cursor_plans(db: &Path, runtime_id: &str) -> Vec<String> {
         started.elapsed().as_secs_f64() * 1_000.0
     ));
     out
+}
+
+/// How a b-tree's pages (its overflow pages too) lie in the file: how many,
+/// in how many runs of consecutive page numbers, over what span; or why
+/// SQLite could not say.
+fn page_runs(conn: &rusqlite::Connection, name: &str) -> String {
+    let pages: Result<Vec<i64>, _> = conn
+        .prepare("SELECT pageno FROM dbstat WHERE name = ?1 ORDER BY pageno")
+        .and_then(|mut statement| statement.query_map([name], |row| row.get(0))?.collect());
+    let pages = match pages {
+        Ok(pages) if !pages.is_empty() => pages,
+        Ok(_) => return "no pages".into(),
+        Err(error) => return format!("unread ({error})"),
+    };
+    let runs = 1 + pages
+        .windows(2)
+        .filter(|pair| pair[1] != pair[0] + 1)
+        .count();
+    let span = pages[pages.len() - 1] - pages[0] + 1;
+    format!(
+        "{} pages in {runs} runs over a span of {span} pages ({:.1}% of the span its own)",
+        pages.len(),
+        pages.len() as f64 * 100.0 / span as f64
+    )
 }
 
 /// A statement's plan, its steps joined by ` / `, and how many rows one
