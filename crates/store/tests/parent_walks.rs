@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 const PARENT_WALKS: &[(&str, usize)] = &[
     // FAMILY_ACTIVITY, ADMITTED_FAMILY_ACTIVITY: a session's family rollup.
     ("crates/store/src/activity.rs", 2),
+    // The purge's tree: every session reached from a root by its children.
+    ("crates/store/src/purge.rs", 1),
     // PROFILES, PROFILES_ADMITTED: a Workflow run's child profiles.
     ("crates/store/src/queries/workflows.rs", 2),
     // The Workflow meta statement's children owned through the journal.

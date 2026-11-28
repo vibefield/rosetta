@@ -17,6 +17,7 @@ pub mod html_artifacts;
 pub mod lock_order;
 mod message_codec;
 pub mod pricing;
+mod purge;
 pub mod queries;
 mod reclaim;
 pub mod schema;
@@ -48,6 +49,7 @@ pub use hot::{
     Effects, HotConfig, MetaEffects, MetaMirror, Mutation, Replay, RowScope, Stamp, TailRings,
 };
 pub use lock_order::{SharedCacheLockReport, SharedCacheLocks};
+pub use purge::Purged;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BulkLoadStats {
