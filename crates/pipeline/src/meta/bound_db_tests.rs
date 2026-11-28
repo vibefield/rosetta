@@ -523,3 +523,108 @@ fn a_member_busy_past_the_bound_is_incomplete_and_keeps_its_last_generation() {
     assert_ne!(second.1, first.1);
     assert_eq!(instrument.snapshot().get(Metric::SqliteCopies), 0);
 }
+
+#[test]
+fn a_member_busy_past_the_bound_leaves_the_members_after_it_unread() {
+    let world = World::new();
+    let holder = world.shared(&[("a", "/w/a"), ("b", "/w/b")]);
+    let runtime = runtime();
+    let selection = EffectiveSelection {
+        own: SourceFilters {
+            include: Some(FilterSet {
+                projects: CwdExclusions::default(),
+                sessions: strings(&["a", "b"]),
+            }),
+            exclude: FilterSet::default(),
+        },
+        shadowed_by: Vec::new(),
+        root_read_whole: false,
+    };
+    let opts = IngestOptions {
+        selections: Some(Arc::new(
+            [(runtime.id.clone(), Arc::new(selection))]
+                .into_iter()
+                .collect::<Selections>(),
+        )),
+        ..IngestOptions::default()
+    };
+    let instrument = Instrument::new();
+    let mut store = Store::open_in_memory().unwrap();
+
+    let (_, files) = crate::meta_ingest_into(
+        &STORED,
+        &runtime,
+        &world.root,
+        &mut store,
+        &opts,
+        &instrument,
+        None,
+    )
+    .unwrap();
+    crate::stream_backfill_into(
+        &STORED,
+        &runtime,
+        &world.root,
+        &mut store,
+        &files,
+        &opts,
+        &instrument,
+        None,
+    )
+    .unwrap();
+    let group: Vec<&SessionFile> = files.iter().collect();
+    assert_eq!(group.len(), 2, "both chosen sessions");
+    let first = [held(&store, &runtime, "a"), held(&store, &runtime, "b")];
+
+    let stream = |store: &mut Store| {
+        let mut report = StreamReport::default();
+        let mut file_health = BTreeMap::new();
+        let mut session_health = BTreeMap::new();
+        let reads = instrument.snapshot().get(Metric::SqliteInPlaceReads);
+        crate::snapshot::stream_snapshot_group_bounded(
+            &STORED,
+            &runtime,
+            &world.root,
+            store,
+            "agent.db",
+            &group,
+            &opts,
+            &instrument,
+            &mut None,
+            &mut report,
+            &mut file_health,
+            &mut session_health,
+            SHORT,
+        )
+        .unwrap();
+        (
+            report.retries_exhausted,
+            instrument.snapshot().get(Metric::SqliteInPlaceReads) - reads,
+            [file_health["agent.db#a"], file_health["agent.db#b"]],
+        )
+    };
+
+    // Its writer holds the database through the whole read: the first
+    // member waits out the bound, and the second is not read behind it.
+    holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    holder
+        .execute_batch(
+            "INSERT INTO messages (session, body) VALUES ('a', 'second');
+             INSERT INTO messages (session, body) VALUES ('b', 'second');",
+        )
+        .unwrap();
+    assert_eq!(stream(&mut store), (2, 1, [false, false]));
+    // Both keep what they had, generation, revision and rows.
+    assert_eq!(
+        [held(&store, &runtime, "a"), held(&store, &runtime, "b")],
+        first
+    );
+
+    // The writer commits, and the next pass reads both.
+    holder.execute_batch("COMMIT").unwrap();
+    assert_eq!(stream(&mut store), (0, 2, [true, true]));
+    for native in ["a", "b"] {
+        assert_eq!(held(&store, &runtime, native).2, ["first", "second"]);
+    }
+    assert_eq!(instrument.snapshot().get(Metric::SqliteCopies), 0);
+}

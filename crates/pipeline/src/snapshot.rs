@@ -365,7 +365,10 @@ impl InPlace<'_> {
     /// that same transaction, and its record queries bound to it. A member
     /// whose read stays busy past `bounds` is incomplete and keeps its last
     /// generation: no empty generation is ever made of a read that did not
-    /// happen.
+    /// happen. The members after it are left incomplete the same way and not
+    /// read in this pass, as a copy that stays unstable reads none of its
+    /// group: each would wait out the whole bound again behind the same
+    /// writer.
     #[allow(clippy::too_many_arguments)]
     fn stream(
         &self,
@@ -394,7 +397,7 @@ impl InPlace<'_> {
             }
         };
         let stamp = reader.stamp().clone();
-        for (file, cursor) in self.group.iter().zip(cursors) {
+        for (index, (file, cursor)) in self.group.iter().zip(cursors).enumerate() {
             self.opts.check_cancelled()?;
             let before = reader.stats().fullscan_steps;
             let read = instrument.time(Metric::ReadNanos, || {
@@ -418,10 +421,13 @@ impl InPlace<'_> {
                 reader.stats().fullscan_steps - before,
             );
             let Some(records) = read else {
-                report.retries_exhausted += 1;
-                instrument.add(Metric::RetriesExhausted, 1);
-                mark(file, false, file_health, session_health);
-                continue;
+                let rest = &self.group[index..];
+                report.retries_exhausted += rest.len() as u64;
+                instrument.add(Metric::RetriesExhausted, rest.len() as u64);
+                for file in rest {
+                    mark(file, false, file_health, session_health);
+                }
+                return Ok(());
             };
             let complete = apply_snapshot_records(
                 adapter,
