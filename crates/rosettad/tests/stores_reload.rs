@@ -1037,3 +1037,124 @@ fn a_move_not_listed_when_its_store_is_cleared_leaves_the_session_where_it_was()
     );
     drop(daemon);
 }
+
+fn live_and_canonical(stores: &serde_json::Value, name: &str) -> bool {
+    row(stores, name).is_some_and(|row| row["state"] == "live" && row["canonical_ready"] == true)
+}
+
+/// `/api/status` once it reads canonical, or the last one read within 20 s.
+fn status_once_canonical(daemon: &support::stores::Daemon) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = daemon.get("/api/status");
+        if status["canonical_ready"] == true || Instant::now() > deadline {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A reload that leaves the daemon ONE store answers `/api/status` from that
+/// store as it is now, never from the store the daemon was built with: after a
+/// clear by generation of a lone store, the store that serves is canonical, on
+/// the build's schema, its search not failed, its engine's block the daemon's.
+#[test]
+fn a_lone_store_cleared_by_generation_answers_its_status_from_the_store_that_serves() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    home.write_record(json!([
+        { "name": "keep", "sources": [taking(&root, &[BASIC_SESSION, TOOL_SESSION])] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "keep live and canonical", |stores| {
+        live_and_canonical(stores, "keep")
+    });
+    let before = daemon.get("/api/status");
+    home.write_record_deleting(
+        json!([{ "name": "keep-g2", "sources": [taking(&root, &[TOOL_SESSION])] }]),
+        &["keep"],
+    );
+    let (status, answer) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    daemon.wait_for("/api/stores", "keep-g2 live and canonical", |stores| {
+        live_and_canonical(stores, "keep-g2") && row(stores, "keep").is_none()
+    });
+    let after = status_once_canonical(&daemon);
+    assert_eq!(after["canonical_ready"], true, "{after}");
+    assert_eq!(after["schema_version"], 30, "{after}");
+    assert_ne!(after["search"]["readiness"], "failed", "{after}");
+    assert_ne!(
+        after["daemon"]["started_at"], before["daemon"]["started_at"],
+        "the daemon block is the deleted store's engine: {after}"
+    );
+    drop(daemon);
+}
+
+/// The same when the FIRST of two stores is deleted and one is left.
+#[test]
+fn the_store_left_when_the_first_is_deleted_answers_its_status() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] },
+        { "name": "beta", "sources": [taking(&root, &[TOOL_SESSION])] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both live and canonical", |stores| {
+        live_and_canonical(stores, "alpha") && live_and_canonical(stores, "beta")
+    });
+    home.write_record_deleting(
+        json!([{ "name": "beta", "sources": [taking(&root, &[TOOL_SESSION])] }]),
+        &["alpha"],
+    );
+    let (status, answer) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(change(&answer, "alpha"), "deleted", "{answer}");
+    let after = status_once_canonical(&daemon);
+    assert_eq!(after["canonical_ready"], true, "{after}");
+    assert_eq!(after["schema_version"], 30, "{after}");
+    assert_ne!(after["search"]["readiness"], "failed", "{after}");
+    drop(daemon);
+}
+
+/// After a reload starts the engine of a lone store again (a root added), the
+/// daemon block of `/api/status` is the engine that serves now: it reads both
+/// roots.
+#[test]
+fn a_lone_store_restarted_by_a_reload_reports_its_new_engine_on_its_status() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live and canonical", |stores| {
+        live_and_canonical(stores, "alpha")
+    });
+    home.write_record(json!([{ "name": "alpha", "sources": [
+        { "kind": "claude-code", "root": a },
+        { "kind": "claude-code", "root": b },
+    ] }]));
+    let (status, answer) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    daemon.wait_for("/api/stores", "alpha live and canonical again", |stores| {
+        live_and_canonical(stores, "alpha")
+    });
+    let after = daemon.wait_for("/api/status", "the daemon block reads two runtimes", |status| {
+        status["daemon"]["runtimes"].as_array().map_or(0, Vec::len) == 2
+            || status["canonical_ready"] == true
+    });
+    let after = if after["daemon"]["runtimes"].as_array().map_or(0, Vec::len) == 2 {
+        after
+    } else {
+        std::thread::sleep(Duration::from_millis(1500));
+        daemon.get("/api/status")
+    };
+    assert_eq!(
+        after["daemon"]["runtimes"].as_array().map_or(0, Vec::len),
+        2,
+        "{after}"
+    );
+    drop(daemon);
+}

@@ -229,7 +229,8 @@ impl AppState {
     }
 
     /// This state as one store answers it: that store's projection, search,
-    /// renditions, command reader and boost in place of the state's own.
+    /// renditions, command reader, health and boost in place of the state's
+    /// own.
     pub(crate) fn scoped(&self, store: &crate::stores::StoreHandle) -> Self {
         let mut state = self.clone();
         state.db = store.db.clone();
@@ -237,8 +238,25 @@ impl AppState {
         state.search = store.search.clone();
         state.images = store.images.clone();
         state.raw_commands = store.raw_commands.clone();
+        state.health = store.health.clone();
         state.boost = store.boost.clone();
         state
+    }
+
+    /// This state as a request reads it now. A daemon's state whose set holds
+    /// ONE store answers from that store as the set holds it at this moment:
+    /// a reload or a delete may have replaced or removed the store the state
+    /// was built with (a restarted engine's handle, the next generation of a
+    /// cleared store, the store left when the first is deleted). Any other
+    /// state is read as it is.
+    pub(crate) fn current(&self) -> Self {
+        if self.home || self.control.is_none() {
+            return self.clone();
+        }
+        match self.stores.all().as_slice() {
+            [store] => self.scoped(store),
+            _ => self.clone(),
+        }
     }
 
     /// Attach this start's enrolled-runtime presentation (the serve loop
@@ -909,10 +927,12 @@ fn clamp_limit(limit: Option<i64>, default: i64) -> i64 {
 
 async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
     // Over several stores each store keeps a health of its own and the answer
-    // is their fold (`health::across`). One store answers as it always has.
+    // is their fold (`health::across`). One store answers as it always has,
+    // from the store the set holds now.
     if state.stores.all().len() > 1 {
         return Json(crate::health::status_across_stores(&state).await);
     }
+    let state = state.current();
     let search_state = stores::search_backend(&state).state();
     let daemon = state
         .health
