@@ -111,7 +111,7 @@ async fn meta_frames_across(
     }
 }
 
-/// HR-R6 and HR-R3. A store deleted while the daemon serves: the answer
+/// A store deleted while the daemon serves: the answer
 /// comes at once, its folder is gone with nothing left beside it, its sessions
 /// and its own address answer 404, the other store reads on, a meta reader
 /// sees a resync and then a snapshot carrying the library value without the

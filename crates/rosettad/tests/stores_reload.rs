@@ -91,7 +91,7 @@ fn taking(root: &Path, sessions: &[&str]) -> serde_json::Value {
     json!({ "kind": "claude-code", "root": root, "include": { "sessions": sessions } })
 }
 
-/// HR-R5. A session added to a source while the daemon serves is listed
+/// A session added to a source while the daemon serves is listed
 /// within the wait, with no restart of the daemon; a restart afterwards reads
 /// nothing again (the store's ledger keeps its byte count).
 #[test]
@@ -141,7 +141,7 @@ fn a_session_added_while_running_is_listed_at_once_and_a_restart_reads_nothing()
     let _ = before;
 }
 
-/// HR-R5's second half: the restart after a reload reads nothing again (the
+/// The second half of the case above: the restart after a reload reads nothing again (the
 /// store's ledger keeps its byte count). Red: the first warm start of a store
 /// that takes chosen sessions writes to its ledger whether or not a reload
 /// came first (`a_store_of_chosen_sessions_reads_nothing_again_at_a_warm_start`).
