@@ -93,10 +93,11 @@ fn taking(root: &Path, sessions: &[&str]) -> serde_json::Value {
 }
 
 /// A session added to a source while the daemon serves is listed
-/// within the wait, with no restart of the daemon; a restart afterwards reads
-/// nothing again (the store's ledger keeps its byte count).
+/// within the wait, with no restart of the daemon, and a restart afterwards
+/// lists the same sessions. (That the restart reads nothing again is the
+/// ignored case below.)
 #[test]
-fn a_session_added_while_running_is_listed_at_once_and_a_restart_reads_nothing() {
+fn a_session_added_while_running_is_listed_at_once_and_a_restart_lists_the_same() {
     let home = Home::new();
     let root = home.root("both", &["basic-chat", "tool-use"]);
     home.write_record(json!([{ "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] }]));
@@ -130,16 +131,11 @@ fn a_session_added_while_running_is_listed_at_once_and_a_restart_reads_nothing()
     assert!(status.success(), "{status:?}");
 
     // A restart afterwards lists the same sessions.
-    let ledger = home.store("alpha").join("store.ledger");
-    let before = bytes_under(&ledger);
     succeeded(&home.serve_once(&[]));
     assert_eq!(
         projection_native_sessions(&home.store("alpha").join("store.db")),
         sorted(vec![BASIC_SESSION, TOOL_SESSION])
     );
-    // And reads nothing again: held by the ignored case below, which is red
-    // for a cause the reload does not own (its control fails the same way).
-    let _ = before;
 }
 
 /// The second half of the case above: the restart after a reload reads nothing again (the
@@ -702,6 +698,39 @@ fn a_daemon_of_one_store_says_on_its_status_what_its_row_says_after_a_reload() {
     );
     assert_eq!(daemon.get("/api/status")["canonical_ready"], true);
     drop(daemon);
+}
+
+/// A clear by generation is one reload: the record names the new generation
+/// in `stores` and the old one in `delete` over the same root. The new store
+/// starts and lists what it takes in, the old one is deleted with its
+/// folder, and the answer says both.
+#[test]
+fn a_clear_by_generation_is_one_reload() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    home.write_record(json!([
+        { "name": "keep", "sources": [taking(&root, &[BASIC_SESSION, TOOL_SESSION])] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "keep live", |stores| live(stores, &["keep"]));
+    home.write_record_deleting(
+        json!([{ "name": "keep-g2", "sources": [taking(&root, &[BASIC_SESSION])] }]),
+        &["keep"],
+    );
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(change(&answer, "keep-g2"), "added", "{answer}");
+    assert_eq!(change(&answer, "keep"), "deleted", "{answer}");
+    assert_eq!(answer["selected"][0]["state"], "listed", "{answer}");
+    let mut folders: Vec<String> = std::fs::read_dir(home.stores_root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    folders.sort();
+    assert_eq!(folders, ["keep-g2"]);
+    assert_eq!(natives(&daemon.get("/api/sessions")), [BASIC_SESSION]);
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
 }
 
 /// A session newly named by id that no file under the root carries is

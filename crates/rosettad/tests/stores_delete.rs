@@ -160,7 +160,7 @@ fn a_store_deleted_while_running_leaves_nothing_and_the_other_store_reads_on() {
     assert_eq!(answer["sessions"], 1, "{answer}");
     assert_eq!(answer["removed"], true, "{answer}");
     eprintln!("the delete answered in {} ms", took.as_millis());
-    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
 
     // Nothing of it is on disk.
     assert!(!home.store("beta").exists());
