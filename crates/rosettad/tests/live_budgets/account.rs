@@ -13,9 +13,14 @@
 //! the hub's absorb of each commit, the search sidecar's acknowledgement and
 //! the HTTP read. A black-box append less the same append here is theirs; the
 //! watcher's own delay is in both.
+//!
+//! The projection is a write-ahead-logged SQLite file, so only a checkpoint
+//! writes the file itself: an append during which the file changed is one
+//! whose commit carried a checkpoint of the log, and the note says those
+//! apart.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rosetta_adapter_claude_code::ClaudeCodeAdapter;
 use rosetta_bench_corpus::claude_code::append_assistant_line;
@@ -44,10 +49,12 @@ pub struct Account {
     pub syncs: u64,
     pub commit_ms: f64,
     pub poll_ms: f64,
+    /// The projection file itself was written: a checkpoint of its log.
+    pub checkpointed: bool,
 }
 
 impl Account {
-    fn of(delta: &InstrumentSnapshot, wall: Duration, hints: u64) -> Self {
+    fn of(delta: &InstrumentSnapshot, wall: Duration, hints: u64, checkpointed: bool) -> Self {
         let ms = |metric| delta.get(metric) as f64 / 1e6;
         Self {
             wall_ms: wall.as_secs_f64() * 1_000.0,
@@ -59,6 +66,7 @@ impl Account {
             syncs: delta.get(Metric::LedgerSyncs),
             commit_ms: ms(Metric::SqliteCommitNanos),
             poll_ms: ms(Metric::LivePollNanos),
+            checkpointed,
         }
     }
 
@@ -130,6 +138,7 @@ pub fn appends(
         let started = Instant::now();
         let before = instrument.snapshot();
         let events_before = runner.report().events;
+        let file_before = written_at(&home.db);
         append_assistant_line(aim.path, &token).map_err(|error| error.to_string())?;
         let wrote = Instant::now();
         loop {
@@ -148,10 +157,12 @@ pub fn appends(
         }
         let wall = wrote.elapsed();
         let delta = instrument.snapshot().delta_since(&before);
+        let checkpointed = written_at(&home.db) != file_before;
         accounts.push(Account::of(
             &delta,
             wall,
             runner.report().events - events_before,
+            checkpointed,
         ));
         if let Some(rest) = Duration::from_millis(50).checked_sub(started.elapsed()) {
             std::thread::sleep(rest);
@@ -159,6 +170,12 @@ pub fn appends(
     }
     note(leg, &accounts, aims);
     Ok(accounts)
+}
+
+/// When, and to what length, the projection file was last written.
+fn written_at(db: &Path) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(db).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 
 /// The session's newest rows hold `token`.
@@ -210,6 +227,32 @@ fn note(leg: &str, accounts: &[Account], aims: &[Aim<'_>]) {
         "# {leg}:   the rest (the watcher's delay, the runner's other passes, the tick) {} ms",
         spread(Account::rest_ms)
     );
+    let (checkpointed, plain): (Vec<&Account>, Vec<&Account>) =
+        accounts.iter().partition(|account| account.checkpointed);
+    let commits = |group: &[&Account]| {
+        let values: Vec<f64> = group.iter().map(|account| account.commit_ms).collect();
+        if values.is_empty() {
+            "none".to_owned()
+        } else {
+            format!(
+                "commit p50 {:.1}, max {:.1} ms, committed max {:.1} ms",
+                nearest_rank(&values, 50),
+                nearest_rank(&values, 100),
+                group
+                    .iter()
+                    .map(|account| account.wall_ms)
+                    .fold(0.0, f64::max)
+            )
+        }
+    };
+    eprintln!(
+        "# {leg}:   {} append(s) wrote the projection file, a checkpoint of its log inside the \
+         commit: {}; the other {}: {}",
+        checkpointed.len(),
+        commits(&checkpointed),
+        plain.len(),
+        commits(&plain)
+    );
     let limit = APPEND_READABLE_P99.limit_ms as f64;
     let slow: Vec<String> = accounts
         .iter()
@@ -219,7 +262,7 @@ fn note(leg: &str, accounts: &[Account], aims: &[Aim<'_>]) {
             let aim = &aims[n % aims.len()];
             format!(
                 "#{n} {:.1} ms ({} {}): hint {:.1} ms over {} hint(s) nominating {}, stream {:.1} ms of which \
-                 sync {:.1} ms ({} sync(s)) and commit {:.1} ms, poll {:.1} ms, rest {:.1} ms",
+                 sync {:.1} ms ({} sync(s)) and commit {:.1} ms{}, poll {:.1} ms, rest {:.1} ms",
                 a.wall_ms,
                 aim.role,
                 &aim.native[..aim.native.len().min(8)],
@@ -230,6 +273,11 @@ fn note(leg: &str, accounts: &[Account], aims: &[Aim<'_>]) {
                 a.sync_ms,
                 a.syncs,
                 a.commit_ms,
+                if a.checkpointed {
+                    " (a checkpoint)"
+                } else {
+                    ""
+                },
                 a.poll_ms,
                 a.rest_ms()
             )
