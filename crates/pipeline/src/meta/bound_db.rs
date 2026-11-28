@@ -23,6 +23,11 @@
 //! - and the descendants of those, found down the parent column, never a
 //!   session under a left-out folder nor anything below it.
 //!
+//! A chosen session's own row gives its working folder, so a named session
+//! whose recorded folder the source leaves out is left out by it, whether or
+//! not projects are taken in: it is never opened, and it is counted as left
+//! out ([`DbSelection::left_out`]), never as not found.
+//!
 //! A database of a session's own ([`AgentAdapter::database_owner`]) is read
 //! whole, in place, only when its session is one of those, or a named one no
 //! shared database holds once every shared database has answered; and it
@@ -71,6 +76,9 @@ pub(crate) struct DbSelection {
     pub confirmed: BTreeSet<String>,
     /// Named ids no database holds.
     pub not_found: BTreeSet<String>,
+    /// Named ids a database holds and closed because their recorded folder
+    /// is one the source leaves out. None of them is opened.
+    pub left_out: BTreeSet<String>,
     /// Projects were taken in and the pass could not find every session of
     /// this runtime by folder through a database: no shared database is
     /// there, or one records no working folder, is gone, or stayed busy past
@@ -164,6 +172,7 @@ fn expand_bounded(
         by_folder += usize::from(found.by_folder);
         held.extend(found.held);
         closed.extend(found.closed);
+        selection.left_out.extend(found.left_out);
         selection.sessions.extend(found.open);
     }
 
@@ -286,6 +295,8 @@ struct Found {
     /// Of those, the ones under a root that is not taken in, or under a
     /// folder the source leaves out.
     closed: BTreeSet<String>,
+    /// Of `closed`, the ones whose own recorded folder is left out.
+    left_out: BTreeSet<String>,
     /// The sessions this database opens.
     open: BTreeSet<String>,
     /// Projects were taken in, and its folder statement was read.
@@ -499,6 +510,15 @@ fn found_in(
             let Some(native) = skim.session_id else {
                 continue;
             };
+            // Its own row gives its folder: one the source leaves out is
+            // left out whatever projects are taken in.
+            if skim
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| take_in.excluded_projects.excludes(cwd))
+            {
+                left_out.insert(native.clone());
+            }
             // Where the row gives no root (an orphan, a cycle), its parent
             // stands for it: a session that names a parent is never taken
             // for a root.
@@ -525,6 +545,9 @@ fn found_in(
             found.open.insert(native.clone());
         } else if named {
             found.closed.insert(native.clone());
+            if left_out.contains(native) {
+                found.left_out.insert(native.clone());
+            }
         }
     }
     // Down the parent column, a generation at a time.

@@ -68,8 +68,8 @@ pub(super) struct Pick {
     /// Projects were taken in and could not be applied by name: nothing was
     /// picked by project.
     pub project_clause_skipped: bool,
-    /// Session ids of the sessions whose folder, by its name, the source
-    /// leaves out. Nothing of them was picked.
+    /// Session ids of the sessions whose folder, by its name or by a
+    /// database's row, the source leaves out. Nothing of them was picked.
     pub left_out: BTreeSet<String>,
     /// The named ids that picked no path and that no database confirmed.
     pub not_found: BTreeSet<String>,
@@ -89,7 +89,8 @@ pub(crate) struct PickNames {
     /// A session, and the session whose tree holds its paths, as a name said
     /// it. `None` where two names disagree: such a link leads nowhere.
     roots: BTreeMap<String, Option<String>>,
-    /// Native ids whose folder, by its name, the source leaves out.
+    /// Native ids whose folder, by its name or by a database's row, the
+    /// source leaves out.
     left_out: BTreeSet<String>,
     /// The folders by name, where the project clause was applied by name.
     folders: Option<Folders>,
@@ -303,6 +304,7 @@ pub(super) fn pick(
 
     let mut names = PickNames {
         ids: take_in.sessions.union(&db.sessions).cloned().collect(),
+        left_out: db.left_out.clone(),
         db,
         ..PickNames::default()
     };
