@@ -265,7 +265,7 @@ fn holds_a_session(db: &Path) -> Result<bool, String> {
 /// holds listed and published (its row there is past pending): each has
 /// moved, and the ledger's copy of it here is not read again. A session the
 /// other store holds only as pending is no copy yet, and stays.
-fn given_up(
+pub(crate) fn given_up(
     db: &Path,
     record: &Record,
     name: &str,

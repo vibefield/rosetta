@@ -3,8 +3,6 @@
 //! store takes is not selected again by a later one.
 //! It decides what a reload copies, never which store is read.
 
-use std::collections::BTreeMap;
-
 use rosetta_pipeline::Selections;
 use rosetta_server::StoreSelection;
 
@@ -21,15 +19,6 @@ impl RecordSelection {
         Self {
             selections: record.selections(store),
         }
-    }
-
-    /// Every store's selection, by store name.
-    pub(crate) fn all(record: &Record) -> BTreeMap<String, Self> {
-        record
-            .stores
-            .iter()
-            .map(|store| (store.name.clone(), Self::of(record, &store.name)))
-            .collect()
     }
 }
 
@@ -61,8 +50,10 @@ mod tests {
         )
         .unwrap();
         let runtime = record.stores[0].sources[0].runtime_id.clone();
-        let all = RecordSelection::all(&record);
-        let (alpha, beta) = (&all["alpha"], &all["beta"]);
+        let (alpha, beta) = (
+            RecordSelection::of(&record, "alpha"),
+            RecordSelection::of(&record, "beta"),
+        );
         assert!(alpha.selects(&runtime, "one", Some("/w/app")));
         assert!(!alpha.selects(&runtime, "two", Some("/w/app")));
         assert!(

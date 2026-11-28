@@ -265,15 +265,18 @@ fn a_store_answers_the_top_level_sessions_it_owns_by_session_id_in_pages() {
 }
 
 #[test]
-fn reload_and_delete_answer_unavailable_until_they_are_built() {
+fn reload_and_delete_refuse_while_the_record_cannot_be_read() {
+    // The record's path (`/r/record.json`) holds no file: a reload refuses it
+    // (400) and a delete cannot prove the record no longer names the store
+    // (409). Neither changes anything.
     let home = tempfile::TempDir::new().unwrap();
     let stores = Stores::new(&home.path().join("index.db"), two_stores(), hub());
     assert!(matches!(
         stores.reload(Duration::from_secs(2)),
-        Err(ControlError::ShuttingDown)
+        Err(ControlError::Invalid(_))
     ));
     assert!(matches!(
         stores.delete("alpha"),
-        Err(ControlError::ShuttingDown)
+        Err(ControlError::Conflict(_))
     ));
 }

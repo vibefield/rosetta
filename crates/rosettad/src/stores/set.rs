@@ -75,6 +75,10 @@ struct Entry {
     running: Option<Running>,
     /// Whether an engine was started for the store and has not ended yet.
     engine: bool,
+    /// Whether the controller stopped that engine (a delete, or a reload that
+    /// starts it again or retires it): its end is no failure and does not end
+    /// the daemon.
+    bidden: bool,
 }
 
 impl Entry {
@@ -84,8 +88,17 @@ impl Entry {
             served: None,
             running: None,
             engine: false,
+            bidden: false,
         }
     }
+}
+
+/// A reload's ask of the daemon: start `store`'s engine (its store is new, or
+/// its selection changed) under `record`; the answer says whether it started.
+pub(crate) struct StartRequest {
+    pub(crate) store: StoreSpec,
+    pub(crate) record: Arc<Record>,
+    pub(crate) reply: std::sync::mpsc::Sender<Result<(), String>>,
 }
 
 /// How the daemon stops one store's engine: its stop flag, and cold
@@ -142,15 +155,20 @@ impl Reading {
 pub(crate) struct Stores {
     /// `<db>.stores`.
     root: PathBuf,
+    /// `--db`.
+    db: PathBuf,
     /// The home the record's roots resolve against, for a record read again.
     home: PathBuf,
     record: Mutex<Record>,
     hub: Arc<Hub>,
     entries: Mutex<BTreeMap<String, Entry>>,
-    /// Signalled whenever an engine ends.
+    /// Signalled whenever an engine ends, joins or hands its stop flags.
     ended: Condvar,
     /// The served set the transport routes through, once it binds.
     set: Mutex<Option<Arc<StoreSet>>>,
+    /// Where a reload asks the daemon to start an engine; `None` once the
+    /// daemon stops taking them.
+    starts: Mutex<Option<std::sync::mpsc::Sender<StartRequest>>>,
     /// Held by a reload and a delete for as long as they change the set.
     enrollment: Mutex<()>,
     /// A daemon of one store: what its engine reads, which its one row lists
@@ -189,12 +207,14 @@ impl Stores {
             .collect();
         Self {
             root: stores_root(db),
+            db: db.to_path_buf(),
             home: PathBuf::new(),
             record: Mutex::new(record),
             hub,
             entries: Mutex::new(entries),
             ended: Condvar::new(),
             set: Mutex::new(None),
+            starts: Mutex::new(None),
             enrollment: Mutex::new(()),
             reading: None,
         }
@@ -209,6 +229,11 @@ impl Stores {
     /// `<db>.stores`.
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The `--db` path the stores live under.
+    pub(crate) fn root_db(&self) -> PathBuf {
+        self.db.clone()
     }
 
     /// The record as it reads on disk now, at the path the daemon started
@@ -227,6 +252,83 @@ impl Stores {
         lock(&self.set).clone()
     }
 
+    /// Where the daemon takes start requests.
+    pub(crate) fn take_starts(&self, starts: std::sync::mpsc::Sender<StartRequest>) {
+        *lock(&self.starts) = Some(starts);
+    }
+
+    /// The daemon takes no more start requests.
+    pub(crate) fn close_starts(&self) {
+        *lock(&self.starts) = None;
+    }
+
+    /// Ask the daemon to start `store`'s engine under `record`, and wait for
+    /// its answer.
+    pub(crate) fn start_engine(&self, store: StoreSpec, record: Arc<Record>) -> Result<(), String> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        let sent = lock(&self.starts).as_ref().is_some_and(|starts| {
+            starts
+                .send(StartRequest {
+                    store,
+                    record,
+                    reply,
+                })
+                .is_ok()
+        });
+        if !sent {
+            return Err("the daemon is stopping".to_string());
+        }
+        answer
+            .recv()
+            .unwrap_or_else(|_| Err("the daemon is stopping".to_string()))
+    }
+
+    /// Wait, at most until `deadline`, for `name`'s engine to join the served
+    /// set (it handed its parts and the daemon serves them). `false` when it
+    /// ended first or the deadline came.
+    pub(crate) fn wait_joined(&self, name: &str, deadline: Instant) -> bool {
+        let mut entries = lock(&self.entries);
+        loop {
+            match entries.get(name) {
+                Some(entry)
+                    if entry.engine && entry.life == Life::Serving && entry.running.is_some() =>
+                {
+                    return true;
+                }
+                Some(entry) if entry.engine => {}
+                _ => return false,
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let slice = (deadline - now).min(Duration::from_millis(50));
+            entries = self
+                .ended
+                .wait_timeout(entries, slice)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The record the daemon runs from now on.
+    pub(crate) fn replace_record(&self, record: Record) {
+        *lock(&self.record) = record;
+    }
+
+    /// Every store the daemon serves, in the hub's order: the record's
+    /// stores, then the folders it neither names nor deletes.
+    pub(crate) fn served_order(&self) -> Vec<String> {
+        let record = lock(&self.record);
+        let mut names: Vec<String> = record
+            .stores
+            .iter()
+            .map(|store| store.name.clone())
+            .collect();
+        names.extend(Self::retired(&self.root, &record));
+        names
+    }
+
     /// An engine was started for `name`.
     pub(crate) fn engine_started(&self, name: &str) {
         let mut entries = lock(&self.entries);
@@ -235,6 +337,7 @@ impl Stores {
             .or_insert_with(|| Entry::new(Life::Starting));
         entry.engine = true;
         entry.running = None;
+        entry.bidden = false;
     }
 
     /// How to stop `name`'s engine, as the daemon learnt it. A store being
@@ -248,6 +351,8 @@ impl Stores {
             running.raise();
         }
         entry.running = Some(running);
+        drop(entries);
+        self.ended.notify_all();
     }
 
     /// `name`'s engine ended.
@@ -257,6 +362,13 @@ impl Stores {
             entry.running = None;
         }
         self.ended.notify_all();
+    }
+
+    /// Whether the controller stopped `name`'s engine, or is deleting it.
+    pub(crate) fn bidden(&self, name: &str) -> bool {
+        lock(&self.entries)
+            .get(name)
+            .is_some_and(|entry| entry.bidden || entry.life == Life::Deleting)
     }
 
     /// Whether `name` is being deleted, so its engine must not join.
@@ -272,6 +384,9 @@ impl Stores {
     pub(crate) fn stop_engine(&self, name: &str, wait: Duration) -> Result<(), String> {
         let deadline = Instant::now() + wait;
         let mut entries = lock(&self.entries);
+        if let Some(entry) = entries.get_mut(name).filter(|entry| entry.engine) {
+            entry.bidden = true;
+        }
         loop {
             let Some(entry) = entries.get(name).filter(|entry| entry.engine) else {
                 return Ok(());
@@ -359,6 +474,8 @@ impl Stores {
             entry.life = Life::Serving;
         }
         entry.served = Some(served);
+        drop(entries);
+        self.ended.notify_all();
     }
 
     /// Store folders under `<db>.stores` whose names begin with no dot, in

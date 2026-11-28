@@ -42,7 +42,8 @@ use crate::engine::now_ms;
 use crate::enroll::Enrollment;
 use crate::stores::engine::{self, EngineParts, EngineSpec, Transport};
 use crate::stores::paths::{StorePaths, stores_root};
-use crate::stores::set::{Life, Running, Served, Stores};
+use crate::stores::set::{Life, Running, Served, StartRequest, Stores};
+use crate::stores::spec::StoreSpec;
 use crate::stores::{Record, delete, split};
 
 use super::turn::Turns;
@@ -78,8 +79,8 @@ enum Word {
     Ended(String, Result<(), String>),
 }
 
-/// An engine a delete stopped may end with an error (a start it was refused):
-/// that is the delete's doing, not a failure of the store.
+/// An engine the controller stopped may end with an error (a start it was
+/// refused): that is the controller's doing, not a failure of the store.
 trait FilterDeleted {
     fn filter_deleted(self, deleted: bool) -> Result<(), String>;
 }
@@ -191,65 +192,78 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
     let turns = Arc::new(Turns::default());
     let opts = Enrollment::ingest_options(None);
     let (daemon_tx, words) = mpsc::channel();
+    let (starts_tx, starts) = mpsc::channel::<StartRequest>();
+    stores.take_starts(starts_tx);
     std::thread::scope(|scope| -> Result<(), String> {
-        let mut threads = Vec::new();
-        for store in &record.stores {
+        let threads = Mutex::new(Vec::new());
+        // One way an engine starts, before the bind and after it (a reload's
+        // new or changed store). An engine started after the bind warms
+        // nothing itself: the daemon rewarms its store when it joins.
+        let start = |store: StoreSpec, record: Arc<Record>, late: bool| -> Result<(), String> {
             let name = store.name.clone();
             let paths = StorePaths::of(&db, &name);
             if let Some(folder) = &paths.folder {
                 std::fs::create_dir_all(folder)
                     .map_err(|error| format!("creating {}: {error}", folder.display()))?;
             }
-            let spec = EngineSpec {
-                name: &store.name,
-                flags: &flags,
-                db: paths.db,
-                adapters: crate::stores::sources::Census::Sources(&store.sources).adapters(),
-                enrollment: None,
-                opts: rosetta_pipeline::IngestOptions {
-                    selections: Some(Arc::new(record.selections(&name))),
-                    ..opts.clone()
-                },
-                live: live.clone(),
-                instrument: Arc::new(Instrument::new()),
-                slice_budget,
-                started,
-                sources: Some(store.sources.clone()),
-                turns: Some(turns.clone()),
-                memory: false,
-            };
-            let hub = hub.clone();
-            let mut transport = StoreTransport {
-                name: name.clone(),
-                daemon: daemon_tx.clone(),
-            };
-            let ended = daemon_tx.clone();
-            let rebuild = crate::stores::rebuild::needed(&spec.db)?;
+            let rebuild = crate::stores::rebuild::needed(&paths.db)?;
             stores.engine_started(&name);
-            let (record, db, turns) = (&record, &db, turns.clone());
+            let (hub, turns, ended) = (hub.clone(), turns.clone(), daemon_tx.clone());
+            let (flags, db, live, opts) = (&flags, &db, live.clone(), opts.clone());
+            let label = name.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("rosettad-store-{name}"))
                 .spawn_scoped(scope, move || {
+                    let spec = EngineSpec {
+                        name: &store.name,
+                        flags,
+                        db: paths.db,
+                        adapters: crate::stores::sources::Census::Sources(&store.sources)
+                            .adapters(),
+                        enrollment: None,
+                        opts: rosetta_pipeline::IngestOptions {
+                            selections: Some(Arc::new(record.selections(&name))),
+                            ..opts
+                        },
+                        live,
+                        instrument: Arc::new(Instrument::new()),
+                        slice_budget,
+                        started,
+                        sources: Some(store.sources.clone()),
+                        turns: Some(turns.clone()),
+                        memory: false,
+                    };
+                    let mut transport = StoreTransport {
+                        name: name.clone(),
+                        daemon: ended.clone(),
+                    };
                     // A panic ends this store's engine as an error does, so
                     // the daemon never waits for a word that will not come.
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _late = if rebuild {
-                            if !rebuild_alone(db, record, &name, &turns, &ended)? {
+                            if !rebuild_alone(db, &record, &name, &turns, &ended)? {
                                 return Ok(());
                             }
                             Some(super::named::join_late())
                         } else {
-                            None
+                            late.then(super::named::join_late)
                         };
                         engine::run(spec, &hub, &mut transport)
                     }))
                     .unwrap_or_else(|_| Err("its engine panicked".to_string()));
                     let _ = ended.send(Word::Ended(name, outcome));
                 })
-                .map_err(|error| format!("starting store {:?}: {error}", store.name))?;
-            threads.push(thread);
+                .map_err(|error| format!("starting store {label:?}: {error}"))?;
+            threads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(thread);
+            Ok(())
+        };
+        let first = Arc::new(record.clone());
+        for store in &record.stores {
+            start(store.clone(), first.clone(), false)?;
         }
-        drop(daemon_tx);
         let result = run_transport(
             &flags,
             &db,
@@ -261,10 +275,13 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
             export_root,
             &record,
             &words,
+            &starts,
+            &start,
             record.stores.len(),
         );
+        stores.close_starts();
         // Every engine ends before the transport and the lock go.
-        for thread in threads.drain(..) {
+        for thread in threads.into_inner().unwrap_or_else(PoisonError::into_inner) {
             let _ = thread.join();
         }
         result
@@ -344,7 +361,6 @@ fn join(
     stores: &Stores,
     set: &StoreSet,
     hub: &Hub,
-    order: &[String],
     stop: &StopFlags,
     stopping: &AtomicBool,
 ) -> Result<(), String> {
@@ -364,15 +380,26 @@ fn join(
     );
     let (served_now, handle) = served(&store.name, &store.parts);
     stores.serve(&store.name, served_now);
+    let order = stores.served_order();
+    let added = set.get(&store.name).is_none();
+    // An add puts the handle in the set first, so a handle exists before its
+    // partition can own a session; then the hub, then the set's order.
     set.insert(Arc::new(handle));
-    set.set_order(order);
-    let conn = rusqlite::Connection::open_with_flags(
-        &store.parts.db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|error| format!("opening store {:?}: {error}", store.name))?;
-    hub.rewarm_store(&store.name, &conn)
-        .map_err(|error| format!("reading store {:?}: {error}", store.name))?;
+    if added {
+        hub.set_stores(order.clone());
+    }
+    set.set_order(&order);
+    // A fresh build has no projection on disk yet: its partition fills as
+    // its metadata commits. A store with one is loaded and published now.
+    if store.parts.db.is_file() {
+        let conn = rusqlite::Connection::open_with_flags(
+            &store.parts.db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| format!("opening store {:?}: {error}", store.name))?;
+        hub.rewarm_store(&store.name, &conn)
+            .map_err(|error| format!("reading store {:?}: {error}", store.name))?;
+    }
     stop.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push((store.parts.stop.clone(), store.parts.cancel.clone()));
@@ -435,9 +462,10 @@ fn run_transport(
     export_root: Option<ExportRoot>,
     record: &Record,
     words: &mpsc::Receiver<Word>,
+    starts: &mpsc::Receiver<StartRequest>,
+    start: &dyn Fn(StoreSpec, Arc<Record>, bool) -> Result<(), String>,
     engines: usize,
 ) -> Result<(), String> {
-    let retired_names: Vec<String> = retired.iter().map(|handle| handle.name.clone()).collect();
     // The barrier: every engine hands its parts, ends, or rebuilds (then it
     // joins once the daemon serves).
     // A rebuilt store that hands its parts before the bind still joins after
@@ -597,12 +625,6 @@ fn run_transport(
     let control: Arc<dyn rosetta_server::StoreControl> = stores.clone();
     let set = Arc::new(StoreSet::new(handles));
     stores.attach_set(set.clone());
-    let mut order: Vec<String> = record
-        .stores
-        .iter()
-        .map(|store| store.name.clone())
-        .collect();
-    order.extend(retired_names);
     let mut state = AppState::with_stores(
         hub.clone(),
         set.clone(),
@@ -638,7 +660,7 @@ fn run_transport(
     let mut engines_left = engines - ended;
     for store in late {
         let name = store.name.clone();
-        if let Err(error) = join(store, stores, &set, hub, &order, &stop_flags, &stopping) {
+        if let Err(error) = join(store, stores, &set, hub, &stop_flags, &stopping) {
             eprintln!("store {name:?}: {error}");
             stores.set_life(&name, Life::Failed(error.clone()));
         }
@@ -661,18 +683,27 @@ fn run_transport(
         !(stopping.load(Ordering::SeqCst) || flags.ticks.is_some() || ended_by_itself)
     };
     loop {
+        // A reload's new or changed store: its engine starts here, on the
+        // daemon's own scope, and joins once it hands its parts.
+        while let Ok(request) = starts.try_recv() {
+            let outcome = start(request.store, request.record, true);
+            if outcome.is_ok() {
+                engines_left += 1;
+            }
+            let _ = request.reply.send(outcome);
+        }
         if engines_left == 0 && !serves_on(ended_by_itself) {
             break;
         }
         match words.recv_timeout(STOP_POLL) {
             Ok(Word::Ended(name, outcome)) => {
                 engines_left -= 1;
-                // Read before the end is told: the delete waits for it, then
-                // forgets the store.
-                let deleted = stores.is_deleting(&name);
-                ended_by_itself = !deleted;
+                // Read before the end is told: the controller waits for it,
+                // then deletes the store or starts it again.
+                let bidden = stores.bidden(&name);
+                ended_by_itself = !bidden;
                 stores.engine_ended(&name);
-                if let Err(error) = outcome.filter_deleted(deleted) {
+                if let Err(error) = outcome.filter_deleted(bidden) {
                     eprintln!("store {name:?}: {error}");
                     stores.set_life(&name, Life::Failed(error.clone()));
                     failure.get_or_insert(error);
@@ -680,7 +711,7 @@ fn run_transport(
             }
             Ok(Word::Ready(late)) => {
                 let name = late.name.clone();
-                if let Err(error) = join(*late, stores, &set, hub, &order, &stop_flags, &stopping) {
+                if let Err(error) = join(*late, stores, &set, hub, &stop_flags, &stopping) {
                     eprintln!("store {name:?}: {error}");
                     stores.set_life(&name, Life::Failed(error.clone()));
                     failure.get_or_insert(error);

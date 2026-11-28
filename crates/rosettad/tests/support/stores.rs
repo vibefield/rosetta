@@ -115,6 +115,11 @@ impl Home {
         std::fs::write(&self.record, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
     }
 
+    /// Write the record file as `text`, whatever it holds.
+    pub fn write_record_text(&self, text: &str) {
+        std::fs::write(&self.record, text).unwrap();
+    }
+
     /// `<db>.stores`, where every store's folder lives.
     pub fn stores_root(&self) -> PathBuf {
         PathBuf::from(format!("{}.stores", self.db.display()))
