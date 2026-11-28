@@ -1,8 +1,9 @@
 //! A turn's end, and the server an MCP call went to, from what Claude Code
 //! already writes.
 //!
-//! Claude Code writes no record that says "this turn ended". Three records say
-//! it between them, and each becomes one `system` row, [`Notice::TurnEnded`],
+//! Claude Code writes no record that says how a turn ended (its
+//! `turn_duration` record carries only a duration). Three records say it
+//! between them, and each becomes one `system` row, [`Notice::TurnEnded`],
 //! placed after the rows of the turn it ends:
 //!
 //! * An assistant record whose `stop_reason` is terminal (`end_turn`,
