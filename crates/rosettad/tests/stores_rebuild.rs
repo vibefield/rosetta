@@ -9,7 +9,10 @@ mod support;
 use std::path::Path;
 
 use serde_json::json;
-use support::stores::{BASIC_SESSION, Home, TOOL_SESSION, projection_native_sessions, succeeded};
+use support::stores::{
+    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, projection_native_sessions,
+    store_members, succeeded, transcript,
+};
 
 fn every_store_live(stores: &serde_json::Value) -> bool {
     stores["stores"]
@@ -437,4 +440,60 @@ fn a_session_the_other_store_holds_only_pending_is_not_given_up() {
     let stdout = succeeded(&rebuild_store(&home, "alpha"));
     assert!(stdout.contains("1 sessions; 1 given up"), "{stdout}");
     assert_eq!(projection_native_sessions(&alpha_db), [TOOL_SESSION]);
+}
+
+/// A store's rebuild leaves no member nothing names: neither one of a kind
+/// the rows never named (a stray PDF, a video, a page) nor the picture and
+/// the long text of a session the rebuild gave up to an earlier store. That
+/// store holds its own copy of both.
+#[test]
+fn a_store_rebuilt_alone_keeps_no_member_nothing_names() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    append_picture_and_long_text(&transcript(&root, TOOL_SESSION));
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let moving = store_members(&home.store("alpha"));
+    assert!(
+        moving.iter().any(|name| name.ends_with(".png"))
+            && moving.iter().any(|name| name.ends_with(".txt")),
+        "the session's members: {moving:?}"
+    );
+    let assets = home.store("alpha").join("store.db.assets");
+    let strays: Vec<String> = ["pdf", "mp4", "html", "json", "txt"]
+        .iter()
+        .enumerate()
+        .map(|(at, extension)| format!("{}.{extension}", at.to_string().repeat(64)))
+        .collect();
+    for name in &strays {
+        std::fs::write(assets.join(name), b"left behind").unwrap();
+    }
+
+    // beta, first in the record, now takes the session with the members.
+    home.write_record(json!([
+        { "name": "beta", "sources": [
+            { "kind": "claude-code", "root": root, "include": { "sessions": [TOOL_SESSION] } },
+        ] },
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(store_members(&home.store("beta")), moving);
+
+    let output = rebuild_store(&home, "alpha");
+    let stdout = succeeded(&output);
+    assert!(stdout.contains("1 given up"), "{stdout}");
+    let left = store_members(&home.store("alpha"));
+    for name in moving.iter().chain(&strays) {
+        assert!(
+            !left.contains(name),
+            "{name} is left in the rebuilt store: {left:?}"
+        );
+    }
+    assert_eq!(
+        projection_native_sessions(&home.store("alpha").join("store.db")),
+        [BASIC_SESSION]
+    );
+    assert_eq!(store_members(&home.store("beta")), moving);
 }

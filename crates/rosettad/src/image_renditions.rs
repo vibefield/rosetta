@@ -66,12 +66,13 @@ pub(crate) fn start_after_catch_up(
     }
 }
 
-/// Reclaim image members and rendition caches no row names, right after a
-/// fresh RAM projection is installed and before any live runner writes. A
-/// failure leaves everything for the next cleanup, as after a rebuild.
+/// Reclaim members of every kind and rendition caches no row names, right
+/// after a fresh RAM projection is installed and before any live runner
+/// writes. A failure leaves everything for the next cleanup, as after a
+/// rebuild.
 pub(crate) fn prune_after_publication(conn: &Connection, db: &Path) {
-    if let Err(error) = rosetta_store::assets::prune_unreferenced_images(conn, db) {
-        eprintln!("image cache cleanup deferred: {error}");
+    if let Err(error) = rosetta_store::assets::prune_unreferenced_members(conn, db) {
+        eprintln!("member cleanup deferred: {error}");
     }
 }
 

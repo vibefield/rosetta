@@ -393,3 +393,53 @@ pub fn succeeded(output: &Output) -> String {
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
+
+/// The member files directly under a store's media folder: a digest and one
+/// extension (rendition caches and tempfiles are not members).
+pub fn store_members(store: &Path) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(store.join("store.db.assets")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            name.split_once('.').is_some_and(|(digest, extension)| {
+                digest.len() == 64
+                    && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && !extension.contains('.')
+            })
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// One more user turn of the `tool-use` session: a text past the inline
+/// limit (a text member) and an inline picture (an image member).
+pub fn append_picture_and_long_text(transcript: &Path) {
+    let mut lines = std::fs::read_to_string(transcript).unwrap();
+    lines.push_str(
+        &serde_json::json!({
+            "type": "user",
+            "parentUuid": "85acd8c4-dd52-415f-b562-fc3de3418ed7",
+            "isSidechain": false,
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": "a long note about the move. ".repeat(1500)},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="}},
+            ]},
+            "uuid": "33333333-3333-3333-3333-333333333333",
+            "timestamp": "2026-08-25T02:35:20.000Z",
+            "sessionId": TOOL_SESSION,
+            "version": "2.1.241",
+            "cwd": "/private/tmp/rosetta-farm/tool-use/project",
+            "gitBranch": "HEAD",
+            "userType": "external",
+        })
+        .to_string(),
+    );
+    lines.push('\n');
+    std::fs::write(transcript, lines).unwrap();
+}

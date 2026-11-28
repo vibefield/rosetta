@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use support::stores::{
-    BASIC_SESSION, Home, TOOL_SESSION, projection_native_sessions, request, succeeded, transcript,
+    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, projection_native_sessions,
+    request, store_members, succeeded, transcript,
 };
 
 const RELOAD: &str = "/api/enrollment/reload?wait_ms=2000";
@@ -686,5 +687,81 @@ fn a_moved_session_is_counted_once_in_its_projects_heatmap_and_usage() {
     assert_eq!(store_natives(&daemon, "beta"), [TOOL_SESSION]);
     assert_eq!(daemon.get(&heatmap), heatmap_before, "the heatmap moved");
     assert_eq!(daemon.get(&usage), usage_before, "the usage moved");
+    drop(daemon);
+}
+
+/// The status `GET path` answers, whatever its body (a member's is no JSON).
+fn status_of(origin: &str, path: &str) -> u16 {
+    use std::io::{Read, Write};
+    let address = origin.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(support::stores::CEILING))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    String::from_utf8_lossy(&response)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("GET {path}: no status"))
+}
+
+/// A session that moves leaves no member behind in the store that lost it:
+/// once the purge has run, its picture and its long text are swept from that
+/// store's folder, and the store that holds the session now serves them by
+/// address. What the store that stays holds of its own is kept.
+#[test]
+fn a_session_that_moves_leaves_no_member_in_the_store_that_lost_it() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    append_picture_and_long_text(&transcript(&root, TOOL_SESSION));
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION, TOOL_SESSION])] },
+        { "name": "beta", "sources": [taking(&root, &[])] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both live", |stores| {
+        live(stores, &["alpha", "beta"])
+    });
+    let moving = store_members(&home.store("alpha"));
+    assert!(
+        moving.iter().any(|name| name.ends_with(".png"))
+            && moving.iter().any(|name| name.ends_with(".txt")),
+        "the moving session's members: {moving:?}"
+    );
+    assert!(store_members(&home.store("beta")).is_empty());
+
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] },
+        { "name": "beta", "sources": [taking(&root, &[TOOL_SESSION])] },
+    ]));
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["removed_sessions"], 1, "{answer}");
+    let left = store_members(&home.store("alpha"));
+    assert!(
+        moving.iter().all(|name| !left.contains(name)),
+        "the store that lost the session keeps {left:?}"
+    );
+    assert_eq!(store_members(&home.store("beta")), moving);
+    for name in &moving {
+        let status = status_of(&daemon.origin, &format!("/api/assets/{name}"));
+        assert_eq!(
+            status, 200,
+            "{name} is not served from the store that holds it"
+        );
+    }
+    let listed = daemon.get("/api/sessions");
+    assert_eq!(
+        natives(&listed),
+        sorted(vec![BASIC_SESSION, TOOL_SESSION]),
+        "{listed}"
+    );
     drop(daemon);
 }

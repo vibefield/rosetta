@@ -21,7 +21,9 @@
 //!    and the store last in the hub's order meanwhile (so the moved session is
 //!    answered from the store that holds it now, across the purge's commit),
 //!    and the hub learns it from the purge's own effects before the store's
-//!    engine starts again. Nothing is purged without a move: a session no store
+//!    engine starts again; the members nothing in that store names any more
+//!    are swept from its folder meanwhile, so none of the session's is served
+//!    from it. Nothing is purged without a move: a session no store
 //!    takes stays where it is, and one whose file is gone cannot be copied, so
 //!    it never moves;
 //! 5. a store the record no longer names is deleted when the record names it
@@ -412,6 +414,15 @@ fn purge(stores: &Stores, name: &str, db: &Path, ids: &[String]) -> Result<u64, 
     {
         let _serving = crate::serve::named::serve_as(name);
         crate::engine::absorb_effects(&mut store, stores.hub())?;
+    }
+    // What only the purged sessions named leaves this store's folder now,
+    // while none of its writers runs: nothing of a session that moved out is
+    // left here to be served by address (the store that holds it now has its
+    // own copy). A failure leaves the members for the next sweep.
+    if !purged.sessions.is_empty()
+        && let Err(error) = rosetta_store::assets::prune_unreferenced_members(store.conn(), db)
+    {
+        eprintln!("store {name:?}: member cleanup deferred: {error}");
     }
     Ok(ids
         .iter()

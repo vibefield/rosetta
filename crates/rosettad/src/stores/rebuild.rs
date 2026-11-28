@@ -193,9 +193,18 @@ pub(crate) fn rebuild_locked(
     let mut store = Store::open(&paths.db)
         .map_err(|error| format!("opening rebuilt {}: {error:?}", paths.db.display()))?;
     rebuilt.given_up = given_up(db, record, name, store.conn())?;
-    store
+    let purged = store
         .purge_sessions(&rebuilt.given_up)
         .map_err(|error| format!("store {name:?}: purging what it gave up: {error}"))?;
+    // The publication swept what the rebuilt rows do not name; what only the
+    // sessions it gave up named goes now, under the same lock and before any
+    // engine opens the store. A failure leaves them for the next sweep.
+    if !purged.sessions.is_empty()
+        && let Err(error) =
+            rosetta_store::assets::prune_unreferenced_members(store.conn(), &paths.db)
+    {
+        eprintln!("store {name:?}: member cleanup deferred: {error}");
+    }
     rebuilt.sessions = store
         .conn()
         .query_row(
