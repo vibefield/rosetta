@@ -899,6 +899,84 @@ fn a_database_of_a_sessions_own_that_lists_another_is_refused_and_said() {
 }
 
 #[test]
+fn a_refused_database_of_a_sessions_own_is_refused_by_its_members_own_key() {
+    let world = World::new();
+    // The shared database opens `x`, so the databases' answer holds it.
+    drop(world.shared(&[("x", None, None, "/w/x", "x shared body")]));
+    world.owned("x", &["x", "z"], "x own body");
+    world.notes("x", "x notes");
+
+    let mut run = Run::new();
+    let (report, files) = run
+        .keeper(&world, &world.options(taking_in(&[], &["x"])))
+        .unwrap();
+
+    // Its own database is refused and said. Its row in the shared database
+    // and the folder that row confirmed are read all the same.
+    assert_eq!(report.files_mismatched, 1);
+    let rostered: BTreeSet<&str> = files
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert_eq!(
+        rostered,
+        BTreeSet::from(["agent.db#x", "notes/x/log.jsonl"])
+    );
+    assert_eq!(run.natives(), natives(&["x"]));
+    assert!(!run.ledger_text().contains("x own body"));
+
+    // The refused member is not one the pass considered, by the key it
+    // would be rostered by, though the pass keeps its database and opens
+    // its session. Every path the pass rostered is.
+    assert!(!report.considered(&Keeper, "own/x.db#x"));
+    for path in rostered {
+        assert!(report.considered(&Keeper, path), "{path}");
+    }
+}
+
+#[test]
+fn a_recheck_that_refuses_a_database_of_a_sessions_own_asks_for_a_full_admission() {
+    let world = World::new();
+    drop(world.shared(&[("x", None, None, "/w/x", "x shared body")]));
+    let x_own = world.owned("x", &["x"], "x own body");
+    let opts = world.options(taking_in(&[], &["x"]));
+
+    let mut run = Run::new();
+    let (mut report, files) = run.keeper(&world, &opts).unwrap();
+    let member = format!("{x_own}#x");
+    let candidate: Vec<SessionFile> = files
+        .iter()
+        .filter(|file| file.relative_path == member)
+        .cloned()
+        .collect();
+    assert_eq!(candidate.len(), 1, "{files:?}");
+    assert!(report.considered(&Keeper, &member));
+
+    // The database comes to list another session beside its own.
+    let conn = rusqlite::Connection::open(world.root.join(&x_own)).unwrap();
+    conn.execute("INSERT INTO meta VALUES ('z', '/w/own', 'own z')", [])
+        .unwrap();
+    drop(conn);
+
+    // The recheck reads it by its name and refuses it for what it holds:
+    // the rostered member is not read on, and a full admission is asked for.
+    let check = report
+        .admission_sources
+        .recheck(
+            &Keeper,
+            &world.runtime,
+            &world.root,
+            &mut run.store,
+            &candidate,
+            &opts,
+            &run.instrument,
+        )
+        .unwrap();
+    assert!(check.files.is_empty(), "{:?}", check.files);
+    assert!(check.requires_admission);
+}
+
+#[test]
 fn a_live_writer_never_waits_on_the_take_in_and_the_chosen_rows_are_read() {
     let world = World::new();
     let conn = world.shared(&[

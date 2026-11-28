@@ -217,9 +217,10 @@ pub(super) fn read_inventory(
 /// A pass that opens only chosen sessions (`output.take_in`) never copies
 /// the database: it reads it in place, a shared database by its bound
 /// session statement over the picked sessions it opens alone, a database of
-/// a session's own whole, refused when it lists another session than its
-/// name gives ([`super::bound_db::taken_in_rows`]). Every other pass copies
-/// it whole, as always.
+/// a session's own whole, refused, by its member's own key
+/// (`<db-path>#<owner>`), when it lists another session than its name gives
+/// ([`super::bound_db::taken_in_rows`]). Every other pass copies it whole,
+/// as always.
 #[allow(clippy::too_many_arguments)]
 fn admit_database(
     adapter: &dyn AgentAdapter,
@@ -273,14 +274,20 @@ fn admit_database(
                     return Ok(());
                 }
                 // Read by its name and refused for what it holds, as a
-                // transcript whose content names another session is.
+                // transcript whose content names another session is. It is
+                // refused by the key its member is rostered by, never by the
+                // database's own path: that key is what a later pass holds
+                // for it.
                 TakenIn::Refused(native) => {
                     report.files_skimmed += 1;
                     instrument.add(Metric::FilesSkimmed, 1);
-                    output.refused.push((
-                        db_relative.to_owned(),
-                        ids::session_id(&runtime.id, &native),
-                    ));
+                    let key = adapter.database_owner(&stream.id, db_relative).map_or_else(
+                        || db_relative.to_owned(),
+                        |owner| format!("{db_relative}#{owner}"),
+                    );
+                    output
+                        .refused
+                        .push((key, ids::session_id(&runtime.id, &native)));
                     return Ok(());
                 }
             }
