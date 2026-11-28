@@ -79,6 +79,9 @@ struct Entry {
     /// starts it again or retires it): its end is no failure and does not end
     /// the daemon.
     bidden: bool,
+    /// A reload added a source to the store or widened what one takes in, and
+    /// no engine started after that reload has finished its inventory yet.
+    owed: Option<Owed>,
 }
 
 impl Entry {
@@ -89,7 +92,39 @@ impl Entry {
             running: None,
             engine: false,
             bidden: false,
+            owed: None,
         }
+    }
+}
+
+/// An inventory a reload owes a store: until an engine that started after the
+/// reload has finished it, the store's `canonical_ready` reads false while its
+/// state stays its own. The health that served when the reload asked never
+/// settles it: that engine read under the record before.
+struct Owed {
+    before: Option<Arc<DaemonHealth>>,
+}
+
+impl Owed {
+    /// Whether the engine serving now started after the reload and has
+    /// finished its inventory. A store held read-only between two engines has
+    /// no health, so it has not.
+    fn settled(&self, served: Option<&Served>, hub: &Hub) -> bool {
+        let Some(health) = served.and_then(|served| served.health.as_ref()) else {
+            return false;
+        };
+        if self
+            .before
+            .as_ref()
+            .is_some_and(|before| Arc::ptr_eq(before, health))
+        {
+            return false;
+        }
+        health
+            .snapshot(hub, now_ms())
+            .ingest
+            .metadata_ready_at
+            .is_some()
     }
 }
 
@@ -309,6 +344,22 @@ impl Stores {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+
+    /// A reload added a source to `name` or widened what one takes in: its
+    /// `canonical_ready` reads false until an engine started after now has
+    /// finished its inventory under the new record. Asked again, the mark
+    /// waits for the engine after this ask.
+    pub(crate) fn owe_inventory(&self, name: &str) {
+        let mut entries = lock(&self.entries);
+        let entry = entries
+            .entry(name.to_string())
+            .or_insert_with(|| Entry::new(Life::Starting));
+        let before = entry
+            .served
+            .as_ref()
+            .and_then(|served| served.health.clone());
+        entry.owed = Some(Owed { before });
     }
 
     /// The record the daemon runs from now on.
@@ -555,6 +606,12 @@ impl Stores {
         let storage = served
             .and_then(|served| served.footprint.as_ref())
             .and_then(|footprint| footprint().storage);
+        // A store the record names that a reload owes an inventory is not
+        // canonical yet: a source it added or widened is still being listed.
+        let owes = spec.is_some()
+            && entry
+                .and_then(|entry| entry.owed.as_ref())
+                .is_some_and(|owed| !owed.settled(served, &self.hub));
         StoreRow {
             name: name.to_string(),
             state,
@@ -568,7 +625,7 @@ impl Stores {
                     + storage.media_bytes
             }),
             measured_at: storage.as_ref().map(|storage| storage.measured_at),
-            canonical_ready: served.is_some_and(|served| served.projection.is_published()),
+            canonical_ready: !owes && served.is_some_and(|served| served.projection.is_published()),
             search: served.map_or_else(SearchState::building, |served| served.search.state()),
             error: match entry.map(|entry| &entry.life) {
                 Some(Life::Failed(error)) => Some(error.clone()),
@@ -589,7 +646,18 @@ impl Stores {
 impl StoreControl for Stores {
     fn list(&self) -> StoresResponse {
         let record = lock(&self.record);
-        let entries = lock(&self.entries);
+        let mut entries = lock(&self.entries);
+        // An inventory a reload owed, once finished, is forgotten: a later
+        // start of the engine for another reason owes none.
+        for entry in entries.values_mut() {
+            if entry
+                .owed
+                .as_ref()
+                .is_some_and(|owed| owed.settled(entry.served.as_ref(), &self.hub))
+            {
+                entry.owed = None;
+            }
+        }
         let names: Vec<String> = if record.format == crate::enroll::ENROLLMENT_FORMAT {
             vec![HOME_STORE.to_string()]
         } else {

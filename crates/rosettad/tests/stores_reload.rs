@@ -446,3 +446,245 @@ fn a_reload_of_a_bad_record_changes_nothing() {
     assert_eq!(natives(&daemon.get("/api/sessions")), [BASIC_SESSION]);
     drop(daemon);
 }
+
+/// Whether `/api/stores` calls store `name` canonical.
+fn canonical(stores: &serde_json::Value, name: &str) -> bool {
+    row(stores, name).is_some_and(|row| row["canonical_ready"] == true)
+}
+
+/// What a reader saw of one store at one moment: its row on `/api/stores`,
+/// and its entry among `/api/status`'s stores (`None` when it had none).
+#[derive(Debug)]
+struct Seen {
+    state: String,
+    canonical: bool,
+    status_canonical: Option<bool>,
+}
+
+/// A reader of one store's row on both routes, every few milliseconds, until
+/// it is stopped.
+struct Watch {
+    going: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Vec<Seen>>,
+}
+
+impl Watch {
+    fn start(origin: &str, store: &str) -> Self {
+        let going = Arc::new(AtomicBool::new(true));
+        let thread = std::thread::spawn({
+            let (origin, store, going) = (origin.to_string(), store.to_string(), going.clone());
+            move || {
+                let mut seen = Vec::new();
+                while going.load(Ordering::SeqCst) {
+                    let (_, stores) = request(&origin, "GET", "/api/stores", None);
+                    let (_, status) = request(&origin, "GET", "/api/status", None);
+                    if let Some(row) = row(&stores, &store) {
+                        let status_canonical = status["daemon"]["stores"]
+                            .as_array()
+                            .and_then(|rows| rows.iter().find(|row| row["name"] == store))
+                            .and_then(|row| row["canonical_ready"].as_bool());
+                        seen.push(Seen {
+                            state: row["state"].as_str().unwrap_or_default().to_string(),
+                            canonical: row["canonical_ready"] == true,
+                            status_canonical,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                seen
+            }
+        });
+        Self { going, thread }
+    }
+
+    fn stop(self) -> Vec<Seen> {
+        self.going.store(false, Ordering::SeqCst);
+        self.thread.join().unwrap()
+    }
+}
+
+/// A reload that widens what a source of a live store takes in leaves the
+/// store live and not canonical, on both routes, until the engine started
+/// under the new record has finished that source's inventory; then it is
+/// canonical again. A reload that only narrows leaves it canonical
+/// throughout. (A second store makes `/api/status` answer per store.)
+#[test]
+fn a_store_a_reload_widens_is_not_canonical_until_its_inventory_ends() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    let other = home.root("other", &["tool-use"]);
+    let gamma = json!({ "name": "gamma", "sources": [{ "kind": "claude-code", "root": other }] });
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] },
+        gamma.clone(),
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both live, alpha canonical", |stores| {
+        live(stores, &["alpha", "gamma"]) && canonical(stores, "alpha")
+    });
+
+    let watch = Watch::start(&daemon.origin, "alpha");
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION, TOOL_SESSION])] },
+        gamma.clone(),
+    ]));
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(change(&answer, "alpha"), "updated", "{answer}");
+    daemon.wait_for("/api/stores", "alpha canonical again", |stores| {
+        canonical(stores, "alpha")
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let seen = watch.stop();
+    assert!(
+        seen.iter().any(|seen| !seen.canonical),
+        "/api/stores never said alpha was not canonical: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|seen| seen.status_canonical == Some(false)),
+        "/api/status did not follow: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|seen| seen.state == "live"),
+        "alpha left live: {seen:?}"
+    );
+    let status = daemon.get("/api/status");
+    assert_eq!(status["canonical_ready"], true, "{status}");
+    assert_eq!(
+        store_natives(&daemon, "alpha"),
+        sorted(vec![BASIC_SESSION, TOOL_SESSION])
+    );
+
+    // Narrowed: alpha keeps what it holds (no store takes the other session)
+    // and stays canonical while its engine starts again.
+    let watch = Watch::start(&daemon.origin, "alpha");
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] },
+        gamma,
+    ]));
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(change(&answer, "alpha"), "updated", "{answer}");
+    std::thread::sleep(Duration::from_millis(500));
+    let seen = watch.stop();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter()
+            .all(|seen| seen.canonical && seen.status_canonical != Some(false)),
+        "a narrowing reload took alpha's canonical flag: {seen:?}"
+    );
+    assert!(seen.iter().all(|seen| seen.state == "live"), "{seen:?}");
+    drop(daemon);
+}
+
+/// A reload that adds a source over another root to a live store: the store
+/// is not canonical, on both routes, until that source's inventory under the
+/// new record has finished, and then lists its session. The first reading of
+/// a runtime the store never read is a backfill, as it is at a start, so the
+/// row may say `building` while that reading runs.
+#[test]
+fn a_source_a_reload_adds_keeps_its_store_not_canonical_until_its_inventory_ends() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    let other = home.root("other", &["tool-use"]);
+    let gamma = json!({ "name": "gamma", "sources": [{ "kind": "claude-code", "root": other }] });
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] },
+        gamma.clone(),
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both live, alpha canonical", |stores| {
+        live(stores, &["alpha", "gamma"]) && canonical(stores, "alpha")
+    });
+
+    let watch = Watch::start(&daemon.origin, "alpha");
+    home.write_record(json!([
+        { "name": "alpha", "sources": [
+            { "kind": "claude-code", "root": a },
+            { "kind": "claude-code", "root": b },
+        ] },
+        gamma,
+    ]));
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(change(&answer, "alpha"), "updated", "{answer}");
+    daemon.wait_for("/api/stores", "alpha live and canonical again", |stores| {
+        live(stores, &["alpha"]) && canonical(stores, "alpha")
+    });
+    daemon.wait_for(
+        "/api/stores/alpha/sessions",
+        "the added source's session",
+        |page| natives(page) == sorted(vec![BASIC_SESSION, TOOL_SESSION]),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let seen = watch.stop();
+    assert!(
+        seen.iter().any(|seen| !seen.canonical),
+        "/api/stores never said alpha was not canonical: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|seen| seen.status_canonical == Some(false)),
+        "/api/status did not follow: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .all(|seen| seen.state == "live" || seen.state == "building"),
+        "{seen:?}"
+    );
+    drop(daemon);
+}
+
+/// A session that moves is counted once in its project's heatmap and usage
+/// after the purge, exactly as before the move: the store that lost it keeps
+/// none of its usage, and its engine's own record of usage owners went with
+/// that engine.
+#[test]
+fn a_moved_session_is_counted_once_in_its_projects_heatmap_and_usage() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION, TOOL_SESSION])] },
+        { "name": "beta", "sources": [taking(&root, &[])] },
+    ]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both live", |stores| {
+        live(stores, &["alpha", "beta"])
+    });
+    let listed = daemon.get("/api/sessions");
+    let project = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["native_session_id"] == TOOL_SESSION)
+        .and_then(|row| row["project_id"].as_str())
+        .unwrap_or_else(|| panic!("no project for the moving session: {listed}"))
+        .to_string();
+    let heatmap = format!("/api/projects/{project}/heatmap");
+    let usage = format!("/api/projects/{project}/usage");
+    let (heatmap_before, usage_before) = (daemon.get(&heatmap), daemon.get(&usage));
+    assert!(
+        heatmap_before["days"]
+            .as_array()
+            .is_some_and(|days| !days.is_empty()),
+        "{heatmap_before}"
+    );
+    assert!(
+        usage_before["models"]
+            .as_array()
+            .is_some_and(|models| !models.is_empty()),
+        "{usage_before}"
+    );
+
+    home.write_record(json!([
+        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] },
+        { "name": "beta", "sources": [taking(&root, &[TOOL_SESSION])] },
+    ]));
+    let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["removed_sessions"], 1, "{answer}");
+    assert_eq!(store_natives(&daemon, "beta"), [TOOL_SESSION]);
+    assert_eq!(daemon.get(&heatmap), heatmap_before, "the heatmap moved");
+    assert_eq!(daemon.get(&usage), usage_before, "the usage moved");
+    drop(daemon);
+}

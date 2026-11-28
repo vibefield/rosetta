@@ -8,7 +8,11 @@
 //! 2. a store whose sources or selection changed (its own, or what an earlier
 //!    store now takes before it) starts again under the new record: its engine
 //!    stops, then starts warm, so it admits what is newly selected and reads
-//!    again nothing it holds. Its old handle answers every read meanwhile;
+//!    again nothing it holds. Its old handle answers every read meanwhile.
+//!    One that now takes in more (a source over another runtime, or a source
+//!    that selects more) reads `canonical_ready` false from the reload until
+//!    the engine started under the new record has finished its inventory; one
+//!    that only narrows keeps the flag as it was;
 //! 3. the reload waits, at most `wait`, until every session newly named by an
 //!    `include.sessions` is listed by the store that names it;
 //! 4. a session that MOVED (the store that holds it no longer takes it, and
@@ -35,6 +39,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rosetta_pipeline::{EffectiveSelection, FilterSet, SourceFilters};
 use rosetta_protocol::{
     ReloadResponse, ReloadedStore, SelectedSession, SelectionState, StoreChange,
 };
@@ -85,6 +90,11 @@ pub(crate) fn apply(stores: &Stores, wait: Duration) -> Result<ReloadResponse, C
     let db = stores.root_db();
     for name in &started {
         if old.store(name).is_some() {
+            // A store that now takes in more is not canonical again until the
+            // engine that starts under the new record has listed it.
+            if widens(&old, &new, name) {
+                stores.owe_inventory(name);
+            }
             hold_reads(stores, &db, name);
             stores.stop_engine(name, ENGINE_WAIT).map_err(internal)?;
         }
@@ -247,6 +257,53 @@ fn changed(
         || old.selections(&before.name) != new.selections(&after.name)
 }
 
+/// Whether store `name` takes in more under `new` than under `old`: a source
+/// over a runtime it did not read before, or a source whose selection is not
+/// shown to lie within the one it had. What cannot be shown narrower counts as
+/// wider, so a store is never called canonical early.
+fn widens(old: &Record, new: &Record, name: &str) -> bool {
+    let before = old.selections(name);
+    new.selections(name).iter().any(|(runtime, after)| {
+        before
+            .get(runtime)
+            .is_none_or(|before| !within(after, before))
+    })
+}
+
+/// Whether every session `after` selects, `before` selected too, judged on
+/// the filters alone: its own filters select within the old ones, and what
+/// each earlier source took before it, some earlier source still takes.
+fn within(after: &EffectiveSelection, before: &EffectiveSelection) -> bool {
+    filters_within(&after.own, &before.own)
+        && before.shadowed_by.iter().all(|earlier| {
+            after
+                .shadowed_by
+                .iter()
+                .any(|now| filters_within(earlier, now))
+        })
+}
+
+/// Whether every session `small` selects, `large` selects too: `small` takes
+/// in no more (no whole root where there was a list, no id or folder the list
+/// lacked) and leaves out at least as much.
+fn filters_within(small: &SourceFilters, large: &SourceFilters) -> bool {
+    let taken_in = match (&small.include, &large.include) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(small), Some(large)) => names_within(small, large),
+    };
+    taken_in && names_within(&large.exclude, &small.exclude)
+}
+
+/// Whether `small` names no session and no folder that `large` does not.
+fn names_within(small: &FilterSet, large: &FilterSet) -> bool {
+    small.sessions.is_subset(&large.sessions)
+        && small
+            .projects
+            .roots()
+            .all(|root| large.projects.roots().any(|other| other == root))
+}
+
 /// Start `name`'s engine under `record` on the daemon, and wait until it
 /// joins the served set.
 fn start(stores: &Stores, record: &Arc<Record>, name: &str) -> Result<(), ControlError> {
@@ -334,6 +391,12 @@ fn holds_listed(db: &Path, id: &str) -> bool {
 /// lock is free), and tell the hub from the purge's effects: the sessions
 /// leave its partition, and their owner is the store that holds them now.
 /// Answers how many were purged.
+///
+/// What a writer keeps in its own memory of a session (the usage owners of
+/// its responses, the RAM reconciliation of its rows) is the stopped engine's
+/// and ended with it; this store is opened for the purge alone and has learnt
+/// nothing, and the engine started after it opens with both empty. So no
+/// writer of this store keeps a purged session after the purge.
 fn purge(stores: &Stores, name: &str, db: &Path, ids: &[String]) -> Result<u64, String> {
     let _lock = crate::projection_lock(db)?;
     let mut store =
@@ -384,5 +447,113 @@ fn retire(stores: &Stores, db: &Path, name: &str) {
         set.insert(Arc::new(StoreHandle::new(
             name, paths.db, projection, search,
         )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(stores: serde_json::Value) -> Record {
+        let text = serde_json::json!({ "format": 2, "stores": stores }).to_string();
+        crate::stores::parse(
+            &text,
+            Path::new("/r/record.json"),
+            &crate::registry(),
+            Path::new("/home/u"),
+        )
+        .unwrap()
+    }
+
+    /// Store `alpha` with one Claude Code source over its own root.
+    fn alpha(source: serde_json::Value) -> Record {
+        let mut source = source;
+        source["kind"] = "claude-code".into();
+        record(serde_json::json!([{ "name": "alpha", "sources": [source] }]))
+    }
+
+    #[test]
+    fn a_store_widens_when_it_takes_in_more_and_never_when_it_only_narrows() {
+        use serde_json::json;
+        let sessions = |ids: &[&str]| alpha(json!({ "include": { "sessions": ids } }));
+        let projects = |paths: &[&str]| alpha(json!({ "include": { "projects": paths } }));
+        let leaving = |ids: &[&str]| alpha(json!({ "exclude": { "sessions": ids } }));
+        let whole = alpha(json!({}));
+        let cases = [
+            (
+                "a session more",
+                sessions(&["n1"]),
+                sessions(&["n1", "n2"]),
+                true,
+            ),
+            (
+                "a session fewer",
+                sessions(&["n1", "n2"]),
+                sessions(&["n1"]),
+                false,
+            ),
+            ("the same", sessions(&["n1"]), sessions(&["n1"]), false),
+            (
+                "the whole root for a list",
+                sessions(&["n1"]),
+                whole.clone(),
+                true,
+            ),
+            (
+                "a list for the whole root",
+                whole.clone(),
+                sessions(&["n1"]),
+                false,
+            ),
+            (
+                "a folder more",
+                projects(&["/w/a"]),
+                projects(&["/w/a", "/w/b"]),
+                true,
+            ),
+            (
+                "a folder fewer",
+                projects(&["/w/a", "/w/b"]),
+                projects(&["/w/a"]),
+                false,
+            ),
+            ("leaves out less", leaving(&["n2"]), whole.clone(), true),
+            ("leaves out more", whole.clone(), leaving(&["n2"]), false),
+        ];
+        for (what, old, new, wider) in cases {
+            assert_eq!(widens(&old, &new, "alpha"), wider, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_source_over_another_root_widens_and_a_source_left_out_does_not() {
+        use serde_json::json;
+        let one = record(json!([{ "name": "alpha", "sources": [
+            { "kind": "claude-code", "root": "/srv/a" },
+        ] }]));
+        let two = record(json!([{ "name": "alpha", "sources": [
+            { "kind": "claude-code", "root": "/srv/a" },
+            { "kind": "claude-code", "root": "/srv/b" },
+        ] }]));
+        assert!(widens(&one, &two, "alpha"));
+        assert!(!widens(&two, &one, "alpha"));
+    }
+
+    #[test]
+    fn a_store_widens_when_an_earlier_store_takes_less_before_it() {
+        use serde_json::json;
+        let taking = |ids: &[&str]| {
+            record(json!([
+                { "name": "beta", "sources": [{ "kind": "claude-code", "include": { "sessions": ids } }] },
+                { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
+            ]))
+        };
+        let (before, after) = (taking(&["n1", "n2"]), taking(&["n1"]));
+        assert!(
+            widens(&before, &after, "alpha"),
+            "beta no longer shadows n2"
+        );
+        assert!(!widens(&before, &after, "beta"));
+        assert!(!widens(&after, &before, "alpha"), "beta shadows more");
     }
 }
