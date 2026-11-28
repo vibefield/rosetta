@@ -71,8 +71,16 @@ struct Handed {
 
 enum Word {
     Ready(Box<Handed>),
+    /// The store's projection is on another schema: it is rebuilt from its
+    /// ledger before its engine starts, and the daemon serves without it
+    /// meanwhile. The flag stops the rebuild.
+    Rebuilding(String, Arc<AtomicBool>),
     Ended(String, Result<(), String>),
 }
+
+/// The stop flags one stop signal sets: every engine's that handed its parts,
+/// and every rebuild's.
+type StopFlags = Arc<Mutex<Vec<(Arc<AtomicBool>, Option<Arc<AtomicBool>>)>>>;
 
 /// One engine's side of the shared transport: `start` hands its parts to the
 /// daemon and waits until the daemon serves them all; `stop` and `close`
@@ -201,12 +209,22 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
                 daemon: daemon_tx.clone(),
             };
             let ended = daemon_tx.clone();
+            let rebuild = crate::stores::rebuild::needed(&spec.db)?;
+            let (record, db, turns) = (&record, &db, turns.clone());
             let thread = std::thread::Builder::new()
                 .name(format!("rosettad-store-{name}"))
                 .spawn_scoped(scope, move || {
                     // A panic ends this store's engine as an error does, so
                     // the daemon never waits for a word that will not come.
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _late = if rebuild {
+                            if !rebuild_alone(db, record, &name, &turns, &ended)? {
+                                return Ok(());
+                            }
+                            Some(super::named::join_late())
+                        } else {
+                            None
+                        };
                         engine::run(spec, &hub, &mut transport)
                     }))
                     .unwrap_or_else(|_| Err("its engine panicked".to_string()));
@@ -235,6 +253,100 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
         }
         result
     })
+}
+
+/// The rebuild of a store on another schema, on its engine's thread before
+/// the engine opens it: the daemon is told (it serves the others meanwhile
+/// and lists this one `rebuilding`), the rebuild waits for the daemon's one
+/// build turn, then replays the store's ledger. Answers false when a stop
+/// came first, and the engine is not started.
+fn rebuild_alone(
+    db: &Path,
+    record: &Record,
+    name: &str,
+    turns: &Arc<Turns>,
+    daemon: &mpsc::Sender<Word>,
+) -> Result<bool, String> {
+    let _serving = super::named::serve_as(name);
+    let stop = Arc::new(AtomicBool::new(false));
+    daemon
+        .send(Word::Rebuilding(name.to_string(), stop.clone()))
+        .map_err(|_| "the daemon stopped before the rebuild".to_string())?;
+    let Some(_turn) = turns.take(&stop) else {
+        return Ok(false);
+    };
+    let started = Instant::now();
+    let paths = StorePaths::of(db, name);
+    let lock = crate::projection_lock(&paths.db)?;
+    let outcome = crate::stores::rebuild::rebuild_locked(
+        db,
+        record,
+        name,
+        Some(stop.clone()),
+        &Instrument::new(),
+    );
+    drop(lock);
+    if stop.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let rebuilt = outcome?;
+    println!(
+        "milestone: store-rebuilt elapsed_s={:.2} runtimes={} sessions={} given_up={}{}",
+        started.elapsed().as_secs_f64(),
+        rebuilt.runtimes,
+        rebuilt.sessions,
+        rebuilt.given_up.len(),
+        super::named::milestone_tail(),
+    );
+    Ok(true)
+}
+
+/// What the daemon serves of store `name`, whose engine handed `parts`: its
+/// row's facts for the control, and its handle for the routes.
+fn served(name: &str, parts: &EngineParts) -> (Served, StoreHandle) {
+    let search: Arc<dyn SearchBackend> = Arc::new(parts.search.clone());
+    let served = Served {
+        projection: parts.projection.clone(),
+        search: search.clone(),
+        health: Some(parts.health.clone()),
+        footprint: Some(parts.footprint.clone()),
+    };
+    let mut handle = StoreHandle::new(name, parts.db.clone(), parts.projection.clone(), search)
+        .with_raw_commands(parts.commands.clone())
+        .with_health(parts.health.clone());
+    if let Some(boost) = &parts.boost {
+        handle = handle.with_boost(boost.clone());
+    }
+    (served, handle)
+}
+
+/// A store rebuilt while the daemon served joins it: its handle goes into the
+/// served set first, in the hub's order, then its partition is loaded and what
+/// it holds is published, then its engine goes on.
+fn join(
+    store: Handed,
+    stores: &Stores,
+    set: &StoreSet,
+    hub: &Hub,
+    order: &[String],
+    stop: &StopFlags,
+) -> Result<(), String> {
+    let (served_now, handle) = served(&store.name, &store.parts);
+    stores.serve(&store.name, served_now);
+    set.insert(Arc::new(handle));
+    set.set_order(order);
+    let conn = rusqlite::Connection::open_with_flags(
+        &store.parts.db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("opening store {:?}: {error}", store.name))?;
+    hub.rewarm_store(&store.name, &conn)
+        .map_err(|error| format!("reading store {:?}: {error}", store.name))?;
+    stop.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((store.parts.stop.clone(), store.parts.cancel.clone()));
+    let _ = store.go.send(Ok(()));
+    Ok(())
 }
 
 /// Open a folder the record no longer names, read-only: its projection is
@@ -286,15 +398,33 @@ fn run_transport(
     words: &mpsc::Receiver<Word>,
     engines: usize,
 ) -> Result<(), String> {
-    // The barrier: every engine hands its parts, or ends.
+    let retired_names: Vec<String> = retired.iter().map(|handle| handle.name.clone()).collect();
+    // The barrier: every engine hands its parts, ends, or rebuilds (then it
+    // joins once the daemon serves).
+    // A rebuilt store that hands its parts before the bind still joins after
+    // it: its engine warmed nothing.
     let mut handed: Vec<Handed> = Vec::new();
+    let mut late: Vec<Handed> = Vec::new();
     let mut ended = 0_usize;
+    let mut rebuilding: Vec<String> = Vec::new();
+    let stop_flags: StopFlags = Arc::default();
     let mut failure: Option<String> = None;
-    while handed.len() + ended < engines {
+    while handed.len() + ended + rebuilding.len() < engines {
         match words.recv() {
+            Ok(Word::Ready(store)) if rebuilding.contains(&store.name) => late.push(*store),
             Ok(Word::Ready(store)) => handed.push(*store),
+            Ok(Word::Rebuilding(name, stop)) => {
+                stores.set_life(&name, Life::Rebuilding);
+                rebuilding.push(name);
+                stop_flags
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((stop, None));
+            }
             Ok(Word::Ended(name, outcome)) => {
                 ended += 1;
+                rebuilding.retain(|rebuilt| rebuilt != &name);
+                late.retain(|store| store.name != name);
                 if let Err(error) = outcome {
                     stores.set_life(&name, Life::Failed(error.clone()));
                     failure.get_or_insert(error);
@@ -308,9 +438,18 @@ fn run_transport(
             store.parts.stop.store(true, Ordering::SeqCst);
             let _ = store.go.send(Err(why.to_string()));
         }
+        // A rebuild stops too: its engine never starts.
+        for (stop, _) in stop_flags
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            stop.store(true, Ordering::SeqCst);
+        }
     };
     if let Some(error) = failure {
         refuse(handed, "another store failed to start");
+        refuse(late, "another store failed to start");
         return Err(error);
     }
 
@@ -339,13 +478,22 @@ fn run_transport(
 
     // One stop signal for every engine: the first ctrl-c lets each writer
     // finish its current commit.
-    let flags_to_stop: Vec<(Arc<AtomicBool>, Option<Arc<AtomicBool>>)> = handed
-        .iter()
-        .map(|store| (store.parts.stop.clone(), store.parts.cancel.clone()))
-        .collect();
+    stop_flags
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend(
+            handed
+                .iter()
+                .map(|store| (store.parts.stop.clone(), store.parts.cancel.clone())),
+        );
+    let flags_to_stop = stop_flags.clone();
     runtime.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            for (stop, cancel) in &flags_to_stop {
+            let flags = flags_to_stop
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            for (stop, cancel) in &flags {
                 stop.store(true, Ordering::SeqCst);
                 if let Some(cancel) = cancel {
                     cancel.store(true, Ordering::SeqCst);
@@ -364,28 +512,8 @@ fn run_transport(
         let Some(store) = handed.iter().find(|store| &store.name == name) else {
             continue;
         };
-        let parts = &store.parts;
-        let search: Arc<dyn SearchBackend> = Arc::new(parts.search.clone());
-        stores.serve(
-            name,
-            Served {
-                projection: parts.projection.clone(),
-                search: search.clone(),
-                health: Some(parts.health.clone()),
-                footprint: Some(parts.footprint.clone()),
-            },
-        );
-        let mut handle = StoreHandle::new(
-            name.clone(),
-            parts.db.clone(),
-            parts.projection.clone(),
-            search,
-        )
-        .with_raw_commands(parts.commands.clone())
-        .with_health(parts.health.clone());
-        if let Some(boost) = &parts.boost {
-            handle = handle.with_boost(boost.clone());
-        }
+        let (served_now, handle) = served(name, &store.parts);
+        stores.serve(name, served_now);
         handles.push(Arc::new(handle));
     }
     handles.extend(retired);
@@ -399,9 +527,16 @@ fn run_transport(
     let warmed: usize = handed.iter().map(|store| store.parts.warmed).sum();
     let roll_call = Arc::new(ConsentGate::new());
     let control: Arc<dyn rosetta_server::StoreControl> = stores.clone();
+    let set = Arc::new(StoreSet::new(handles));
+    let mut order: Vec<String> = record
+        .stores
+        .iter()
+        .map(|store| store.name.clone())
+        .collect();
+    order.extend(retired_names);
     let mut state = AppState::with_stores(
         hub.clone(),
-        Arc::new(StoreSet::new(handles)),
+        set.clone(),
         Some(control),
         first_db,
         first_search,
@@ -431,7 +566,14 @@ fn run_transport(
             return Err(error);
         }
     };
-    let engines_left = Mutex::new(handed.len());
+    let mut engines_left = engines - ended;
+    for store in late {
+        let name = store.name.clone();
+        if let Err(error) = join(store, stores, &set, hub, &order, &stop_flags) {
+            eprintln!("store {name:?}: {error}");
+            stores.set_life(&name, Life::Failed(error.clone()));
+        }
+    }
     for store in handed {
         let _ = store.go.send(Ok(()));
     }
@@ -441,10 +583,10 @@ fn run_transport(
 
     // Serve until every engine has ended.
     let mut failure = None;
-    while *engines_left.lock().unwrap_or_else(PoisonError::into_inner) > 0 {
+    while engines_left > 0 {
         match words.recv() {
             Ok(Word::Ended(name, outcome)) => {
-                *engines_left.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+                engines_left -= 1;
                 if let Err(error) = outcome {
                     eprintln!("store {name:?}: {error}");
                     stores.set_life(&name, Life::Failed(error.clone()));
@@ -452,7 +594,17 @@ fn run_transport(
                 }
             }
             Ok(Word::Ready(late)) => {
-                let _ = late.go.send(Err("the daemon already serves".to_string()));
+                let name = late.name.clone();
+                if let Err(error) = join(*late, stores, &set, hub, &order, &stop_flags) {
+                    eprintln!("store {name:?}: {error}");
+                    stores.set_life(&name, Life::Failed(error.clone()));
+                    failure.get_or_insert(error);
+                }
+            }
+            Ok(Word::Rebuilding(name, stop)) => {
+                // Only an engine that started before the bind rebuilds.
+                stop.store(true, Ordering::SeqCst);
+                eprintln!("store {name:?}: a rebuild after the daemon served is not run");
             }
             Err(_) => break,
         }

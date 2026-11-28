@@ -67,9 +67,40 @@ pub(crate) fn milestone_tail() -> String {
     }
 }
 
+thread_local! {
+    static LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current thread's store as one that joins a daemon already
+/// serving (a store rebuilt while the others served) until it drops: its
+/// engine warms nothing itself, and the daemon puts the store in its set
+/// first and then rewarms its partition, so a session is never owned by a
+/// store the routes cannot find.
+pub(crate) struct Late {
+    previous: bool,
+}
+
+/// Mark this thread's store as joining late.
+pub(crate) fn join_late() -> Late {
+    Late {
+        previous: LATE.with(|late| late.replace(true)),
+    }
+}
+
+impl Drop for Late {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        LATE.with(|late| late.set(previous));
+    }
+}
+
 /// Load this store's partition from its projection, publishing nothing: only
-/// for a store warmed before the transport binds.
+/// for a store warmed before the transport binds. A store that joins late is
+/// warmed by the daemon instead ([`join_late`]), and this loads nothing.
 pub(crate) fn warm(hub: &Hub, conn: &Connection) -> Result<usize, rosetta_store::StoreError> {
+    if LATE.with(std::cell::Cell::get) {
+        return Ok(0);
+    }
     hub.warm_store(&serving(), conn)
 }
 

@@ -10,6 +10,7 @@
 //!                  [--token-file FILE [--grant-key-file FILE]] [--allow-origin ORIGIN ...]
 //!                  [--export-root DIR]
 //!   rosettad rebuild --db PATH [--ledger DIR] [--agent KIND ...] [--enroll FILE]
+//!   rosettad rebuild --db PATH --enroll FILE --store NAME
 //!   rosettad ledger compact --db PATH [--ledger DIR] [--level N] [--long]
 //!   rosettad ledger verify --db PATH | --ledger DIR [--json]
 //!
@@ -165,6 +166,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "  rebuild --db PATH [--ledger DIR] [--agent KIND ...] [--enroll FILE] [--profile]"
             );
+            eprintln!("  rebuild --db PATH --enroll FILE --store NAME");
             eprintln!(
                 "  ledger compact --db PATH [--ledger DIR] [--level N] [--long] [--force] [--dry-run] [--json]"
             );
@@ -259,6 +261,8 @@ struct Flags {
     /// The supervisor's enrollment file (`enroll.rs`): consent for
     /// discovered kinds plus managed extra roots. Read once at start.
     enroll: Option<PathBuf>,
+    /// `rebuild`: the store of a record of stores to rebuild alone.
+    store: Option<String>,
     /// serve only: expose the completed metadata projection and keep serving,
     /// but do not read any complete source records.
     stop_after_meta: bool,
@@ -397,6 +401,7 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         addr: None,
         all_agents: false,
         enroll: None,
+        store: None,
         stop_after_meta: false,
         restart_incomplete: false,
         slice_budget: None,
@@ -454,6 +459,9 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--enroll" => {
                 flags.enroll = Some(PathBuf::from(take_value(args, &mut at)?));
+            }
+            "--store" => {
+                flags.store = Some(take_value(args, &mut at)?);
             }
             "--stop-after-meta" => {
                 flags.stop_after_meta = true;
@@ -2450,6 +2458,9 @@ fn install_rebuilt_projection(db: &std::path::Path, temp: &std::path::Path) -> R
 /// surface, so validation or replay failure leaves it byte-for-byte usable.
 fn cmd_rebuild(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(args)?;
+    if let Some(name) = flags.store.clone() {
+        return stores::rebuild::cmd_store(&flags, &name);
+    }
     let db = flags.db.clone().ok_or("rebuild needs --db PATH")?;
     let ledgers = ledger_root(&flags, &db);
     if !ledgers.is_dir() {

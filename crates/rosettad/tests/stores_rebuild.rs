@@ -1,0 +1,316 @@
+//! A store rebuilt alone from its own ledger: in a running daemon of several
+//! stores when its projection is on another schema, and by
+//! `rosettad rebuild --store` with the daemon down. The real binary over
+//! ground-truth fixture trees; the store folders and the HTTP surface are
+//! the witness.
+
+mod support;
+
+use std::path::Path;
+
+use serde_json::json;
+use support::stores::{BASIC_SESSION, Home, TOOL_SESSION, projection_native_sessions, succeeded};
+
+fn every_store_live(stores: &serde_json::Value) -> bool {
+    stores["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["state"] == "live" && row["canonical_ready"] == true)
+}
+
+fn state_of(stores: &serde_json::Value, name: &str) -> String {
+    stores["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .map(|row| row["state"].as_str().unwrap_or_default().to_string())
+        .unwrap_or_default()
+}
+
+fn schema_version(db: &Path) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// Every file of a store's raw ledger with its size, for a failure message.
+fn ledger_files(folder: &Path) -> Vec<(String, u64)> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64)>) {
+        for entry in std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                out.push((name, entry.metadata().map_or(0, |meta| meta.len())));
+            }
+        }
+    }
+    let root = folder.join("store.ledger");
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    out.sort();
+    out
+}
+
+/// Every byte of a store's raw ledger, by file.
+fn ledger_bytes(folder: &Path) -> u64 {
+    fn walk(dir: &Path) -> u64 {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            walk(&path)
+                        } else {
+                            entry.metadata().map_or(0, |meta| meta.len())
+                        }
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+    walk(&folder.join("store.ledger"))
+}
+
+/// `rosettad ledger verify --json` over a store's ledger: its totals.
+fn ledger_totals(folder: &Path) -> serde_json::Value {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rosettad"))
+        .args(["ledger", "verify", "--json", "--ledger"])
+        .arg(folder.join("store.ledger"))
+        .output()
+        .unwrap();
+    let stdout = succeeded(&output);
+    let report: serde_json::Value = stdout
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_default();
+    json!({ "total": report["total"], "sourceSetDigest": report["sourceSetDigest"] })
+}
+
+/// `rosettad rebuild --store NAME` over this home's record.
+fn rebuild_store(home: &Home, name: &str) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_rosettad"))
+        .arg("rebuild")
+        .args(["--db", home.db.to_str().unwrap()])
+        .args(["--home", home.home.to_str().unwrap()])
+        .args(["--enroll", home.record.to_str().unwrap()])
+        .args(["--store", name])
+        .output()
+        .unwrap()
+}
+
+/// A store whose projection is on another schema is rebuilt from its own
+/// ledger by its engine, in the daemon's build turn, while the other store
+/// serves: the daemon binds without it (it lists `rebuilding`, never
+/// `failed`), it joins once rebuilt with the sessions it held, and its
+/// projection is on this build's schema.
+#[test]
+fn a_store_on_another_schema_rebuilds_alone_while_the_other_serves() {
+    let home = Home::new();
+    let root = home.root("other", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let beta_db = home.store("beta").join("store.db");
+    let held = projection_native_sessions(&beta_db);
+    assert_eq!(held, [TOOL_SESSION]);
+    let current = schema_version(&beta_db);
+    rusqlite::Connection::open(&beta_db)
+        .unwrap()
+        .pragma_update(None, "user_version", current - 1)
+        .unwrap();
+
+    let mut daemon = home.spawn(&[]);
+    let mut seen = Vec::new();
+    let stores = daemon.wait_for("/api/stores", "both stores live", |stores| {
+        seen.push((state_of(stores, "alpha"), state_of(stores, "beta")));
+        every_store_live(stores)
+    });
+    // The other store serves from the first answer on; the rebuilt one is
+    // listed rebuilding (or starting, before its engine said so) until it
+    // joins, and never failed.
+    assert_eq!(seen[0].0, "live", "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|(_, beta)| ["rebuilding", "starting", "live"].contains(&beta.as_str())),
+        "{seen:?}"
+    );
+    assert_eq!(
+        stores["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "beta")
+            .unwrap()["sessions"],
+        1,
+        "{stores}"
+    );
+    let listed = daemon.get("/api/sessions");
+    let natives: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["native_session_id"].as_str().unwrap())
+        .collect();
+    assert!(natives.contains(&TOOL_SESSION), "{listed}");
+    assert!(natives.contains(&BASIC_SESSION), "{listed}");
+    let rebuilt: Vec<String> = daemon
+        .stdout()
+        .into_iter()
+        .filter(|line| line.starts_with("milestone: store-rebuilt "))
+        .collect();
+    assert_eq!(rebuilt.len(), 1, "{rebuilt:?}");
+    assert!(rebuilt[0].ends_with(" store=beta"), "{rebuilt:?}");
+    drop(daemon);
+
+    assert_eq!(schema_version(&beta_db), current);
+    assert_eq!(projection_native_sessions(&beta_db), held);
+}
+
+/// A rebuild writes each source's cursor as the build that read it would
+/// have, so the start after it reads no source again: the store's ledger keeps
+/// its bytes (a warm start of the store as built is the control).
+///
+/// It does not hold yet: the start after a rebuild reads every raw record of
+/// the store again (its ledger's `rawRecords` doubles). The replay's cursors
+/// are where it differs from a build's; until they match, this waits.
+#[test]
+#[ignore = "the start after a rebuild reads its sources again"]
+fn the_start_after_a_rebuild_reads_no_source_again() {
+    let home = Home::new();
+    let root = home.root("other", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    succeeded(&home.serve_once(&[]));
+    let folder = home.store("beta");
+    let files = ledger_files(&folder);
+    let totals = ledger_totals(&folder);
+    assert!(ledger_bytes(&folder) > 0);
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(
+        ledger_files(&folder),
+        files,
+        "a warm start wrote to the ledger"
+    );
+
+    let db = folder.join("store.db");
+    let current = schema_version(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", current - 1)
+        .unwrap();
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(schema_version(&db), current);
+    assert_eq!(
+        ledger_files(&folder),
+        files,
+        "the start after the rebuild read a source again; ledger before {totals}, after {}",
+        ledger_totals(&folder)
+    );
+}
+
+/// With the daemon down, `rosettad rebuild --store` rebuilds one store from
+/// its ledger. A session another store now takes and holds has moved: it is
+/// not read back into the store that gave it up. The other store is left as
+/// it was.
+#[test]
+fn a_session_that_moved_to_another_store_does_not_return_after_a_rebuild() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let alpha_db = home.store("alpha").join("store.db");
+    let mut both = vec![BASIC_SESSION, TOOL_SESSION];
+    both.sort_unstable();
+    assert_eq!(projection_native_sessions(&alpha_db), both);
+
+    // beta, first in the record, now takes the same root whole: both
+    // sessions are beta's, and beta reads and holds them.
+    home.write_record(json!([
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let beta_db = home.store("beta").join("store.db");
+    assert_eq!(projection_native_sessions(&beta_db), both);
+    let beta_before = std::fs::read(&beta_db).unwrap();
+
+    let output = rebuild_store(&home, "alpha");
+    let stdout = succeeded(&output);
+    assert!(
+        stdout.contains("alpha: rebuilt from 1 runtime ledgers, 0 sessions; 2 given up"),
+        "{stdout}"
+    );
+    assert!(projection_native_sessions(&alpha_db).is_empty());
+    assert_eq!(std::fs::read(&beta_db).unwrap(), beta_before);
+    // A start after it keeps alpha as the rebuild left it.
+    succeeded(&home.serve_once(&[]));
+    assert!(projection_native_sessions(&alpha_db).is_empty());
+}
+
+/// Nothing is purged without a move: a session no store takes any more stays
+/// in the store that holds it, through a rebuild too.
+#[test]
+fn a_session_no_store_takes_stays_through_a_rebuild() {
+    let home = Home::new();
+    let first = home.root("first", &["basic-chat"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": first }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let other = home.root("other", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code", "root": other }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let alpha_db = home.store("alpha").join("store.db");
+    let mut both = vec![BASIC_SESSION, TOOL_SESSION];
+    both.sort_unstable();
+    assert_eq!(projection_native_sessions(&alpha_db), both);
+
+    let stdout = succeeded(&rebuild_store(&home, "alpha"));
+    assert!(stdout.contains("2 sessions; 0 given up"), "{stdout}");
+    assert_eq!(projection_native_sessions(&alpha_db), both);
+}
+
+/// The flag is a record of stores' alone, and names one of its stores.
+#[test]
+fn rebuild_store_refuses_what_it_cannot_rebuild() {
+    let home = Home::new();
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
+    ]));
+    let output = rebuild_store(&home, "gamma");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("names no store \"gamma\""),
+        "{output:?}"
+    );
+    std::fs::write(
+        &home.record,
+        serde_json::to_vec(&json!({ "format": 1, "enabled_kinds": ["claude-code"] })).unwrap(),
+    )
+    .unwrap();
+    let output = rebuild_store(&home, "alpha");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("not a record of stores"),
+        "{output:?}"
+    );
+}

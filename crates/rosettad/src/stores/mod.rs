@@ -13,6 +13,7 @@ pub(crate) mod engine;
 // The delete and the split, both stubs yet, read the rest of these paths.
 #[allow(dead_code)]
 pub(crate) mod paths;
+pub(crate) mod rebuild;
 pub(crate) mod reload;
 pub(crate) mod selection_impl;
 pub(crate) mod set;

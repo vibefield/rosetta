@@ -48,6 +48,9 @@ pub(crate) enum Life {
     Serving,
     /// Its engine returned an error; the text is the error.
     Failed(String),
+    /// Its projection is rebuilt from its ledger before its engine opens it,
+    /// while the other stores serve.
+    Rebuilding,
 }
 
 /// What the daemon keeps of a store it serves, to answer for it.
@@ -198,7 +201,7 @@ impl Stores {
             life: Life::Serving,
             served: None,
         });
-        if entry.life == Life::Starting {
+        if matches!(entry.life, Life::Starting | Life::Rebuilding) {
             entry.life = Life::Serving;
         }
         entry.served = Some(served);
@@ -240,6 +243,7 @@ impl Stores {
         } else {
             match entry.map(|entry| &entry.life) {
                 None | Some(Life::Starting) => StoreState::Starting,
+                Some(Life::Rebuilding) => StoreState::Rebuilding,
                 Some(Life::Failed(_)) => StoreState::Failed,
                 Some(Life::Serving) => match served.and_then(|served| served.health.as_ref()) {
                     Some(health)
