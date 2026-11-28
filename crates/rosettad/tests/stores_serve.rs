@@ -326,12 +326,7 @@ fn set_mode(path: &Path, mode: u32) {
 /// A store whose source selects one session of two reads only that one: the
 /// other's file is never opened (it is unreadable for the run). A pass under
 /// a selection says once per runtime what it could not do.
-///
-/// A pass opens only chosen sessions where the agent names a session's files
-/// by its id; Claude Code's names are not given yet, so its pass picks
-/// nothing and this waits for them.
 #[test]
-#[ignore = "needs Claude Code's sessions by name (`AgentAdapter::named_path`)"]
 fn a_store_that_selects_one_session_of_two_reads_only_that_one() {
     if superuser() {
         eprintln!("skipped: a superuser reads a file of mode 000");
