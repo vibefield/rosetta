@@ -567,7 +567,7 @@ fn a_session_mutation_is_delivered_only_from_the_store_that_owns_it() {
 
 #[test]
 fn removing_a_store_resyncs_its_readers_and_nobody_else() {
-    // Rules (S4.2): every meta subscriber gets one resync; every reader of a
+    // Rules: every meta subscriber gets one resync; every reader of a
     // session the store OWNED gets one; a reader of another store's session
     // gets nothing; no mutation is published; the lists answer without it.
     let shared = project("p1", "app", &["/w/app"]);
