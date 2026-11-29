@@ -5093,7 +5093,7 @@ a copy taken before the first start of the record of stores.
 
 ### Notes for this release
 
-- `ingest_cursor_session` (an index over the cursors by session, below under the exact
+- `ingest_cursor_session` (an index over the cursors by session, above under the exact
   watermark) was added to the base DDL with no `SCHEMA_VERSION` change, and 0.1.12 keeps schema 30
   for it: a bump fails every installed projection closed until a rebuild, which an index that is
   only added does not need. A projection of an earlier build gains it at its next writer open
@@ -5105,7 +5105,7 @@ a copy taken before the first start of the record of stores.
   once more.
 - The first warm start on 0.1.12 over a format 1 record reads every Claude Code and Codex source
   again, once (their normalizers moved): a line appended to a long session meanwhile is readable
-  when that session's re-read ends (above, under the turn-end notice).
+  when that session's re-read ends (below, under the turn-end notice).
 - A reader of a WAL database rewrites its `-shm`, the daemon's own read-only opens included: a
   digest of an agent's folder taken to show that rosetta wrote nothing leaves `-shm` files out.
   The daemon never takes a `-shm` change as a hint.
