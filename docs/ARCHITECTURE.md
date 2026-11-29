@@ -1184,7 +1184,38 @@ timing.
 > A complete projection no longer re-enters the following disk-progressive scheduler. It is marked
 > Live before serving, arms watchers before a bounded current-inventory skim, then performs one
 > non-blocking queued-hint drain plus forced cursor-relative stat poll. Only changed/new sources
-> stream, and the same effect drain feeds HTTP/WebSocket subscribers. The disk-progressive path
+> stream, and the same effect drain feeds HTTP/WebSocket subscribers.
+>
+> *Amended (2026-11-28): a warm start tails first.* A warm start is live from its first answer.
+> Its work then comes in two passes over the consented runtimes, in their order. First, for each
+> runtime, the daemon arms the watcher, reads the cursors of the census's newest plain
+> transcripts (at most 128; one statement over those paths, never every cursor:
+> `rosetta_store::queries::known_sources`) and builds the runtime's one live runner from them and
+> the names the census took, then catches those up: it stats each kept source once, streams the
+> ones behind their committed evidence, and publishes what they committed. Nothing is read to
+> decide what to tail; nothing is admitted and no session is created. A source is tailed early
+> only when the census names its file, it is a plain transcript read by lines (not one an adapter
+> locates elsewhere), its session is read whole (indexed) and has no other source among those
+> rows, its checkpoint was written by the current normalizer, and the folder policy or selection
+> keeps it (under either, only a session with no parent). `known_sources` has two modes: the
+> sources a runner streams also read the writer version of the first row each projected, because
+> a skim of the file's head gives it and rows that record none take the file's (Claude Code's
+> records with no `version`, Copilot's `SessionStart`); the others never make that seek. Second,
+> for each runtime, the daemon takes the bounded inventory skim as before, journaled into the
+> runner's ledger, and hands the runner its roster and dependency index; the cursors decide what
+> is new, so nothing is streamed twice. Then the metadata stamp is set, first readings run, and the
+> live loop's forced catch-up drains the queued hints and polls; it reads every other source's
+> evidence from its cursor row once, as before. A line appended to a known session while the
+> daemon was down is therefore readable before any inventory starts: on a 30,000-session history
+> whose checkpoints average 4.7 KB, 0.22 s after the write with a cold page cache, against 2.1 to
+> 2.2 s when the first tail read every cursor and 7.5 s when the inventory came first. A line
+> appended while the inventory runs waits for it (0.4 to 0.6 s at that size). With
+> `--json --profile` each runtime prints a `warm-tail` stage line, then a `warm-skim` line, before
+> `live-catch-up`. This early read is for an agent that keeps a session as one plain file: a
+> Codex session, or one kept across several files, is readable once its folder has been looked
+> over (a Codex warm restart at 30,000 rollouts: 7.5 s, below under the live budgets).
+>
+> The disk-progressive path
 > remains for legacy incomplete projection resume and `--stop-after-meta`, but is superseded for a normal fresh app launch. Its listener
 > and public projection exist first, consent
 > precedes all reads, and every runtime is skimmed before streaming. Cold streaming then runs
@@ -1212,6 +1243,9 @@ timing.
 > start's skim read every session that way, one session at a time; it now reads the runtime's
 > readiness in one statement. The index is in the base DDL every open runs and no cold load drops it; a file
 > whose index was removed by hand still answers, each statement prepared without the hint.
+> `crates/store/tests/parent_walks.rs` pins the list of those statements by file, with counts;
+> statistics are gathered only at finalization and rebuild, so no plan may depend on them for
+> this walk (2026-11-28).
 > A re-skim applies only the metadata rows it changes (2026-11-26). It journals its whole batch,
 > as the rebuild replays it onto nothing, but over a live projection that keeps no planned
 > batches it leaves out every session upsert whose columns all equal the standing row's and whose
@@ -1506,6 +1540,10 @@ capture contract explicit.
   hint budget requests another fair pass immediately. Serve publishes committed effects
   after each runner, before visiting the next. Per-runtime stat polls remain on their
   30-second cadence; a dead watcher requests one rescan and then falls back to polling.
+  A tick whose stat poll falls due first settles what the watcher nominated, so a hinted line
+  never waits for the walk; the poll then judges those sources against the cursors that settle
+  committed, and settles what it finds with the rotating audit. The startup catch-up keeps one
+  pass (2026-11-28).
   A poll compares each walked roster file with its cursor's committed evidence — the
   checkpoint's normalizer version and tail-observed length — which the runner holds in RAM
   instead of re-reading and re-decoding every checkpoint (77–94 MB of JSON, mostly adapter
@@ -1580,6 +1618,39 @@ capture contract explicit.
   generation, exactly as a deleted JSONL transcript keeps its rows: an agent's retention
   policy never erases Rosetta's history (product decision, 2026-09-24). Its virtual cursor
   simply sees no further activity.
+  - *A database's plan follows its tables (2026-11-28).* Both the metadata pass and the stream
+    pass list the table names of the copy they read and ask the adapter for the plan for those
+    tables (`AgentAdapter::snapshot_plan_for_tables`); `snapshot_plan`, which knows no tables,
+    only says whether the stream has a plan at all, and is the answer when an adapter does not
+    override the table-aware method (`None` from the table-aware method means "read with the
+    contract plan", and every caller falls back to it). OpenCode is the case: its 1.x store
+    (`session`/`message`/`part`) and its 2.x store (`session_v2`/`session_message`) can share one
+    file, or 2.x can replace 1.x outright by renaming `session`, so a 1.x database gets the 1.x
+    plan, a renamed lineage the 2.x plan, and a database holding both the mixed plan, which reads
+    each 1.x session's rows plus its rows written after the upgrade and never reads the import's
+    copy of a 1.x message twice. The stat gate still answers before any copy, so an unchanged
+    database is never opened to learn its tables. The gate does not record which plan read a
+    database: a mixed database already read under the old plan and unchanged since keeps what it
+    had until its stamp moves, or until a pass admits a new member of it.
+  - *Read in place (2026-11-28).* A database can also be read in place
+    (`rosetta_capture::open_in_place`), for a pass that wants a few sessions of a shared database
+    rather than all of them. The reader opens the agent's file read-only and never creates it (no
+    `SQLITE_OPEN_CREATE`), never as a URI (no `SQLITE_OPEN_URI`, and a path that is not absolute
+    is refused, since the bundled SQLite reads any `file:` name as a URI, so `immutable` or
+    `nolock` cannot skip the locks or the `-wal`), sets `query_only` and the copy's 2 s busy
+    timeout, and runs each read inside one deferred read transaction: the first statement takes
+    the snapshot, every statement of the read sees that one committed state, and nothing is held
+    between two reads, so the agent's writer waits at most one read (in WAL mode, not at all). A
+    busy or locked step rolls back and runs the read again, up to the copy's own bound (400 tries,
+    5 ms apart, each after up to the 2 s busy timeout: about 13 minutes under a lock another
+    connection holds); past it the read is unstable exactly as a copy is. A caller that needs a
+    shorter bound opens with `open_in_place_bounded`. Rows serialize through the copy's own code,
+    so a revision is the same whichever way the rows were read. Opening may create `-wal`/`-shm`,
+    as the copy's source connection does. The copy stays the read for a whole root; a pass that
+    opens only chosen sessions reads a shared database in place by the adapter's bound statements
+    (§ "Stores", each agent under a take-in). A `statement-audit` feature gives adapter tests
+    `audit_statement`: the tables a statement's plan reads from end to end and the columns it
+    reads, found without running it.
 - **Title reconciliation**: bounded metadata emits a ranked `SessionTitle` fact instead
   of relying on file-walk order. Explicit native labels outrank generated labels, which
   outrank prompt/checkpoint-derived fallbacks; same-rank replacements preserve native
@@ -2067,10 +2138,45 @@ no recorded bytes reach the renderer through a rendition URL. A missing base ans
 the kernel refuses (invalid, unsupported or over a limit) 400. The plain URL is
 unchanged: the verified recorded bytes with their own Content-Type, `nosniff` and
 immutable caching, for opening, saving and downloading only. A video member (`.mp4`,
-`.mov`; 2026-11-12) has only that plain URL: the whole file, read and BLAKE3-verified on
-every request, as `video/mp4` or `video/quicktime`. The route has no Range support, so a
-`Range` request gets 200 and every byte, and `?image=` on a video answers 400 like any
-non-image member (`crates/server/tests/http/video_assets.rs`).
+`.mov`; 2026-11-12) has only that plain URL, as `video/mp4` or `video/quicktime`, and
+`?image=` on a video answers 400 like any non-image member
+(`crates/server/tests/http/video_assets.rs`).
+
+*Corrected (2026-11-28): the member route serves byte ranges.* This paragraph said the route
+read and verified the whole file on every request and had no Range support. Since 0.1.12 the
+member route (`crates/server/src/http/members.rs`) answers one byte range of a member from the
+open file (RFC 9110 §14): `bytes=a-b`, `a-` or the suffix `-n`, the end clamped; 416 with
+`Content-Range: bytes */len` for a range that holds no byte; several ranges, another unit or bad
+syntax are answered whole. `If-Range` honours the range only for the member's strong ETag, which
+is its digest; `If-None-Match` answers 304 and is weighed before any range. Every 200 and 206
+states `Content-Length`, `Accept-Ranges: bytes` and the ETag. A member's content is checked
+against its name once and remembered by its file stamp (device, inode, length, mtime, ctime),
+trusted only while both times are at least 2 s older than that check; every request opens the
+file again, so a member that left the disk answers 404 whatever was remembered. The server decodes
+no media: a video's first frame is the client's to draw from small ranged reads, and no duration
+is stored. The `?image=` renditions ignore `Range`. CORS exposes `Content-Range`, `Accept-Ranges`
+and `ETag` to an allowed page's fetch in both access modes (`docs/AUTH.md` §3), so a page reads a
+206 by `fetch`; a `<video>` element reads no CORS headers and plays a member either way. The
+shared cases of `crates/server/tests/fixtures/ranges.json` hold the TypeScript client's
+`parseContentRange` to the server's rules. The clients: TypeScript's
+`readAssetRange(asset, { start, end })` reads one byte range (inclusive, at most 16 MiB) and
+requires a 206 that covers the ask (a whole answer means the daemon does not serve ranges: the
+read cancels it and throws), and `mediaAssetUrl(asset)` is a video member's address on the
+daemon's own origin (mp4 and QuickTime), for a player that streams it by ranges; no address ever
+carries a credential, a host adds the `Authorization` header. Swift's
+`readMember(_:range:maxBytes:)` reads a stored member by byte range under every request rule of
+its other reads (a 200 to a ranged ask is refused and its transfer cancelled, never taken whole);
+`playableMember(_:renew:)` feeds a stored video to AVFoundation as an `AVURLAsset` at an address
+of the loader's own scheme, `rosetta-member://<digest>.<ext>`, whose every byte the loader reads by
+range through the client's own `URLSession`, credential header, protocol check and origin pin
+(each ask read as sequential ranged GETs, the first 64 KiB and each next twice as large up to
+1 MiB, so a transport that buffers a whole answer never holds more than 1 MiB); and
+`firstFrame(_:maximumSize:renew:)` draws a video's first frame. For a video whose index is at its
+front, the first frame of a 64 MiB member was drawn from 196,610 bytes in three GETs (65,538
+through an image generator over a playable member), measured against a stub on one Mac, not over
+a network. A 401 `expired` calls the host's `renew` once per GET: GETs in flight at one expiry may
+each call it, and a host for which a renewal is costly shares one renewal among them. rosetta's
+own app hands the room the daemon's address for an mp4 or QuickTime member.
 `crates/server/tests/http/image_renditions.rs` holds the codec pool's background slot and
 its other slot, and shows eight cached tiles return while the cold bases wait.
 
@@ -2231,6 +2337,12 @@ make. Text, document and HTML members, `.live-images-v1/` and tempfiles are neve
 touched. Neither are video members (`<64hex>.mp4`, `.mov`; 2026-11-12): they are not image
 bases, so the pass removes none, referenced or not, and nothing else collects them
 (§11, image-member retention).
+*Superseded (2026-11-28):* every member kind is collected now, not images alone: after a
+reload's purge of a session that moved, after a store's rebuild, and after `rosettad rebuild` or a
+fresh or resumed RAM publication, rosetta removes every member file (picture, video, PDF,
+canonical document, text, HTML page) that no row, captured page or named canonical document
+names, with the rendition caches this pass removes; a named document it cannot verify defers the
+whole sweep, and warm starts still never sweep (§ "Stores", purge and rebuild).
 Its reference walk is paged by 4,096 message ids with an `instr` prefilter before
 `json_tree`, and caches that are all stale need no scan. It runs on the serve thread and
 cannot be interrupted: a SIGINT during it waits for the scan, and that scan's cost on a
@@ -2860,7 +2972,12 @@ no thread or periodic polling bridge is allocated per socket.
 
 The snapshot's cursor fetches the preceding page directly. HTTP timeline pages
 and exact-row envelopes carry a generation watermark, read in the same SQLite
-transaction as their rows. The TypeScript subscription owns visible rows, held
+transaction as their rows. A session's watermark is read on every timeline page and entry
+read; it seeks the session's cursors on `ingest_cursor_session`, so its cost does not grow
+with the number of sources the projection holds. The index is in the base DDL, kept through
+cold loads, and added to a projection of an earlier build at its next writer open, with no
+schema version change (2026-11-28). The read by turns pages under the same watermark
+(§ "Reading a conversation by turns"). The TypeScript subscription owns visible rows, held
 history, and anchors in one cache, applies live patches to all loaded identities,
 and aborts outstanding reads on replacement. A stale watermark requests a fresh
 snapshot. Notifications coalesce over 16 ms; ordered metadata caches update only
@@ -3155,6 +3272,12 @@ now does too, through a start-time **enrollment file**:
   (serde defaults): `PROTOCOL_VERSION` stays 20.
 - Deferred to §11: live mutation of the enrolled set, and rediscovery without restart —
   the supervisor restarts the daemon when the set changes.
+  *Amended (2026-11-28):* this still holds for a format-1 file. A record in format 2 (a record
+  of stores, each a set of sources with filters by project and by session) is reloaded while
+  the daemon serves (`POST /api/enrollment/reload`), and one store is deleted with the daemon up
+  (`POST /api/stores/{name}/delete`). Both, the record's numbered rules, and what a store is on
+  disk are in § "Stores: a record of stores, source filters, one engine per store" at the end of
+  this document.
 
 ---
 
@@ -3668,6 +3791,63 @@ still require a driver-specific frozen pair or a declared production-weighted ag
 - Memory-first fan-out for live streams (§5.2); DB commit is not on the notify path.
 - Budgets asserted in CI-able bench: full `~/.claude` cold backfill < 5 s per GB of
   transcripts; watch-event → subscriber frame p99 < 20 ms; search p99 < 50 ms warm.
+  *Amended (2026-11-28):* the 20 ms watch-to-frame budget is still unmeasured. The live
+  budgets below are measured and held.
+
+**The live budgets (2026-11-28).** `crates/rosettad/tests/live_budgets.rs` holds six:
+
+| Budget | Limit | What is measured |
+|---|---|---|
+| `append-readable-p99` | 100 ms | from the write to the first timeline read that holds the line, nearest rank over 100 appends |
+| `restart-append-readable` | 2,000 ms | a line appended to the newest conversation while the daemon was down, readable after a warm restart's `ready` line |
+| `restart-known-session-readable` | 1,000 ms | the same measurement, judged against the known-session limit |
+| `added-root-listed` | 2,000 ms | from the `ready` line until every conversation of a root enrolled at that restart is listed |
+| `stop-honoured` | 1,000 ms | SIGINT to exit at six points: mid first import, the ready line, inside the inventory skim, once a restart's line is readable, during an added root's first reading, quiet live; a cold build's reported ledger sync is recorded apart and not charged |
+| `turns-open-one-request` | 1 request | a session of 10,000 rows opens at its end in ONE request of the read by turns (the newest 20 turns, its last prompt and reply inline); its record says `limit` and `measured` (requests), never `_ms` |
+
+How they are held: every leg runs at a small scale on every `cargo test`, timing-free (a ceiling
+means broken, never slow), asserting what holds on any machine (the watcher carries appends, a
+warm start over an unchanged inventory admits nothing, an added root is listed, every SIGINT
+exits 0, a 10,000-row session opens in one request). The timed legs are `#[ignore]`d,
+release-only, and fail once listing every miss:
+`cargo test -p rosettad --release --test live_budgets -- --ignored --nocapture --test-threads=1`,
+on 30,000 conversations with no child session, on 6,000 whose 600 children arrived after the
+first import, on a snapshot of a real history (`ROSETTA_BUDGET_SNAPSHOT`; unset, it prints a
+`skip` record), and on 30,000 Codex rollouts. Knobs: `ROSETTA_BUDGET_WORK`,
+`ROSETTA_BUDGET_KEEP=1`, `ROSETTA_BUDGET_DAEMON` (a control daemon the harness runs). Each run
+prints `budget`, `warm-start` and `stop` JSON lines, a `figure` record for a measurement no budget
+judges, and notes led by `# `: each append's own account read in process (the live runner the
+daemon runs, over its projection and ledger), with the raw ledger's sync said apart; every counter
+a measured restart's stages moved; the cursor table's plans, statistics and page runs; the
+daemon's footprint; the log's length at each stop. Timing gates stay local: shared CI runners make
+them liars.
+
+**Budget 1 is held on a quiet disk.** The daemon makes each batch of lines safe on disk (the raw
+ledger's sync) before it says they are there, and keeps doing so. `append-readable-p99` is held by
+the timed test on a quiet disk, with the sync time reported apart; a run on a shared or busy drive
+records it and is not held for it. The restart promise (`restart-*`) holds for an agent that keeps
+a session as one plain file (the 128 most recent, read by the warm start's first tail); a Codex
+session, or one kept across several files, is readable once its folder has been looked over, and
+its figure is recorded, judged by no budget.
+
+The last figures (2026-11-28, release builds, one run each, on a laptop with the work folder on a
+USB drive shared with other work; the 30,000 run's skim took 21.5 s, so the drive was contended):
+
+| Leg | Append p50 / p99 | Restart readable | Added root listed | Stops | One request |
+|---|---|---|---|---|---|
+| 30,000, no child | 55.6 / 135.4 ms | 284.9 ms | 2,505.4 ms (miss) | 160.8–388.3 ms (the first-import stop 687.8 ms); the quiet-live stop 4,521.6 ms (miss) | 2.7 ms |
+| 6,000, children after import | 38.9 / 219.2 ms | pass | pass | pass | pass |
+| Codex, 30,000 rollouts | | 7,478.8 ms (`figure`) | | | |
+
+On the same drive the sync alone is about 13 to 15 ms an append. Budget 1's tail is not the
+sync: at 6,000, in process, two or three appends in a hundred carry SQLite's WAL checkpoint inside
+their commit (about 300 ms each, once in about 33 appends), and the black box's slow appends sit
+near the projection file's writes rather than inside them; at 30,000 the daemon's own tail
+(100 to 190 ms, often among the first appends) is not located: every one of its slow appends
+wrote no projection file. At join time (2026-11-26) the two restart budgets and the added root were
+green twice each on the 30,000 leg after the first tail read only the newest transcripts' cursors
+(0.22 s after the write with a cold page cache). Budget 5's request takes 2.2 to 2.4 ms (83 KB).
+An old page of a 10,000-row session whose agent records no ends costs 7 ms, 2.5 ms with ends.
 
 ## 8. Workspace layout
 
@@ -3768,11 +3948,11 @@ layer's design is frozen.
 | FTS5 vs Tantivy | detached FTS5 sidecar today; Tantivy prototype remains benchmark-only | revisit with judged relevance + declared/observed query mix + accepted storage margin; FTS5 coherence/crash gates are already implemented |
 | WS vs SSE for streams | WS (bidirectional subscribe/ack) | if consumers end up read-only-simple |
 | Ledger retention | keep forever; segments zstd-compressed since 2026-09-04 (`ledger compact` for older ones); no segment GC yet | compressed ledger > tens of GB |
-| Image-member retention | keep immutable content-addressed members; image GC prunes unreferenced image members and stale or orphan rendition caches after a rebuild and right after a fresh RAM or resumed publication (2026-11-01); warm starts never prune. Video members (`.mp4`, `.mov`; 2026-11-12) are never collected, referenced or not: up to 64 MiB each, and the ledger keeps a copy in every source generation that captured or carried one | `.assets/` growth between those points justifies a ledger-derived mark/sweep under the projection lock, or the post-publication reference scan shows in large-corpus startup time; unreferenced video members (a source deleted or replaced without the file) take measurable disk |
+| Image-member retention | keep immutable content-addressed members; image GC prunes unreferenced image members and stale or orphan rendition caches after a rebuild and right after a fresh RAM or resumed publication (2026-11-01); warm starts never prune. Video members (`.mp4`, `.mov`; 2026-11-12) were never collected, referenced or not: up to 64 MiB each, and the ledger keeps a copy in every source generation that captured or carried one. *Superseded 2026-11-28:* every member kind is collected after a reload's purge, a store's rebuild, `rosettad rebuild` and a fresh or resumed RAM publication (§ "Stores", purge and rebuild); warm starts still never sweep | `.assets/` growth between those points justifies a ledger-derived mark/sweep under the projection lock, or the post-publication reference scan shows in large-corpus startup time; unreferenced video members (a source deleted or replaced without the file) take measurable disk |
 | Grok/Codex priority | after M2 | chopsticks needs them sooner |
 | UDS transport | not in v1 | localhost TCP shows up in profiles |
 | Daemon access control | DECIDED 2026-09-30: open on its listener by default (unchanged); `--token-file` bearer on every route and upgrade; per-session HMAC-SHA256 grants over RFC 8785 JSON with `--grant-key-file`; the Origin rule is the browser guard and never a credential (`docs/AUTH.md`) | a supervisor needs revocation, one grant for a session tree, or UDS lands |
-| Enrolled-set live mutation | the `--enroll` file is read once at start; the supervisor restarts the daemon when a persona is added or retired, or when a kind is checked or UN-checked — the restart re-derives consent from the file in both directions, including out of a pending cold generation (2026-09-12) | a restart per persona change costs the app a visible reconnect, or a persona is created faster than a restart settles |
+| Enrolled-set live mutation | the `--enroll` file is read once at start; the supervisor restarts the daemon when a persona is added or retired, or when a kind is checked or UN-checked — the restart re-derives consent from the file in both directions, including out of a pending cold generation (2026-09-12). *Amended 2026-11-28:* a format-2 record of stores is reloaded while the daemon serves, and a store is deleted with it up (§ "Stores"); format 1 keeps the restart | a restart per persona change costs the app a visible reconnect, or a persona is created faster than a restart settles |
 | Usage outside transcripts | requests an agent never records (Claude Code background title/summary calls) are out of coverage and labelled so (2026-09-22) | an agent records them somewhere Rosetta already captures |
 | Aggregate samples on tiered models | a counted aggregate is estimated as equal requests at its average prompt (2026-09-23); an uncounted one prices only when its prompt tokens cannot have crossed a tier start, otherwise it is unpriced (2026-09-22) | a producer starts reporting per-request usage, or an uncounted producer exposes a count |
 | Residency and regional premiums | a `route` qualifier prices only through a cited overlay premium; otherwise the record is unpriced (2026-09-22) | such routes appear in real data |
@@ -4388,3 +4568,722 @@ it the projects column draws no card. While reading, the step's fraction counts
 the agents whose size is known and names the ones whose size is not (a database or
 document store reports none, a resumed build none at all), where it used to draw no
 fraction when any one was unknown.
+
+## Stores: a record of stores, source filters, one engine per store (0.1.12, 2026-11-28)
+
+Until 0.1.11 a daemon served one projection: every consented runtime read whole into one
+index at `--db`. 0.1.12 lets the enrollment record name **stores**, each a projection of its
+own built from **sources** (an agent kind and a root) with **filters** by project and by
+session. A store is a folder: it is built, served, reloaded, rebuilt and deleted alone, and a
+record of one format-1 store still runs byte for byte as before. The code is in
+`crates/rosettad/src/stores/` (the record, paths, the set, reload, delete, rebuild, the
+split), `crates/pipeline/src/selection.rs` (the model) and `crates/pipeline/src/meta/`
+(what a pass opens), and `crates/server/src/{stores.rs,hub.rs,health/across.rs}` (the
+serving side). Every route below is in the API pages (`docs/site`).
+
+### The record, format 2, and its rules
+
+`--enroll FILE` may name a record in a second format, read by `serve` alone:
+
+```
+Record  = { "format": 2, "stores": Store[], "delete"?: StoreName[] }
+Store   = { "name": StoreName, "sources": Source[] }
+Source  = { "kind": string, "root"?: string, "label"?: string, "include"?: Filter | null, "exclude"?: Filter }
+Filter  = { "projects"?: string[], "sessions"?: string[] }          // both default []
+StoreName matches ^[a-z0-9][a-z0-9-]{0,62}$
+```
+
+Unknown fields are ignored at every level. The rules are numbered, and code and tests cite
+them by these numbers (`selection.rs` cites rules 1, 3, 4 and 7):
+
+1. **Order is precedence.** A session belongs to the FIRST store in `stores` order with a
+   source over its runtime that selects it. Each store reads its own selection less what
+   earlier stores select over the same (kind, root).
+2. **`kind`** is a registered adapter kind. **`root`** absent is the kind's own root, whose
+   runtime id is minted from the layout's `~` form, so its ids equal a format-1 discovered
+   runtime's. A spelled root is absolute, with no `~`.
+3. **Selection**, judged on the session's ROOT session (a child goes where its root goes):
+   `(include absent or null OR id ∈ include.sessions OR cwd under include.projects) AND
+   id ∉ exclude.sessions AND NOT (cwd under exclude.projects)`. `id` is the agent's own
+   session id; "under" is `CwdExclusions`' rule, lexical and on component boundaries, as
+   `exclude_cwds` matches. A root session with no recorded working folder matches no
+   project clause, in `include` or in `exclude`.
+4. **`include` absent or `null` reads the whole root; `include` present reads exactly its
+   lists.** `{}` and `{"projects": [], "sessions": []}` select nothing and open nothing.
+5. **Find by name, then verify.** A source with an `include` opens only what its filters pick
+   by name or by a bound query, checks each picked file against its name, and refuses a
+   mismatch (counted, and said on stderr). What a refusal withholds is below.
+6. A store may have no source: it serves empty. Store names mean nothing to rosetta. Names
+   beginning `_` are the daemon's own (`_home`, `_legacy`) and are refused in the record.
+7. **`include.projects` is never refused.** It is applied to what a pass opens when the
+   adapter can name a folder's sessions (by names: Grok, Kimi Code; by a column query:
+   Codex, Hermes, OpenCode, Antigravity), or when some source of the record over the same
+   (kind, root) has no `include` (that root is read whole anyway, so the match on the
+   recorded folder is sound for every agent). Otherwise the clause is skipped, with one
+   stderr line per runtime, and `include.sessions` still applies. A skipped clause limits
+   what a source OPENS, never what its store KEEPS: whether a session a store already holds
+   still belongs to it is judged by rule 3 in full, on the working folder the store
+   recorded. Such a session stays listed and served, and is read no further until a
+   selection opens it again.
+8. **Roots** are compared as spelled, lexically, on component boundaries (`.`, `..` and a
+   repeated `/` resolved as `normalize_root` resolves them; no link is read), while a root's
+   id and what is walked keep its spelling. A root equal to or nested with the kind's own
+   root is refused ("leave `root` out"). One spelling twice in one store is refused; one
+   spelling in two stores is one runtime, read by the later store less what the earlier
+   selects. Any other two roots that are one path or nest are refused, whatever their kinds,
+   so one root is walked by one source. A root that does not exist, or is not a directory,
+   is not refused: its source reads `missing` and the daemon prints one line beginning
+   `warning: ` (never `--enroll`, which is the head of a refusal). A root that holds a NUL
+   is refused as a relative root is.
+9. **Bounds.** At most 100,000 ids in a `sessions` list and 4,096 entries in a `projects`
+   list. A session id is 1 to 256 bytes with no `/` and no NUL. A project is an absolute
+   path, normalised as `exclude_cwds` is.
+10. **`delete`** names stores whose folders the daemon removes at every start and every
+    reload. It is idempotent, and may not name a store the record keeps.
+11. Format 1's keys (`enabled_kinds`, `runtimes`, `exclude_cwds`) are refused in format 2.
+12. **Format 1 keeps working byte for byte.** It reads as one store, `_home`, at today's
+    paths: each enabled kind (no root) and each `runtimes[]` entry is a source, every source
+    leaving out `exclude_cwds`. Format 2 never waits for consent: every source is consented
+    by being in the record, `awaiting_consent` does not occur, `/api/discoveries` answers the
+    counts of every kind's own root, and `POST /api/runtimes/enable` answers 400.
+13. Format 2 is for `serve` only: every other command refuses it ("unsupported enrollment
+    format 2 for this command"), and a daemon refuses a format it does not read ("this
+    daemon reads formats 1 and 2").
+
+Every refusal is one line, `--enroll <path>: <where>: <reason>`, as format 1's are, so a host
+parses one shape. `<where>` names the store (`store "<name>"`), the source (`store "<name>"
+source #<n> (kind "<kind>", root "<root>")`, `<n>` 1-based, the root `{:?}`-quoted, the
+kind's `~` form when `root` is absent, `""` for an unknown kind with no root) or the delete
+entry (`delete #<n> ("<name>")`); it is absent for a refusal of the whole record (another
+format, format 1's keys). `crates/rosettad/tests/fixtures/enrollment/format2.refusals.json`
+holds one record per refusal case and five accepted rows (a missing root, unknown fields at
+every level, `include: null`, `include: {}`, a store with no source); a host holds its own
+copy of that file case for case.
+
+`Record::parse` given a format-1 text says so in format 1's own words. A drive or UNC root
+(`C:\x`, `\\server\x`) is refused on a POSIX host. The daemon's hosts are unix: the member
+route's file stamp has a device and an inode, and nothing in this release is built for another OS.
+
+### Selection and take-in: two questions, kept apart
+
+`crates/pipeline/src/selection.rs` is the model, pure (it reads no file and asks no
+adapter). *Selection* (`EffectiveSelection::selects`) decides whether a session belongs to a
+store, on the folder the store recorded, the same way for every agent; keeping, ownership
+and a move between stores are judged by it. *Take-in* (`EffectiveSelection::take_in`) is what
+a pass may OPEN: nothing is listed for a source whose root is read whole (every session's
+metadata is read, then selection keeps what is the source's); otherwise only the named
+sessions, and the sessions of named folders where the agent can name them without opening
+others (`TakeIn.excluded_projects` keeps a left-out folder unopened, so a pick by project
+never opens a folder the source leaves out). A pass looks its runtime up in
+`IngestOptions.selections` and gets one of four answers: *plain* (no selection: the path
+every format-1 enrollment takes, unchanged), *whole*, *selected*, or *nothing* (a runtime the
+record does not name reads nothing). The adapters' answers (`named_path`, `project_take_in`,
+`folder_of_path`, `bound_plan`, `database_owner`) are consulted only by the meta phase that
+applies it. Format 1 keeps `selections: None` and its `exclude_cwds`.
+
+### The metadata phase under a selection: find by name, verify, judge on the root
+
+The metadata phase reads only what a runtime's source selects (`crates/pipeline/src/meta.rs`,
+`meta/pick.rs`, `meta/verify.rs`, `meta/bound_db.rs`). With no selection it reads every
+claimed file, as before. A source that reads its root whole, or whose root another source
+reads whole, skims every file as before and then keeps only the sessions its filters select.
+A source with an `include` is never read whole:
+
+- **Pick.** Its files are picked by their names (`AgentAdapter::named_path`), and, for an
+  agent whose folders carry a working folder's name, by its small folder index files, read
+  whole up to 4 MiB each and at most 32 MiB in all in one pass; past either bound the project
+  clause is skipped and said, never widened. Only picked files are opened; an agent that
+  names no path reads nothing. A path is picked by session only when the root of its tree,
+  as the names teach it, is taken in: naming a child whose root is not taken in opens
+  nothing of that tree, and the child is counted in `sessions_not_found`. A name picks a
+  file; it is never evidence of ancestry.
+- **Verify.** Every picked file is held to its name. A file whose content names another
+  session, or (picked by project alone) reports a working folder outside the taken-in
+  projects, is refused and counted once in `files_mismatched`.
+- **What a refusal withholds.** A transcript whose name gives its session
+  (`NamedPath.session` is `Some`) and whose content names another is refused *alone*, before
+  anything of it is merged: no row, no op, no project hint and no source; it lends its
+  location to no other source, is no candidate of a held cursor and no base of another
+  transcript. The session its content named is judged by its own sources, and is withheld
+  only when the pass verified none. Every other mismatch withholds the session the content
+  named *with every source of it*, in that pass: (a) a name that gives only the tree
+  (`session: None`, or a document's member) whose content is of another tree, because a
+  pass merges a session's sources into one row keyed by session and a stray's part cannot
+  be taken back out after the read; and (b) a file picked by project alone whose content
+  reports a working folder outside the taken-in projects. (c) A withheld session the store
+  already holds loses nothing the store holds: it is reported in `excluded_sessions`, an
+  interrupted capture of it is retired, and it is read again at the first pass in which the
+  mismatch is gone. So a stray file under another session's folder can keep a chosen session
+  out until it is removed: an adapter gives `session: Some(<id>)` wherever the path itself
+  carries the session's own id, so that the first case applies and (a) is as small as the
+  agent's layout allows.
+- **Judge on the root.** Every session is judged on its root session, by the root's own id
+  and recorded working folder, so a child goes where its root goes. Select reads this pass's
+  rows, then the store's, never the links the names taught the pick: where an intermediate
+  parent's transcript is gone and neither this pass nor the store links it to its root, a
+  child of a taken-in root is judged on that parent and withheld (reported in
+  `excluded_sessions`). This *pruned-parent* case reads less; it is the closed side. Per agent
+  it is below.
+- **What is not kept** leaves the pass before anything is journaled: no row, no row standing
+  in for an ancestor, no source to capture, nothing in the raw ledger. It is reported, never
+  counted as discovered, and an interrupted capture of it is retired. A session the store
+  already holds that a pass did not pick is not touched.
+- **Bases.** A picked transcript that continues a base transcript nobody picked finds that
+  base by the source id in its name and reads only its first record. A path the pass refused
+  is no base. An open or read error of a base the pass did not pick, other than a stop, ends
+  the walk with the view incomplete; a file the pass picked still fails the pass.
+- **Recheck.** A live recheck re-reads only the sources it re-read before, holds them to the
+  same names, and keeps what the source selects; a mismatch at a recheck asks for a full
+  admission, which counts it.
+- **The door for later stages.** `MetaReport::considered(path)` answers whether this pass
+  opened or deliberately passed over a path; a member of a shared database, keyed
+  `<db>#<native id>`, answers true only when the pass's database selection holds that id. A
+  cold-stage resume and the disk cold engine's hints ask it (below).
+
+`sessions_not_found` counts the native ids of `take_in.sessions`, less those a database
+confirmed, plus a database's own `not_found`, that no picked path's name gives and whose
+folder the source does not leave out; an id whose folder the source leaves out is in
+`excluded_sessions` instead.
+
+### Each agent under a take-in
+
+- **Claude Code** names every file of a session after the session that holds it: a
+  transcript after its own id, a subagent's transcript and sidecar after its root session's
+  folder and its own agent id, a workflow run's snapshot and journal after the session that
+  ran it. So a take-in of chosen sessions picks their files by name, opens no other
+  session's, and holds each picked transcript to the id its name gives. A take-in by project
+  applies to Claude Code only where some source reads the whole folder, on the working folder
+  each transcript records: the project folder's name is a slug that cannot be read back. The
+  pruned-parent case reads as KEPT: every source of a child names its root (the sidecar in the
+  root's folder, the root's own transcript, the `sessionId` of every record), so the child is
+  judged on the root its own content names.
+- **Codex.** A thread's rollouts are found by their names in every form (active or archived,
+  plain or `.zst`): `named_path` answers the same name for a rollout's logical path and each
+  physical form. Its row, its children and its folder are read from the state database in
+  place, bound to the chosen ids (no copy). Children are the spawn edges Codex recorded and the
+  parent a subagent's `source` names; a child is judged on its root by the rows (the state
+  database's parent, or the parent a rollout's opening record names). A take-in by project
+  applies through the threads' folder column. Limits: a thread a spawn edge records under a
+  chosen thread, while its own row and rollout name no parent, is read for its name check and
+  then left out (a whole read keeps it as a root). A guardian review is linked to its parent
+  only by its rollout's opening record, so one no spawn edge records is not reached from its
+  parent's id, and a take-in of the parent does not bring the review's usage. The children
+  statement's `source` half reads every thread's id and source (no index serves a JSON path).
+- **Grok Build** names each session's folder after the session and keeps a subagent's record
+  in its parent's folder: `updates.jsonl` and `summary.json` name their session, and
+  `subagents/<child>/meta.json` names the child and teaches that it hangs under the parent,
+  so the child's own folder comes with its root. A stray copy of `updates.jsonl` named for
+  another session is refused alone; a stray `summary.json` or `meta.json` withholds the
+  session its content names for the pass (case (a) above). A subagent's files are judged on
+  the root the names link it to, never by the subagent's own folder: under a take-in by
+  project with a left-out folder, a taken-in root's subagent in a left-out folder is read with
+  it, and a left-out root's subagent in a taken-in folder is never opened. A take-in by
+  project reads the working folder from the folder's name, percent-decoded, or from its `.cwd`
+  marker where Grok wrote one (a folder whose encoded name would pass 255 bytes); a name that
+  is no absolute path is no folder. The pruned-parent case reads as kept while the parent's
+  record stands in the root's folder, and as not picked once that record is gone.
+- **Kimi Code** keeps a session's conversation, each subagent's and the session's state in
+  one folder named after the session: `agents/main/wire.jsonl` and `state.json` name the
+  session, `agents/<agent>/wire.jsonl` names its subagent `<session>/agents/<agent>`. The
+  workspace folder above it is a slug and a hash of the working folder, which cannot be read
+  back, so a take-in by project reads Kimi Code's own two indexes whole, for the folders
+  alone: `workspaces.json` (a workspace's `root`) and, where a workspace is not there,
+  `session_index.jsonl` (the session's `workDir`). rosetta keeps nothing of them. With neither
+  index the project clause is skipped and said. The pruned-parent case reads as kept: the state
+  in the root's folder and every wire's path link a subagent to its root.
+- **Databases (Hermes, OpenCode, Antigravity, Copilot).** Under a take-in an agent's database
+  is never copied: a shared one is read in place by the adapter's bound statements
+  (`AgentAdapter::bound_plan`), whose `?1` is a JSON array of native ids: the session rows of
+  the whole plan for exactly those ids, the direct children of a set of ids, and every
+  session's id and working folder for a take-in by project, nothing more. Each statement's rows
+  equal the whole plan's for the same ids, so a session's revision is the same whichever way it
+  was read. `sessions` and `confirmed` hold a session only when its root, by the database's
+  rows, is taken in; a child conversation named alone opens nothing. A project clause no
+  database can apply in a pass is said (`project_unsupported`). A busy member read in place
+  ends its group as the copy path does. Hermes walks each chosen session's parents up to its
+  root; OpenCode answers in the shape its tables pick (1.x, 2.x, or 2.x beside the 1.x tables
+  it was upgraded from), reading an imported session from its 2.x row; Antigravity binds its
+  shared summary index, names a conversation's own database by its path (`database_owner`),
+  reads that database whole and keeps it only when it lists its owner alone, and keeps a file
+  of the conversation's folder (`brain/<id>/…`) only once a database confirmed the id (its
+  `NamedPath.owner` is the conversation's own id, root or child); Copilot's session store is
+  read bound through its session index. Three counters of the pass's instrument say what it
+  did: `database copies`, `database reads in place`, `database full-scan steps`.
+- **Pi** names no folder. A Pi fork and a detached Copilot child are not reached from a
+  parent's name: a take-in of a session does not take its forks; a whole read does.
+
+### The live runner under a selection
+
+A live runner reads under its runtime's selection as an inventory does. Every gate a folder
+policy opens (the bootstrap inventory of a runner handed a roster, the hint mapping that
+compares changed paths with the roster, the recheck of a source whose new lines may move its
+session out) also opens under any selection that is not plain. A watcher hint or a poll
+sighting of a path the roster does not hold is kept by the selection first: with none, or
+under one read whole, as before; under one that opens only chosen sessions, or for a runtime
+with no selection, only when the names the last inventory picked by admit the path, so before
+the first inventory nothing is kept. A refused hint is counted ignored and opens nothing; a
+refused sighting is not even stat-read. A warm start's first tail keeps only what a pass would
+read: a session with no parent that the selection selects on the folder the store recorded
+and, under a selection that opens chosen sessions, whose own name opens it alone and that is
+taken in by its id or by a folder the agent names (a name that waits for a database to confirm
+it keeps nothing early; where the inventory then skips the project clause, a session kept here
+by its folder is read on for the seconds before the inventory hands over, and the inventory's
+roster drops it). A runner takes a new selection while it runs (`LiveRunner::reselect`): one
+admission under it, and a list of the root sessions it admitted, those it no longer selects
+(kept as they are, read no further) and the named ids it found nowhere. The disk-progressive
+engine's mid-backfill hints keep to a store's selection the same way: a hint on a path the last
+inventory did not consider starts no inventory. A warm start writes its inventory's metadata
+batch to a store's ledger on every start, whole or selected; a restart with nothing new adds no
+source record. A runtime row written by a pass whose source takes in only chosen sessions or
+projects stays `enabled = false`.
+
+At a resumed cold build, a source left unsealed that this start's pass did not consider (a
+store that takes in chosen sessions did not pick it, or picked it and refused it as a mismatch)
+is retired, not closed as vanished: its file is still there, its staged prefix stays unsealed,
+its generation is reserved, its session keeps what the replay gave it and is not held streaming
+for it. A store's rebuild accepts such a raw-only source when the store reads that runtime under
+a selection; under no selection a raw-only source still refuses the rebuild.
+
+### Where a store lives, and one engine per store
+
+Store `N` is one folder, `<db>.stores/N/`: its projection `store.db` and its ledger
+`store.ledger`. Every other path of a store (search sidecar, media members, lock, cold control,
+staged ledger, recovery) is today's function of that projection, so deleting the folder deletes
+the store whole (`crates/rosettad/src/stores/paths.rs`). A folder being removed is first renamed
+`.deleting-N-<ms>`. A format-1 record is one store, `_home`, at today's paths: nothing moves.
+
+`rosettad serve` is two halves (`serve::serve` and `serve::engine::run`). The daemon's half reads
+the flags and the record, admits the access policy and the export root, makes the one
+subscription hub, and owns the transport: the async runtime, the listener, the ctrl-c handler,
+the router, the announcement file and the ready line. A store's half, one engine, owns everything
+of one projection set: its exclusive projection lock, the resumed or archived cold generation and
+its `recovery:` lines, the choice between a fresh RAM build, a warm live start and the disk
+`ColdEngine`, the store and its read router, cold control, the footprint meter, health, the roll
+call and consent, the boost ledger, the search sidecar and its worker, discovery, the live loop
+and every closing line. The engine hands the transport its parts once they exist; the transport
+binds, arms the stop signal and says ready before any engine reads an agent file. A format-1
+daemon runs one engine, for `_home` at its `--db` paths, and the store's name appears on no
+surface.
+
+With a record of stores, the daemon runs one engine per named store, each on its own writer
+thread with its own lock, instrument and health. Nothing is written at `--db` itself, and
+`--ledger` is refused (it names `_home`'s ledger alone). The daemon holds `<db>.lock` for its
+whole life, so two daemons never serve one data root. Every store hands its parts to ONE
+transport, which binds once, when every store has, and prints one ready line; a store that fails
+before that fails the daemon. At most one fresh build runs at a time across the daemon: a store
+waiting its turn serves what it holds and lists `building`, a store that starts warm never waits,
+and each build's `milestone:` lines end ` store=<name>`. One ctrl-c stops every engine; the
+daemon joins every writer before its lock goes. A daemon of one store answers the store routes
+itself: one store, `_home`, whose sources are what its engine reads (the kind's own roots it was
+given consent for, and the file's enrolled roots with their labels); its reload answers 400 and
+it deletes nothing.
+
+### The hub and the server across stores
+
+The hub's metadata mirror is one partition per store, in record order, each a `MetaMirror` of its
+own with its own admission barrier and library revision, merged into the one view that
+`/api/sessions`, `/api/projects`, `/api/runtimes`, the meta snapshot and `/ws/meta` read. The
+names it is given are every store the daemon SERVES, in record order: the record's stores, then
+each folder the record no longer names (served read-only), and `_legacy` while a split runs. A
+session is answered from its **owner**: the first store in that order that holds it listed and
+published (its row resident with a stream state other than pending), or, when every holder still
+has it pending, the first that holds it at all. A store whose sources would select a session it
+does not hold yet never owns it, so every per-session read reaches a store that has the rows; the
+selection decides what a reload copies, never which store is read. A project is the first
+holder's row with every holder's root paths; a runtime is the first holder's row, enabled when
+any holder's is. Each store's mirror computes its own diffs; the hub recomputes the merged row
+each diff names and publishes it only when the merged row changed. A store's session traffic for
+a session another store owns is neither ringed nor delivered, so two stores that hold one session
+never send two streams; when a session's owner moves, its ring is renewed and every reader of it
+gets one resync and re-snapshots from the store that now has the rows. Removing a store drops its
+partition, recomputes every row it held, raises one resync on every meta subscriber and on every
+reader of a session it owned, and publishes no mutation. An engine invalidates only the session
+ids the hub gives its own store. A store that starts while the daemon serves is rewarmed
+(`Hub::rewarm_store`). A writer changes the hub first and the set last (a reorder calls
+`hub.set_stores` before `stores.set_order`); an add is the one exception (`stores.insert` first,
+so a handle exists before its partition can own a session). The store set keeps a generation
+(`StoreSet::generation()`).
+
+The artifact library's revision is one store's own; over several stores it is the sum of (each
+store's revision + 1), so any store's change and any store's removal moves it, and a pass
+announces it once when it moved, or when a store lifts its admission barrier. When a store joins
+or leaves the served set the value moves with no announcement until the store's rewarm announces
+the new sum. A daemon that names no store has one partition, `_home`, and the hub is byte for
+byte what it was.
+
+Every per-session route and socket is answered by the store that owns the session. A member is
+served from whichever store's media folder holds it, and its renditions are made and kept in that
+store's folder; one daemon renders at most four images at once across all stores. The library
+(`/api/artifacts`) over several stores is one merged walk, newest first, each row from its
+session's owner; its cursor binds the store set's generation, the summed library revision and the
+served stores' names, so any store's change, or a store added, removed or reordered, answers 410.
+Heatmap, usage, a day's usage and pricing's coverage are summed over the stores by their key; a
+contribution row is its owner's; while any store is unpublished they answer `not_ready`. A
+session two stores both hold between a move's copy and its purge is counted in both stores'
+figures until the purge. Activity reads each session's turns from its owner; a cold run's routes
+are answered by the store whose run it is.
+
+Search across stores asks every store's backend with the caller's own limit and merges the hits
+best first (bm25 rank ascending, then timeline id), dropping any hit the owner rule refuses, then
+cuts to the limit. A store that is building is still searched for what it can serve; while any
+store builds (or failed while another did not) search says `catching-up`, never `building`, so a
+reader keeps full text on, and a failed store's own state is said by `GET /api/stores`. bm25
+statistics are per index, so the order across stores is approximate.
+
+`/api/status` over several stores folds each store's health in record order
+(`crates/server/src/health/across.rs`): `daemon.stores` lists each named store (name, state,
+phase, `canonical_ready`, `metadata_ready_at`); runtime and backfill rows carry `store` and are
+keyed by (store, runtime id); the top-level phase is live only when every named store is, else the
+first store's that is not; `metadata_ready_at` is the latest, `null` until every named store has
+one; storage is summed when every store has measured; memory is the process's own. A retired or
+deleting store is listed and holds nothing back. A daemon of one store answers exactly as before,
+with no `daemon.stores` and no `store` on any row, so a reader takes their absence for one store.
+`HubStatus.meta_events` counts diffs made, a store's warm among them, not diffs delivered.
+
+The four store routes need the bearer (no grant opens them): `GET /api/stores` lists the store
+folders on disk, named by the record or not, each with its state, sources, owned sessions, size and
+readiness, plus `legacy` and `split` (below); `GET /api/stores/{name}/sessions` pages one store's
+top-level sessions (native id, working folder, first and last activity; 1 to 5,000 a page, by
+`next`). A store's `canonical_ready` there is false from a reload that adds a source to it, or
+widens one, until the engine started under the new record has finished its inventory; its
+`state` stays `live`, and a reload that only narrows, moves or changes nothing leaves the flag.
+
+### Reload, delete, rebuild
+
+**Reload** (`POST /api/enrollment/reload?wait_ms=N`, 0 to 10,000, default 2,000;
+`crates/rosettad/src/stores/reload.rs`). The record file stays the one truth: the reload reads it
+again at the path the daemon started from and applies it while the daemon serves. A record that
+does not stand changes nothing (400, with the record's refusal line); a record of another format
+needs a restart (409). New stores start. A store whose sources or selection changed reads under
+the new record: when only its filters changed and it reads live past its inventory, its running
+engine takes the new selection (`reselect`); any other changed store starts again warm, admitting
+what is newly selected and reading again nothing it holds, while its old handle answers every
+read. The answer waits up to N ms for each newly named session to be listed by its store. A
+session that MOVED (its store no longer takes it, and another store of the record takes it and
+holds it listed and published) is purged from the store that lost it, and every read of it
+answers throughout. Nothing is purged without a move: a session no store takes stays where it is,
+and one whose file is gone cannot be copied, so it never moves. A store the record leaves out is
+deleted when `delete` names it, else retired and served read-only. Limits: a move whose copy is
+not listed within the wait is purged at a later reload or rebuild; a newly named id that matches
+no file reads `pending`, never `absent`; the first warm start of a store that takes chosen sessions
+writes to its ledger once.
+
+**Delete** (`POST /api/stores/{name}/delete`; `crates/rosettad/src/stores/delete.rs`) deletes one
+store with the daemon up, once the record no longer names it in `stores` (409 while it does; 400
+for `_home`; `_legacy` 409 while a split runs). The store stops, leaves every list and route
+(meta readers resync; a reader of one of its sessions resyncs and reads another owner or
+`not_found`), and its folder is renamed aside and removed; the answer says whether the removal
+finished within five seconds, and the next start finishes any that did not. A name in the
+record's `delete` is deleted at every start before the first answer. A daemon whose last store was
+deleted keeps serving, as a daemon of no store, until it is stopped. The agents' own files are
+never touched.
+
+**Purge and rebuild.** `Store::purge_sessions` removes session trees from one projection as a
+projection that never held them reads: every session-keyed row, the tree's sources and what they
+projected into any session, its usage buckets, and each project left with no session; the raw
+ledger keeps the bytes. A store whose projection is on another schema is rebuilt from its own
+ledger by its engine before it opens, in the daemon's one build turn, while the other stores serve
+(it lists `rebuilding`, then joins); `rosettad rebuild --db P --enroll F --store N` does the same
+with the daemon down (`crates/rosettad/src/stores/rebuild.rs`). After the replay, a session the
+store no longer takes, which another store takes and holds, is purged again, so a moved session
+never returns. The rebuild gives each cursor its file's native tail wherever the file still holds
+exactly what the ledger replayed (where the store's source walks the files, the kind's own root
+over the home included; a transcript its adapter locates, such as an archived Codex rollout, is
+read through the input the adapter names), so the warm start after it reads no source again; a
+file that changed is read again, and one that is gone keeps its session from the ledger.
+`rosettad rebuild` in format 1 does not yet reattach tails.
+
+Every projection member kind is collected now, not images alone. After a reload's purge of a
+session that moved, after a store's rebuild (once at its publication and once at its purge of what
+it gave up), and after `rosettad rebuild` or a fresh or resumed RAM publication, rosetta removes
+every member file (picture, video, PDF, canonical document, text, HTML page) that no row, captured
+page or named canonical document names, and the rendition caches image GC removes; a named
+document it cannot verify defers the whole sweep. Warm starts still never sweep. The ledger keeps
+every member's bytes, so a replay writes one back where a row names it.
+
+### The split: an index of one store becomes the record's stores (one way)
+
+The first start of a record of stores over a data root that holds a single-store index (a
+projection at `--db` and no `<db>.stores/split.json`) splits that index into the record's stores
+(`crates/rosettad/src/stores/split.rs`). The old projection keeps answering, read-only, as the
+store `_legacy`, last in precedence, while each store is built **from the old index's own
+ledger** rather than from the agents' files, because a session whose file the agent has removed
+exists only there. Before anything is decided, an interrupted recovery of an incomplete first
+projection (`<db>.restart.json`) is finished, and the split is decided on what it leaves. One pass
+per runtime ledger reads the session facts from the metadata batches, gives every top-level
+session to the first store whose sources and filters take it (a child follows its root), and
+copies each raw record, document and generation seal into that store's ledger, with each metadata
+batch filtered to what the store holds. Before it copies, the split measures the stores' volume:
+one with less room than the old set's size copies nothing that start. Each store's projection is
+then rebuilt from its own ledger, with its cursors given their files' tails (above), so the warm
+start that follows reads no source again. Stores join as they finish, and each takes precedence
+over `_legacy` for what it holds.
+
+When the last store has joined, after the daemon is ready, `_legacy` stops being served and the old
+set (the projection with its `-wal`, `-shm` and `-journal`, the ledger and its `.staged`, the search
+sidecar, the media members, the cold control; never the lock, the stores folder or the parent) is
+moved under `<db>.stores/.legacy/`, and `<db>.stores/split.json` records the end and the number of
+top-level sessions no store took (`unassigned_sessions`, counted from the disk: every top-level
+session of the old projection or the old ledger that no store's projection holds; when part of the
+old index could not be read and the count found nothing, it says one, so the remnant is never taken
+for empty). Those sessions are kept only in the remnant: nothing serves them and nothing writes to
+it, and `POST /api/stores/_legacy/delete` removes it (409 while the split runs). `GET /api/stores`
+says `legacy` (`serving`, then `kept` with its size) and `split` (`running` with
+`stores_done`/`stores_total`/`unassigned_sessions`, then `done`; `null` at a later start), and a
+store still waiting reads `splitting`. A reload during the split answers the split's progress; a
+store still splitting takes the new record when its engine starts, and the sessions it names read
+`pending`.
+
+The split runs at every start until `split.json` exists, as long as anything of the old index is
+left (its projection, its ledger or a staged generation at today's paths, or a `.legacy` an end
+began); an end stopped part way is finished by the next start, and an end that fails is said and
+`_legacy` is served again. A store folder the split began and did not finish (`split-started`
+without `split-done`) is removed and built again; the old set, only ever read, is unchanged. A
+runtime ledger the split cannot name or read is passed over with a line (its sessions stay in the
+remnant and are counted); a store the split cannot write fails alone and is built again at the
+next start, while the others go live.
+
+**The split is one way.** Once it has run, no older daemon reads the data root (its index has
+moved), and no reverse path exists. A data root an older daemon must read again is restored from
+a copy taken before the first start of the record of stores.
+
+### Notes for this release
+
+- `ingest_cursor_session` (an index over the cursors by session, below under the exact
+  watermark) was added to the base DDL with no `SCHEMA_VERSION` change: a projection of an earlier
+  build gains it at its next writer open, and a projection opened by both builds carries the index
+  either way. No round trip from 0.1.11 to 0.1.12 and back has been run.
+- A reader of a WAL database rewrites its `-shm`, the daemon's own read-only opens included: a
+  digest of an agent's folder taken to show that rosetta wrote nothing leaves `-shm` files out.
+  The daemon never takes a `-shm` change as a hint.
+
+## Reading a conversation by turns (0.1.12, 2026-11-28)
+
+A client that draws a conversation wants turns, not rows: a person's prompt, what the agent did
+about it (closed), its reply, and how the turn ended. 0.1.12 reads that from the canonical rows as
+they are, with no column, index or schema change, and the protocol stays 30: every addition is
+additive, and the wire golden pins each new shape under a key of its own while the `frames` and
+`mutations` lists other clients count stay as they were.
+
+### The turn-end notice and the MCP convention
+
+A turn's end is a canonical notice, `turn_ended`, with an `outcome` of `finished`, `failed` or
+`stopped` and an optional `reason` of at most 512 bytes (the agent's own words for a failure or a
+stop), written as a `system` row after the turn's last row by the adapter that can see it. When a
+turn records several ends, the last one stands.
+
+- **Claude Code** writes no record that says how a turn ended (its `turn_duration` record carries
+  only a duration), so rosetta reads it from three records it does write. An assistant record whose
+  stop reason is terminal (`end_turn`, `max_tokens`, `stop_sequence`, `refusal`) ends its turn
+  `finished`; the end is keyed by the response, so a response persisted as several records ends its
+  turn once, after the last of them. The record Claude Code writes in place of a reply when the API
+  call failed (`isApiErrorMessage`) ends its turn `failed`, with its text, bounded to 512 bytes, as
+  the reason, and is no longer shown as a reply. The record a person's interruption leaves
+  (`[Request interrupted by user]`, with no `turnOrigin`) ends the turn `stopped` and is no longer a
+  prompt, so it opens no turn; tool results in it still close their calls.
+- **Codex** names each turn (`task_started`, the turn's `turn_context`) and closes it
+  (`task_complete`, `turn_aborted`). Every row of a turn carries it: the person's prompt opens the
+  turn as `human_turn`, every other row is the turn's `agent_cycle` under the turn's id, and a row
+  Codex wrote before any turn id keeps a group of its own. The end is `finished` for
+  `task_complete` and `stopped` for `turn_aborted`, with the reason Codex gave unless it is
+  `interrupted` (a person's stop). Codex records no failed turn that rosetta has evidence for, so a
+  Codex turn never reads `failed`.
+- **The other agents** record no end rosetta reads yet; their turns read by the rule below.
+- **MCP.** A tool of an MCP server keeps its native name and carries `namespace: "mcp"` and the
+  server's name as `provider` (`NativeToolRef`). Claude Code's `mcp__<server>__<tool>` is the first
+  adapter to fill them. The turn read counts a run's MCP calls by server from those two fields.
+
+Claude Code's normalizer is at 40 and Codex's at 23: the first start of a 0.1.12 daemon reads every
+Claude Code source and every Codex rollout again, once.
+
+### The read by turns, in the store
+
+`rosetta_store::turn_read` (the protocol re-exports its shapes). A turn runs from an opener (a
+`user` row, or a row of a `human_turn` or `parent_invocation` group) to the row before the next; the
+rows before a session's first opener are a turn with no prompt, keyed by its first row; every other
+turn is keyed by its opener's `timeline_id`, stable across pages and live changes. An adapter that
+gives one of those two group kinds to any other row type changes the room's rule in the same change.
+
+- **A turn** (`ConversationTurn`) carries its prompt row and up to 64 parts, the newest kept
+  (`parts_omitted` counts the rest): replies, requests and compactions as whole rows, and every
+  other stretch (tools, thinking, collaboration, other notices) as a `run` digest: tool rows, MCP
+  calls by server, tool rows by canonical kind in first-seen order, thoughts, failures, still
+  running, first and last activity, and its newest 16 media. A turn's own counts cover its whole
+  range whatever was left out, so a turn of 2,000 rows is sent closed at the size of a turn of 2. A
+  compaction is its summary row, or its notice when no summary follows before the next reply,
+  request or end; a turn's end and a replaced notice are in no part and split no run.
+- **Its state** is its last recorded end; else `open` for the session's newest turn, `cut_off` when
+  a later turn recorded an end, `unknown` otherwise. The later end is read from the turns already
+  read where they say it, else by ONE backward probe per read for the latest end past the first
+  rows not read; on an agent that records no ends that probe walks the rows after the page once.
+- **A page** (`TurnPage`) is the newest `limit` turns whose first row is below `before` and at or
+  above `since`, oldest first, with `more_before`, under the exact-watermark rule. Its cost is
+  bounded by the page, not the session: the openers come from a backward walk of the
+  `(session_id, ordinal)` key, the page's rows are read once forward as scalar columns (no prose;
+  of `detail` only a notice's type, outcome and reason and a summary's purpose; each tool row's
+  `tool_detail` is read once to see whether it names attachments, and parsed only where it does)
+  and folded in Rust, and only the rows sent whole are decoded.
+- **The outline** (`TurnOutline`) is one forward pass over the whole session: every turn as a
+  `TurnMark` (its key, range, bounds, state, media count and a preview of at most 160 bytes of its
+  prompt, cut on a character boundary). A turn's range, and one run's range inside it, is read with
+  `queries::timeline_range_visible`.
+- Every statement of the read is a named constant whose plan a unit test holds to one index seek,
+  with no scan of the message table and no sort; none walks a session's family, and none orders by
+  a rowid. A withheld session answers `withheld: true` and no turn.
+
+### Routes, and the turns view of the session socket
+
+Three GET routes read a conversation by turns, each in one SQLite snapshot:
+`/api/sessions/{id}/turns` (a page: 1 to 100 turns, default 20, before an opener ordinal, bound to
+the session's watermark: 410 on a mismatch, never a rebase), `/api/sessions/{id}/turns/outline` and
+`/api/sessions/{id}/turns/{key}/rows` (a turn's rows, paged like the timeline: 1 to 1,000, default
+200, narrowed by `first`/`last` to one run, clamped to the turn). A 404 with `not_found` is a
+missing session or turn; a daemon without the routes answers a bare 404 to the bearer and 401
+`wrong-route` to a grant, which is how a client tells it apart (`docs/AUTH.md` §5.4).
+
+The session socket has an opt-in view by turns, `/ws/sessions/{id}?view=turns&limit=N` (1 to 100,
+default 20; a value outside is clamped, never refused). It sends `hello`, a `turns_snapshot` of the
+newest turns, then `turn_changed` frames: each burst of commits (one hub item and what is queued
+behind it, at most 257) is read back as whole turns in one SQLite read, one frame per changed turn,
+oldest first; an arriving opener also re-sends the turn before it; a recorded end re-sends the
+window's turns it moved to `cut_off` (turns older than the window are not re-sent: a client that
+holds them reads them again with its next page or outline). A changed watermark or a resync brings
+a fresh snapshot. Only a burst's last frame is stamped, so a resume repeats a burst rather than skip
+one. A socket that asks for no view gets the rows stream byte for byte.
+
+An old page of a session whose agent records no ends probes that session's later rows once per page:
+measured on a 10,000-row session, 7 ms with no ends against 2.5 ms with ends. A
+partial index over the ends would remove the probe; it is a schema change and not in this release.
+
+### The clients
+
+- **TypeScript** (`@vibefield/rosetta-protocol`). `RosettaClient.turns(sessionId, { limit, before,
+  since, watermark })` pages a session by turns from the newest back, each page oldest first, bound
+  to the first page's watermark (a session read again since is `CursorExpiredError`: read again from
+  the newest); `turnOutline(sessionId)`; `turnRows(sessionId, key, { first, last, limit, cursor })`.
+  `subscribeTurns(sessionId, handlers, { limit, outline })` opens the socket's turns view: one
+  snapshot of the newest turns, then each turn that changed or arrived, replaced by key and appended
+  when newer than every held turn. A reset keeps the held turns until the next snapshot. With
+  `outline: true` each snapshot reads the outline first and hands it over with the turns, the frames
+  after it wait, and an arriving turn grows the held outline by a mark the client makes from the turn
+  (exact but for media when parts were left out); an outline read is tied to the socket whose snapshot
+  asked for it, and is dropped with it if that socket closes first. The snapshot carries the frame's
+  own `withheld`. `TurnsSubscription` is a class with `close()`, `restart()`, `turns()` and
+  `outline()`. A daemon before turn reads is told apart exactly (a grant's 401 `wrong-route`, the
+  bearer's empty 404): the client throws `TurnsUnsupportedError` (`name` set, the original as
+  `cause`), only on the turn routes; a turns socket answered with a `timeline_snapshot` hands `onError`
+  the same error and closes for good. The store routes are `stores()`, `storeSessions(name, { limit,
+  cursor })`, `reloadEnrollment({ waitMs })` and `deleteStore(name)`; a 0.1.11 daemon answers each
+  with a bare 404, which a host reads as "restart it with the record". `readAssetRange` and
+  `mediaAssetUrl` are below. The package's own modules: `subscription.ts` holds the socket's base
+  (connect, greet, backoff, resume), and the imports run one way (`client.ts` → `turns.ts` →
+  `subscription.ts`).
+- **A handler may close a subscription.** Any handler of a turns or a session subscription, in
+  TypeScript and in Swift, may call `close()`; from then on `closed` is the last status said and no
+  further frame, snapshot or reset is handed over. Known limits, for a later release:
+  `CollaborationSubscription` says `live` after a close in `onReset` at a snapshot and `resyncing`
+  after one at a resync, and `retry()` leaves a reconnect timer armed after a close (it says and
+  dials nothing when it fires).
+- **Swift** (`RosettaClient`, the root `Package.swift`). It reads a session by turns (`turns`,
+  `turnOutline`, `turnRows`), its shapes held to the wire golden's `turn_page`, `turn_outline` and
+  `turn_frames`: strict on a turn's key, session, ordinals and state, the rest of the turn whole in
+  `json`, an unknown state or part kind as `.other`. A daemon before the turn read is told apart as
+  the TypeScript client tells it, and throws `TurnsUnsupportedError` (a type of its own, with a
+  `message`). `subscribeTurns` follows the socket's turns view with the session subscription's law
+  (resume from the stamp, resync, backoff, the sync deadline); `onSnapshot` hands `withheld` beside
+  the turns. A daemon without the view answers with today's `timeline_snapshot`: the subscription
+  says `onUnsupported` once and closes for good. The session socket's pinned `frames` stay ten; the
+  turns view's two frames are pinned under their own key and read as `.other` by an older build.
+
+### The conversation view (`@vibefield/rosetta-room/conversation`)
+
+The room's conversation view reads one conversation by turns, over an ordered chain of session ids,
+through two ports the host hands it: a `ConversationSessionPort`, whose `open` answers a client for
+one session (at once, or after a credential) and whose every `open` the view follows with exactly
+one `close`; and the room's `AssetSource`. Its client needs the turn reads and the two member reads;
+`RosettaClient` satisfies `ConversationSessionClient`, held by a type-only compile check in
+`clients/room/src/conversation/rosetta-client.ts`. A client without the turn reads, or a
+`TurnsUnsupportedError` (told by its name), is drawn as unavailable, never as an empty
+conversation.
+
+- **Placement** is one pure function, `conversationRowsOf`, that the view and any other client
+  share. Its input is the chain's outlines, so the list's length is known before a turn's body is
+  read. The order: a boundary per session; per turn a day row when its calendar day differs from the
+  turn's before it (the chain's first turn always has one), then the turn; a host's item after the
+  last turn that began at or before it, in time order, items of one time in the host's order; the
+  tail last. A turn with no time takes the time of the turn before it. `conversationLeads` says which
+  rows carry the agent's lead: once per run of the agent's rows, a day, a boundary, a person's row or
+  a prompt starting a new run.
+- **What is held.** What is in reach is held whole, even when it alone passes either bound (400
+  bodies, 8 MiB): the turns in view and 20 on each side, the chain's newest 20, a turn the view keeps
+  (a run open in it) and a turn still at work. At open the first range is told over estimated
+  heights, so a newest session shorter than about two pages may reach the session before it at open,
+  never further than a page above the first turn in view.
+- **Words.** Every words slot falls back to rosetta's own plain words (`CONVERSATION_WORDS`,
+  `defaultRunWords`, `RUN_ROWS_WORDS`, `omittedPartsWords(n)`, `CONVERSATION_MEDIA_WORDS`). A host
+  may pass `words?: Partial<ConversationViewWords>` for seven more lines: `runReading`,
+  `runFailed(reason)`, `runEarlier`, `omittedParts(count)`, `mediaFailed`, `mediaRetry`, `mediaPlay`.
+  A slot is the whole line: the view appends nothing to it, and `runFailed` is handed the read's own
+  reason so a host can leave it out.
+- **First frames.** `AssetSource.mediaFirstFrame` lets a host whose `mediaAssetUrl` serves byte
+  ranges have a video's first frame drawn before play. Without it a video's address is asked only on
+  play, as the room's rail asks it.
+- **The entry and its sheet.** `@vibefield/rosetta-room/conversation` and
+  `@vibefield/rosetta-room/styles/conversation.css` (imported after the host's tokens). The entry's
+  static graph is the view's own files plus `react` and `@tanstack/react-virtual`; the clean
+  consumer of `tools/npm/check-packages.mjs` loads it in node and typechecks a view over a
+  `RosettaClient` port with both sheets. Host tokens read: `--tr-conv-pad`, `--tr-conv-gap`,
+  `--tr-conv-column`, `--tr-conv-quiet` and the turn sheet's `--tr-conv-*`, each with a default.
+- **Its bench** (`clients/app/test/conversation-bench.electron.mjs`, `npm run test:conversation-bench`;
+  a hidden window, 960 × 940, no input event) holds: at most 1,500 elements under `.tr-conv` at the
+  foot and through a scroll of all 5,000 turns (208 at the foot, at most 413 over the scroll); one
+  arriving turn renders at most 2 turn components in its commit; older bodies landing above the first
+  row move it at most 1 px (−0.06 px); a scroll through every turn holds at most 400 bodies, 8 MiB of
+  reply text and 3 open sessions. It MISSES one budget: the median commit time of 20 arrivals at 5,000
+  turns is to be at most 1.5 times that at 200, and measured 3.04 (2.55 and 7.75 ms; earlier runs 2.34
+  to 3.07, 2026-11-27). The cause is read: per arrival the view rebuilds `conversationRowsOf` over
+  every mark (0.06 ms at 200 marks, 1.15 ms at 5,000) and the map of placed marks, because the arrival
+  grows the outline; an incremental rows list is the fix, not in this release.
+- **The fixture.** `@vibefield/rosetta-room/fixtures` exports `createConversationDemo`: a
+  deterministic synthetic chain (by seed and `now`) whose port answers as the daemon's turn reads do,
+  covering paging under a watermark, a run's rows by range, a live subscription with `append` and
+  `reset`, an "unsupported" client and PNG pictures. Tests, the bench and a host's catalog draw the
+  view with it, with no daemon.
+- **Parts.** The room's transcript parts (prose, the attachment rail, a video's tile, the compaction
+  marker and its summary) read `PartsContext`, not the room's context: the host's assets, one lease
+  per session for a client that only reads stored members, the host's copy door and home, and the
+  host's store. `RoomProvider` provides it from the room's own values, and a view with no room
+  around it provides it alone and says which session each part reads through with
+  `ReadingSessionProvider`.
+
+### The History room's reader
+
+- **Runs.** A closed run mounts none of its rows; its line (which names what it holds, and changes
+  when a row joins) and its image rail stay drawn, so a reader, or a test, finds a closed run by
+  those. A force opens a run in the same render it rises: a search landing in the run, a highlight, a
+  search hit inside a worker its line owns, or a worker revealed through a link; so the landing's row
+  is there in the commit that lands. A press on the head of a forced run closes it (or opens it
+  again), and that holds while the same force stands; a new force (another landed row, another
+  highlight, another reveal, the same worker revealed again) opens it again. When the force ends, a
+  run the reader pressed while it stood returns to what the reader chose before (else the fold
+  preference); a run the reader left alone stays open, and that becomes the reader's choice. State
+  held inside a component of a closed run (a subthread's, a workflow's or a thought's own open state;
+  a compaction's loaded text) starts again when the run reopens; state in the disclosure store
+  (lines, events, team messages) survives.
+- **Cost of an arrival.** The document is derived from all loaded rows on each change (O(n)); a block
+  whose rows are the same objects and whose fields are equal keeps its identity (`sameValue` compares
+  arrays, maps, sets and plain objects by value, anything else by identity); each block and each
+  sitting is memoised (`ReadingBlocks.tsx`), and the facts of team traffic, workers and workflows
+  reach only the blocks that draw them. Counted on a synthetic conversation: one arriving command
+  renders 2 reading blocks at 200 and at 5,188 rows; with every run closed the document mounts 902
+  elements at 200 rows and 23,410 at 5,188; one press renders one run group. The window test
+  `clients/app/test/transcript-arrival.electron.mjs` (`npm run test:transcript-arrival` in
+  `clients/app`; a hidden window, no input event) first ran on 2026-11-27: its counts hold (no
+  element inside a closed run, at most 2 reading blocks per arrival, 1,159 elements under the
+  scroller at 200 rows and 29,904 at 5,188), and its timing gate MISSES: the median arrival commit at
+  5,188 rows is to be at most twice that at 200, and two runs measured 5.73 and 5.89 times. The
+  document's O(n) derivation is the suspect; an arrival does not yet cost what it costs at 200 rows.
+- **A turn's end.** The reader draws nothing for a turn that finished (a missing stretch before it is
+  still said, before the next drawn row or, when none follows, after the last turn), a failed-tone
+  hairline "turn failed" (with " · reason") for a failed turn, a plain "stopped" for a stopped turn,
+  and a plain "turn ended" for an outcome it does not know.
