@@ -155,6 +155,7 @@ export type { PromptJumpPlan } from "./prompt-jump";
 export {
   PROMPT_JUMP_EASE_MS,
   PROMPT_JUMP_LANDING_PX,
+  beginsAbove,
   jumpMotion,
   jumpScrollTop,
   previousMessageTarget,

@@ -16,8 +16,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { prefersReducedMotion } from "../../lib/motion";
 import {
   PROMPT_JUMP_EASE_MS,
+  beginsAbove,
   jumpMotion,
-  previousMessageTarget,
   promptJumpPlan,
   promptJumpShown,
   settleEase,
@@ -43,16 +43,37 @@ interface View {
  */
 function readView(scroller: HTMLElement): View {
   const frame = scroller.getBoundingClientRect();
+  const tops = Array.from(scroller.querySelectorAll<HTMLElement>(OWN_MESSAGE))
+    .filter(ownMessage)
+    .map((element) => element.getBoundingClientRect().top - frame.top);
+  return { tops, viewTop: headOf(scroller) };
+}
+
+function headOf(scroller: HTMLElement): number {
   const day = scroller.querySelector<HTMLElement>(".tr-day");
   const pill = day?.querySelector<HTMLElement>(".tr-day__pill") ?? null;
-  const viewTop =
-    day === null || pill === null
-      ? 0
-      : (Number.parseFloat(getComputedStyle(day).top) || 0) + pill.getBoundingClientRect().height;
-  const tops = Array.from(scroller.querySelectorAll<HTMLElement>(OWN_MESSAGE))
-    .filter((element) => element.closest(NESTED) === null && element.getClientRects().length > 0)
-    .map((element) => element.getBoundingClientRect().top - frame.top);
-  return { tops, viewTop };
+  return day === null || pill === null
+    ? 0
+    : (Number.parseFloat(getComputedStyle(day).top) || 0) + pill.getBoundingClientRect().height;
+}
+
+function ownMessage(element: HTMLElement): boolean {
+  return element.closest(NESTED) === null && element.getClientRects().length > 0;
+}
+
+/**
+ * Whether an own message begins above the view: the first one found answers. Read on every change of the document,
+ * so a reader at the foot of a long one measures the first message above, not every message (2026-11-29, the
+ * reader's arrival cost). The class is the selector's (`OWN_MESSAGE`); a live list is read only as far as it is used.
+ */
+function messageAbove(scroller: HTMLElement): boolean {
+  const frame = scroller.getBoundingClientRect().top;
+  const viewTop = headOf(scroller);
+  for (const element of scroller.getElementsByClassName(OWN_MESSAGE.slice(1))) {
+    if (!(element instanceof HTMLElement) || !ownMessage(element)) continue;
+    if (beginsAbove(element.getBoundingClientRect().top - frame, viewTop)) return true;
+  }
+  return false;
 }
 
 export interface PromptJumpProps {
@@ -77,8 +98,7 @@ export function PromptJump({ scrollRef, earlier, layoutKey, onLeaveTail, hidden 
     let frame: number | null = null;
     const measure = (): void => {
       frame = null;
-      const view = readView(scroller);
-      setAbove(previousMessageTarget(view.tops, view.viewTop) !== null);
+      setAbove(messageAbove(scroller));
     };
     const schedule = (): void => {
       if (frame === null) frame = requestAnimationFrame(measure);

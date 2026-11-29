@@ -28,10 +28,15 @@ export function previousMessageTarget(tops: readonly number[], viewTop: number):
   let target: number | null = null;
   for (let index = 0; index < tops.length; index += 1) {
     const top = tops[index]!;
-    if (top >= viewTop - AT_THE_TOP_PX) continue;
+    if (!beginsAbove(top, viewTop)) continue;
     if (target === null || top > tops[target]!) target = index;
   }
   return target;
+}
+
+/** A message whose top is this begins above the view: the press has somewhere to go. */
+export function beginsAbove(top: number, viewTop: number): boolean {
+  return top < viewTop - AT_THE_TOP_PX;
 }
 
 /** The scroll offset that stands a message's top 12 under the head, never above the document's top. */

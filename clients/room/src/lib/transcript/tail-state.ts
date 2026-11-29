@@ -11,16 +11,33 @@ export interface TailRow {
 
 export class TailArrivals {
   private maxima = new Map<string, number>();
+  /** The rows the last update read (2026-11-29, the reader's arrival cost).
+   * Each of them set its session's maximum, so none of them is fresh again: rows
+   * that begin with them, as the same objects in order, are read from where
+   * they end, and one arriving row reads one row. */
+  private seen: readonly TailRow[] = [];
 
   update<T extends TailRow>(rows: readonly T[]): T[] {
     const fresh: T[] = [];
     const next = new Map(this.maxima);
-    for (const row of rows) {
+    let start = 0;
+    if (this.seen.length <= rows.length) {
+      start = this.seen.length;
+      for (let index = 0; index < this.seen.length; index += 1) {
+        if (this.seen[index] !== rows[index]) {
+          start = 0;
+          break;
+        }
+      }
+    }
+    for (let index = start; index < rows.length; index += 1) {
+      const row = rows[index]!;
       const previous = this.maxima.get(row.session_id);
       if (previous !== undefined && row.ordinal > previous) fresh.push(row);
       next.set(row.session_id, Math.max(next.get(row.session_id) ?? -1, row.ordinal));
     }
     this.maxima = next;
+    this.seen = rows.slice();
     return fresh;
   }
 
@@ -31,6 +48,7 @@ export class TailArrivals {
 
   reset(): void {
     this.maxima.clear();
+    this.seen = [];
   }
 }
 
