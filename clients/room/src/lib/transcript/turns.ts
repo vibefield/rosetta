@@ -737,19 +737,19 @@ export function documentTurns(
 ): Turn[] {
   const context = options.context ?? {};
 
-  // The next stamped row, for a reasoning segment's span.
+  // The next stamped row, for a reasoning segment's span: only a reasoning
+  // segment reads it, so only the ids of reasoning rows are kept, each from
+  // the last row that carries the id (2026-11-29, the reader's arrival cost).
   const nextAt = new Map<string, number | null>();
-  // index and ahead both stay below rows.length.
-  const rowAt = (index: number): TimelineEntry => rows[index]!;
-  for (let index = 0; index < rows.length; index += 1) {
-    let found: number | null = null;
-    for (let ahead = index + 1; ahead < rows.length; ahead += 1) {
-      if (rowAt(ahead).at !== null) {
-        found = rowAt(ahead).at;
-        break;
-      }
+  const thinkingIds = new Set<string>();
+  for (const row of rows) if (row.body.type === "thinking") thinkingIds.add(row.timeline_id);
+  if (thinkingIds.size > 0) {
+    let following: number | null = null;
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const row = rows[index]!;
+      if (thinkingIds.has(row.timeline_id) && !nextAt.has(row.timeline_id)) nextAt.set(row.timeline_id, following);
+      if (row.at !== null) following = row.at;
     }
-    nextAt.set(rowAt(index).timeline_id, found);
   }
   const nextAtOf = (row: TimelineEntry) => nextAt.get(row.timeline_id) ?? null;
 
@@ -796,31 +796,10 @@ export function documentTurns(
   let previousHadReply = true;
   let previousWasHumanSetting = false;
 
+  const cutBefore = options.cutBefore ?? new Set<string>();
   for (const group of groups) {
-    const promptRow = group.prompt;
-    const outputRow = group.output;
-    const body = group.body;
-    const prompt = promptRow === null ? null : buildPrompt(promptRow, outputRow);
-    const segments = buildSegments(body, nextAtOf, context, options.cutBefore ?? new Set());
-    const agentRows = body.filter(isAgentAuthored);
-    const head: ResponseHead | null =
-      agentRows.length === 0
-        ? null
-        : {
-            model: agentRows.find((row) => row.model !== null)?.model ?? null,
-            effort: agentRows.find((row) => row.effort !== null)?.effort ?? null,
-            tokens: reportedTokens(agentRows),
-            cost: reportedCost(agentRows),
-            startedAt: firstStamp(body),
-            endedAt: lastStamp(body),
-            spanMs: stampSpan(body),
-          };
-    const headIndex = Math.max(
-      0,
-      segments.findIndex((segment) => segment.kind !== "marker" && segment.kind !== "compaction"),
-    );
-
-    const at = promptRow?.at ?? firstStamp(body);
+    const built = builtTurn(group, nextAtOf, context, cutBefore, turns.length);
+    const prompt = built.turn.prompt;
     const clusteredWithPrevious =
       prompt !== null &&
       prompt.setting !== null &&
@@ -828,30 +807,126 @@ export function documentTurns(
       previousWasHumanSetting &&
       !previousHadReply &&
       withinPromptCluster(previousPromptAt, prompt.at);
-
-    const allRows = [
-      ...(prompt === null ? [] : prompt.rows),
-      ...body,
-    ];
-    turns.push({
-      key: prompt?.key ?? allRows[0]?.timeline_id ?? `turn-${turns.length}`,
-      prompt,
-      head,
-      segments,
-      headIndex,
-      rows: allRows,
-      at,
-      clusteredWithPrevious,
-    });
+    if (clusteredWithPrevious) built.clustered ??= { ...built.turn, clusteredWithPrevious: true };
+    turns.push(clusteredWithPrevious ? built.clustered! : built.turn);
 
     if (prompt !== null) {
       previousPromptAt = prompt.at;
-      previousHadReply = agentRows.length > 0;
+      previousHadReply = built.replied;
       previousWasHumanSetting = prompt.setting !== null && !prompt.fromParent;
     }
   }
 
   return turns;
+}
+
+/** One turn as it was last derived, with everything it was derived from. */
+interface BuiltTurn {
+  readonly output: TimelineEntry | null;
+  readonly body: readonly TimelineEntry[];
+  /** Per body row: the next stamp after it (a reasoning row's alone), and whether a sitting or a gap cuts before it. */
+  readonly nextAts: readonly (number | null)[];
+  readonly cuts: readonly boolean[];
+  readonly cwd: string | null;
+  readonly home: string | null;
+  readonly key: string;
+  /** As derived alone; `clustered` is the same turn joining the setting command before it. */
+  readonly turn: Turn;
+  clustered: Turn | null;
+  readonly replied: boolean;
+}
+
+/** Turns kept by their first row (2026-11-29, the reader's arrival cost). A turn
+ * is a function of its own rows, the next stamp after each, the cuts among them
+ * and the paths' context; rows are replaced, never changed in place, so a turn
+ * whose inputs are all the same is handed back as the same object. One arriving
+ * row then derives the turn it joins, not the document, and every block drawn
+ * from an unchanged turn keeps its identity. */
+const builtTurns = new WeakMap<TimelineEntry, BuiltTurn>();
+
+function builtTurn(
+  group: { readonly prompt: TimelineEntry | null; readonly output: TimelineEntry | null; readonly body: readonly TimelineEntry[] },
+  nextAtOf: (row: TimelineEntry) => number | null,
+  context: LedgerContext,
+  cutBefore: ReadonlySet<string>,
+  index: number,
+): BuiltTurn {
+  const { prompt: promptRow, output: outputRow, body } = group;
+  const first = promptRow ?? body[0];
+  const cwd = context.cwd ?? null;
+  const home = context.home ?? null;
+  const key = promptRow?.timeline_id ?? body[0]?.timeline_id ?? `turn-${index}`;
+  const held = first === undefined ? undefined : builtTurns.get(first);
+  if (
+    held !== undefined && held.output === outputRow && held.key === key && held.cwd === cwd && held.home === home &&
+    sameInputs(held, body, nextAtOf, cutBefore)
+  ) {
+    return held;
+  }
+  const nextAts = body.map((row) => (row.body.type === "thinking" ? nextAtOf(row) : null));
+  const cuts = body.map((row) => cutBefore.has(row.timeline_id));
+  const prompt = promptRow === null ? null : buildPrompt(promptRow, outputRow);
+  const segments = buildSegments(body, nextAtOf, context, cutBefore);
+  const agentRows = body.filter(isAgentAuthored);
+  const head: ResponseHead | null =
+    agentRows.length === 0
+      ? null
+      : {
+          model: agentRows.find((row) => row.model !== null)?.model ?? null,
+          effort: agentRows.find((row) => row.effort !== null)?.effort ?? null,
+          tokens: reportedTokens(agentRows),
+          cost: reportedCost(agentRows),
+          startedAt: firstStamp(body),
+          endedAt: lastStamp(body),
+          spanMs: stampSpan(body),
+        };
+  const headIndex = Math.max(
+    0,
+    segments.findIndex((segment) => segment.kind !== "marker" && segment.kind !== "compaction"),
+  );
+  const allRows = [
+    ...(prompt === null ? [] : prompt.rows),
+    ...body,
+  ];
+  const built: BuiltTurn = {
+    output: outputRow,
+    body: [...body],
+    nextAts,
+    cuts,
+    cwd,
+    home,
+    key,
+    replied: agentRows.length > 0,
+    clustered: null,
+    turn: {
+      key: prompt?.key ?? allRows[0]?.timeline_id ?? `turn-${index}`,
+      prompt,
+      head,
+      segments,
+      headIndex,
+      rows: allRows,
+      at: promptRow?.at ?? firstStamp(body),
+      clusteredWithPrevious: false,
+    },
+  };
+  if (first !== undefined) builtTurns.set(first, built);
+  return built;
+}
+
+/** The same body rows, each with the same next stamp and the same cut before it. */
+function sameInputs(
+  held: BuiltTurn,
+  body: readonly TimelineEntry[],
+  nextAtOf: (row: TimelineEntry) => number | null,
+  cutBefore: ReadonlySet<string>,
+): boolean {
+  if (held.body.length !== body.length) return false;
+  for (let index = 0; index < body.length; index += 1) {
+    const row = body[index]!;
+    if (held.body[index] !== row || held.cuts[index] !== cutBefore.has(row.timeline_id) ||
+      (row.body.type === "thinking" && !Object.is(held.nextAts[index], nextAtOf(row)))) return false;
+  }
+  return true;
 }
 
 function firstStamp(rows: readonly TimelineEntry[]): number | null {

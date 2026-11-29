@@ -35,8 +35,8 @@ import { useViewerDay } from "./viewer-day";
 import { EmptyState, Meter } from "../ui";
 import { transcriptModel } from "./document-model";
 import type { TranscriptModel } from "./document-model";
-import { activityCuts, activityPlan } from "./activity-plan";
-import type { ReadingSitting } from "./activity-plan";
+import { activityCuts, activityPlan, activityPlanMemo } from "./activity-plan";
+import type { ActivityPlanMemo, ReadingSitting } from "./activity-plan";
 import { readingBlockRows, retainReadingIdentity, sameValue } from "./reading-identity";
 import { revealActivityTarget } from "./Activity";
 import { DisclosureState } from "./disclosure-state";
@@ -80,6 +80,8 @@ export interface TranscriptDocumentProps {
   /** Root scroll surface observes the actual rendered team chronology. */
   readonly onTimelineLayout?: (layout: TimelineLayout) => void;
 }
+
+const NO_OTHER_SESSION: ReadonlyMap<string, string> = new Map();
 
 interface LegacyWorkflowChildIndex {
   readonly key: string;
@@ -176,10 +178,14 @@ export function TranscriptDocument({
     ],
   );
   const previousReading = useRef<{ sessionId: string; reading: readonly ReadingSitting[] } | null>(null);
+  // The plan's sittings as last made: an unchanged sitting is handed back, not made again.
+  const planMemo = useRef<{ sessionId: string; memo: ActivityPlanMemo } | null>(null);
+  if (planMemo.current?.sessionId !== session.id) planMemo.current = { sessionId: session.id, memo: activityPlanMemo() };
+  const sittingsMade = planMemo.current.memo;
   const reading = useMemo(() => retainReadingIdentity(
     previousReading.current?.sessionId === session.id ? previousReading.current.reading : [], activityPlan(model.plan, {
     gaps: cuts.gaps, watermarkId: cuts.watermarkId, trailingGap: cuts.trailingGap, partial: !feed.snapshotReady || feed.earlier.kind !== "none",
-  })), [session.id, model.plan, cuts, feed.snapshotReady, feed.earlier.kind]);
+  }, sittingsMade)), [session.id, model.plan, cuts, feed.snapshotReady, feed.earlier.kind]);
   useLayoutEffect(() => { previousReading.current = { sessionId: session.id, reading }; }, [session.id, reading]);
   const workflowAttempts = useRetained(useMemo(() => workflowAttemptIndex(displayedRows), [displayedRows]));
   const teamMembers = useRetained(useMemo(
@@ -220,9 +226,14 @@ export function TranscriptDocument({
     ],
   ));
   const responseRuntimesBySession = useRetained(teamFeed.responseRuntimesBySession);
+  // Every reader asks it `?? session.id`, so a document whose rows are all its
+  // own session's answers the same with no map: one arriving row then builds
+  // none over every row (2026-11-29, the reader's arrival cost).
   const sessionByTimelineId = useMemo(
-    () => new Map(displayedRows.map((row) => [row.timeline_id, row.session_id])),
-    [displayedRows],
+    () => displayedRows.every((row) => row.session_id === session.id)
+      ? NO_OTHER_SESSION
+      : new Map(displayedRows.map((row) => [row.timeline_id, row.session_id])),
+    [displayedRows, session.id],
   );
   const focusTimelineId =
     focus !== null && (focus.sessionId === session.id || teamIdSet.has(focus.sessionId))

@@ -109,9 +109,34 @@ export function transcriptModel(
     sittings: list,
     days: dayList(list),
     plan: documentPlan(turns, list),
-    representatives: buildRepresentatives(turns),
+    representatives: new DrawnBy(() => buildRepresentatives(turns)),
     gaps,
   };
+}
+
+/** The representative map, built the first time it is read (2026-11-29, the
+ * reader's arrival cost). Only a landing reads it (a search hit, a meta link, a
+ * team message), so an arriving row derives no map over every row of the
+ * document; the first landing pays for it once per document. */
+class DrawnBy implements ReadonlyMap<string, string> {
+  #built: Map<string, string> | null = null;
+  readonly #build: () => Map<string, string>;
+  constructor(build: () => Map<string, string>) {
+    this.#build = build;
+  }
+  get #map(): Map<string, string> {
+    return (this.#built ??= this.#build());
+  }
+  get size(): number { return this.#map.size; }
+  get(key: string): string | undefined { return this.#map.get(key); }
+  has(key: string): boolean { return this.#map.has(key); }
+  forEach(each: (value: string, key: string, map: ReadonlyMap<string, string>) => void, self?: unknown): void {
+    this.#map.forEach((value, key) => each.call(self, value, key, this));
+  }
+  entries(): MapIterator<[string, string]> { return this.#map.entries(); }
+  keys(): MapIterator<string> { return this.#map.keys(); }
+  values(): MapIterator<string> { return this.#map.values(); }
+  [Symbol.iterator](): MapIterator<[string, string]> { return this.#map[Symbol.iterator](); }
 }
 
 export function useTranscriptModel(

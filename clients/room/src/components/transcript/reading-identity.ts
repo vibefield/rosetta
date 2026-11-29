@@ -76,7 +76,7 @@ function sameBlock(previous: ReadingBlock, next: ReadingBlock): boolean {
  * older rows must not remount an existing sitting, fold, or attachment rail.
  * Real splits/merges keep the best surviving owner; row disclosure state is
  * independently keyed by canonical identity. No historical rows are retained. */
-function retainedKeys(previous: readonly Identity[], next: readonly Identity[]): string[] {
+function retainedKeys(previous: readonly Identity[], next: readonly Identity[], taken: ReadonlySet<string> = new Set()): string[] {
   const owner = new Map<string, string>();
   for (const group of previous) for (const row of group.rows) owner.set(activityRowKey(row), group.key);
   const matches = next.flatMap((group, index) => {
@@ -88,7 +88,7 @@ function retainedKeys(previous: readonly Identity[], next: readonly Identity[]):
     return [...counts].map(([key, count]) => ({ index, key, count }));
   }).sort((a, b) => b.count - a.count || a.index - b.index);
   const assigned = new Map<number, string>();
-  const used = new Set<string>();
+  const used = new Set<string>(taken);
   for (const match of matches) {
     if (assigned.has(match.index) || used.has(match.key)) continue;
     assigned.set(match.index, match.key);
@@ -109,10 +109,28 @@ function retainedKeys(previous: readonly Identity[], next: readonly Identity[]):
  * is the previous sitting. A memoised view of either then skips its render, so
  * one arriving row costs the blocks it changed and not the document. */
 export function retainReadingIdentity(previous: readonly ReadingSitting[], next: readonly ReadingSitting[]): ReadingSitting[] {
-  const renderKeyOf = (entry: ReadingSitting) => entry.renderKey ?? entry.sitting.key;
+  // The leading sittings the plan handed back as the objects it made last time
+  // keep what they were retained as: retaining a sitting again against its own
+  // result gives that result, so they are neither read nor compared, and one
+  // arriving row compares the sittings it changed (2026-11-29, the reader's
+  // arrival cost). Their keys stay taken for the sittings after them.
+  let kept = 0;
+  while (kept < next.length && kept < previous.length && retainedFrom.get(next[kept]!) === previous[kept]) kept += 1;
+  const head = previous.slice(0, kept);
+  const result = [...head, ...retainSittings(previous.slice(kept), next.slice(kept), new Set(head.map(renderKeyOf)))];
+  next.forEach((entry, index) => retainedFrom.set(entry, result[index]!));
+  return result;
+}
+
+/** What each sitting the plan made was retained as. */
+const retainedFrom = new WeakMap<ReadingSitting, ReadingSitting>();
+
+const renderKeyOf = (entry: ReadingSitting) => entry.renderKey ?? entry.sitting.key;
+
+function retainSittings(previous: readonly ReadingSitting[], next: readonly ReadingSitting[], taken: ReadonlySet<string>): ReadingSitting[] {
   const previousByKey = new Map(previous.map(entry => [renderKeyOf(entry), entry]));
   const sittingKeys = retainedKeys(previous.map(entry => ({ key: renderKeyOf(entry), rows: entry.sitting.rows })),
-    next.map(entry => entry.sitting));
+    next.map(entry => entry.sitting), taken);
   return next.map(({ sitting, blocks }, index) => {
     const renderKey = sittingKeys[index]!;
     const old = previousByKey.get(renderKey);

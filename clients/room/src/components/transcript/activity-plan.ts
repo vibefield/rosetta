@@ -50,10 +50,41 @@ export interface TrailingGap {
   readonly row: TimelineEntry;
 }
 
+export interface ActivityCuts {
+  readonly gaps: ReadonlyMap<string, number>;
+  readonly watermarkId: string | null;
+  readonly cutBefore: ReadonlySet<string>;
+  readonly trailingGap: TrailingGap | null;
+}
+
+/** The last cuts made over each rows array (2026-11-29, the reader's arrival
+ * cost): the column and its document both cut the same rows at the same
+ * watermark, and the second is handed the first's. */
+const madeCuts = new WeakMap<readonly TimelineEntry[], {
+  readonly watermark: number | null;
+  /** What the arrays held then: a caller may grow its own array after a call. */
+  readonly rows: readonly TimelineEntry[];
+  readonly displayedRows: readonly TimelineEntry[] | null;
+  readonly cuts: ActivityCuts;
+}>();
+
+const sameEntries = (a: readonly TimelineEntry[], b: readonly TimelineEntry[]) =>
+  a.length === b.length && a.every((row, index) => row === b[index]);
+
 /** Tool lines must already have been cut at these boundaries before coalescing. */
-export function activityCuts(rows: readonly TimelineEntry[], watermark: number | null, displayedRows: readonly TimelineEntry[] = rows): {
-  gaps: Map<string, number>; watermarkId: string | null; cutBefore: Set<string>; trailingGap: TrailingGap | null;
-} {
+export function activityCuts(rows: readonly TimelineEntry[], watermark: number | null, displayedRows: readonly TimelineEntry[] = rows): ActivityCuts {
+  const held = madeCuts.get(rows);
+  const displayed = displayedRows === rows ? null : displayedRows;
+  if (held !== undefined && held.watermark === watermark && sameEntries(held.rows, rows) &&
+    (held.displayedRows === null ? displayed === null : displayed !== null && sameEntries(held.displayedRows, displayed))) {
+    return held.cuts;
+  }
+  const cuts = cutsOf(rows, watermark, displayedRows);
+  madeCuts.set(rows, { watermark, rows: rows.slice(), displayedRows: displayed === null ? null : displayed.slice(), cuts });
+  return cuts;
+}
+
+function cutsOf(rows: readonly TimelineEntry[], watermark: number | null, displayedRows: readonly TimelineEntry[]): ActivityCuts {
   const gaps = new Map<string, number>();
   const previous = new Map<string, number>();
   let watermarkId: string | null = null;
@@ -92,17 +123,87 @@ export function activityCuts(rows: readonly TimelineEntry[], watermark: number |
   };
 }
 
-export function activityPlan(plan: readonly PlannedSitting[], options: {
+export interface ActivityPlanOptions {
   readonly gaps: ReadonlyMap<string, number>;
   readonly watermarkId: string | null;
   readonly partial: boolean;
   /** Required: a caller that left it out would say nothing of a stretch missing at the end. */
   readonly trailingGap: TrailingGap | null;
-}): ReadingSitting[] {
-  const headed = new Set<string>();
-  let firstContent = true;
-  const bounded = new Set<string>();
-  return plan.map(({ sitting, parts }, index) => {
+}
+
+/**
+ * What the last plan was made from and what it made, sitting by sitting (2026-11-29, the reader's arrival cost). The
+ * plan carries three things from one sitting to the next: the turns whose head is drawn, the rows whose gap or live
+ * line is drawn, and whether the document's first content is still ahead. Each sitting records what it added and what
+ * it found, so a plan whose first sittings are the same objects, under the same options, hands their blocks back and
+ * makes only the sittings after them: one arriving row makes the last sitting, not the document.
+ */
+export interface ActivityPlanMemo {
+  plan: readonly PlannedSitting[];
+  options: ActivityPlanOptions | null;
+  made: ReadingSitting[];
+  headed: Set<string>;
+  bounded: Set<string>;
+  /** Per sitting: the turn keys and the row ids it added, and the first-content flag it began with. */
+  headedBy: string[][];
+  boundedBy: string[][];
+  firstBefore: boolean[];
+  firstAfter: boolean;
+}
+
+export function activityPlanMemo(): ActivityPlanMemo {
+  return { plan: [], options: null, made: [], headed: new Set(), bounded: new Set(), headedBy: [], boundedBy: [],
+    firstBefore: [], firstAfter: true };
+}
+
+function sameGaps(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [key, value] of a) if (b.get(key) !== value) return false;
+  return true;
+}
+
+function sameTrailing(a: TrailingGap | null, b: TrailingGap | null): boolean {
+  return a === b || (a !== null && b !== null && a.count === b.count && a.row === b.row);
+}
+
+export function activityPlan(plan: readonly PlannedSitting[], options: ActivityPlanOptions,
+  memo: ActivityPlanMemo = activityPlanMemo()): ReadingSitting[] {
+  // The sittings handed back: the same planned sitting at the same place, under the same options, and not the last
+  // sitting of either plan while a stretch is missing at the end (it is drawn after the last one).
+  const before = memo.options;
+  const comparable = before !== null && before.watermarkId === options.watermarkId &&
+    before.partial === options.partial && sameGaps(before.gaps, options.gaps);
+  const trailingBefore = before?.trailingGap ?? null;
+  // A stretch missing at the end, now or last time, is drawn in the last sitting: that sitting is made again
+  // unless the stretch and the number of sittings are both as they were.
+  const trailingMoves = (trailingBefore !== null || options.trailingGap !== null) &&
+    (!sameTrailing(trailingBefore, options.trailingGap) || plan.length !== memo.plan.length);
+  const drawsTrailing = (index: number) => index === plan.length - 1 || index === memo.plan.length - 1;
+  let kept = 0;
+  if (comparable) {
+    while (kept < plan.length && kept < memo.plan.length && plan[kept] === memo.plan[kept] &&
+      !(trailingMoves && drawsTrailing(kept))) kept += 1;
+  }
+  // What the sittings past the kept ones added is taken back, so the carried sets hold the kept sittings' alone.
+  const headed = kept === 0 ? new Set<string>() : memo.headed;
+  const bounded = kept === 0 ? new Set<string>() : memo.bounded;
+  if (kept > 0) {
+    for (let index = kept; index < memo.headedBy.length; index += 1) {
+      for (const key of memo.headedBy[index]!) headed.delete(key);
+      for (const key of memo.boundedBy[index]!) bounded.delete(key);
+    }
+  }
+  let firstContent = kept === 0 ? true : (memo.firstBefore[kept] ?? memo.firstAfter);
+  const made = memo.made.slice(0, kept);
+  const headedBy = memo.headedBy.slice(0, kept);
+  const boundedBy = memo.boundedBy.slice(0, kept);
+  const firstBefore = memo.firstBefore.slice(0, kept);
+  for (let index = kept; index < plan.length; index += 1) {
+    const { sitting, parts } = plan[index]!;
+    const headedHere: string[] = [];
+    const boundedHere: string[] = [];
+    firstBefore.push(firstContent);
     const blocks: ReadingBlock[] = [];
     let items: ActivityItem[] = [];
     let partial = false;
@@ -117,6 +218,7 @@ export function activityPlan(plan: readonly PlannedSitting[], options: {
       for (const row of rows) {
         if (bounded.has(row.timeline_id)) continue;
         bounded.add(row.timeline_id);
+        boundedHere.push(row.timeline_id);
         const gap = options.gaps.get(row.timeline_id);
         if (gap !== undefined) {
           flush();
@@ -178,7 +280,10 @@ export function activityPlan(plan: readonly PlannedSitting[], options: {
           flush();
           blocks.push({ kind: "reply", key: segment.key, segment,
             head: headed.has(part.turn.key) ? null : part.turn.head, at: segment.at });
-          headed.add(part.turn.key);
+          if (!headed.has(part.turn.key)) {
+            headed.add(part.turn.key);
+            headedHere.push(part.turn.key);
+          }
           firstContent = false;
         } else if (segment.kind === "ledger") {
           for (const member of segment.members) secondary(member.kind === "line"
@@ -192,8 +297,12 @@ export function activityPlan(plan: readonly PlannedSitting[], options: {
     if (trailing !== null && index === plan.length - 1) {
       blocks.push({ kind: "gap", key: `gap:${activityRowKey(trailing.row)}`, count: trailing.count, at: eventAt(trailing.row) });
     }
-    return { sitting, blocks };
-  });
+    made.push({ sitting, blocks });
+    headedBy.push(headedHere);
+    boundedBy.push(boundedHere);
+  }
+  Object.assign(memo, { plan, options, made, headed, bounded, headedBy, boundedBy, firstBefore, firstAfter: firstContent });
+  return made.slice();
 }
 
 export interface ActivitySummary {

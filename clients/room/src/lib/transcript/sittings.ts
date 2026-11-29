@@ -154,10 +154,26 @@ interface OpenSitting {
  * caused it), and a negative gap is a record artefact, not a silence.
  */
 export function sittings(rows: readonly TimelineEntry[], now = Date.now()): Sitting[] {
-  const open: OpenSitting[] = [];
+  let open: OpenSitting[] = [];
   let previousAt: number | null = null;
+  // The previous stamp's day, read once per stamp rather than twice.
+  let previousDay: string | null = null;
+  // The fold reads the rows in order and nothing else, so rows that extend the
+  // last ones it read resume it where it ended: an arriving row is folded
+  // alone. The last sitting is copied before it can grow.
+  let start = 0;
+  const head = rows[0];
+  const last = head === undefined ? undefined : lastFolds.get(head);
+  if (last !== undefined && extendsRows(last.rows, rows)) {
+    open = last.open.map((sitting, index) =>
+      index === last.open.length - 1 ? { ...sitting, rows: [...sitting.rows] } : sitting);
+    start = last.rows.length;
+    previousAt = last.previousAt;
+    previousDay = last.previousDay;
+  }
 
-  for (const row of rows) {
+  for (let index = start; index < rows.length; index += 1) {
+    const row = rows[index]!;
     const at = row.at;
     const current = open.at(-1);
     if (current === undefined) {
@@ -171,7 +187,10 @@ export function sittings(rows: readonly TimelineEntry[], now = Date.now()): Sitt
     }
     const gap = at - previousAt;
     const pauseMs = gap >= SITTING_PAUSE_MS ? gap : null;
-    const dayChanged = calendarDayKey(at) !== calendarDayKey(previousAt);
+    previousDay ??= calendarDayKey(previousAt);
+    const day: string = at === previousAt ? previousDay : calendarDayKey(at);
+    const dayChanged = day !== previousDay;
+    previousDay = day;
     if (pauseMs === null && !dayChanged) {
       current.rows.push(row);
       previousAt = at;
@@ -187,15 +206,26 @@ export function sittings(rows: readonly TimelineEntry[], now = Date.now()): Sitt
     });
     previousAt = at;
   }
+  // A copy: a caller may grow its own array after this call.
+  if (head !== undefined) lastFolds.set(head, { rows: rows.slice(), open, previousAt, previousDay });
 
   return open.map((sitting, index) => {
+    const first = sitting.rows[0]!;
+    const held = madeSittings.get(first);
+    if (
+      held !== undefined && held.now === now && held.sitting.isFirst === (index === 0) &&
+      held.sitting.resumedAt === sitting.resumedAt && held.sitting.pauseMs === sitting.pauseMs &&
+      held.sitting.dayChanged === sitting.dayChanged && sameRows(held.sitting.rows, sitting.rows)
+    ) {
+      return held.sitting;
+    }
     const stamps = sitting.rows
       .map((row) => row.at)
       .filter((value): value is number => value !== null);
     const startedAt = stamps.length === 0 ? null : Math.min(...stamps);
     const endedAt = stamps.length === 0 ? null : Math.max(...stamps);
-    return {
-      key: sitting.rows[0]!.timeline_id,
+    const made: Sitting = {
+      key: first.timeline_id,
       dayKey: startedAt === null ? null : calendarDayKey(startedAt),
       dayLabel: startedAt === null ? null : sittingDayLabel(startedAt, now),
       resumedAt: sitting.resumedAt,
@@ -207,7 +237,36 @@ export function sittings(rows: readonly TimelineEntry[], now = Date.now()): Sitt
       endedAt,
       rows: sitting.rows,
     };
+    madeSittings.set(first, { now, sitting: made });
+    return made;
   });
+}
+
+/** Sittings kept by their first row (2026-11-29, the reader's arrival cost): a
+ * sitting of the same rows, cut the same way, read at the same `now`, is handed
+ * back as the same object, so one arriving row makes the last sitting again
+ * and not every pill's words. Rows are replaced, never changed in place. */
+const madeSittings = new WeakMap<TimelineEntry, { readonly now: number; readonly sitting: Sitting }>();
+
+/** The last fold of each conversation, by its first row: the rows it read and the state it ended in. */
+const lastFolds = new WeakMap<TimelineEntry, {
+  readonly rows: readonly TimelineEntry[];
+  readonly open: OpenSitting[];
+  readonly previousAt: number | null;
+  readonly previousDay: string | null;
+}>();
+
+/** `next` begins with every row of `last`, as the same objects in the same order. */
+function extendsRows(last: readonly TimelineEntry[], next: readonly TimelineEntry[]): boolean {
+  if (last.length > next.length) return false;
+  for (let index = 0; index < last.length; index += 1) if (last[index] !== next[index]) return false;
+  return true;
+}
+
+function sameRows(a: readonly TimelineEntry[], b: readonly TimelineEntry[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) if (a[index] !== b[index]) return false;
+  return true;
 }
 
 /** One row of the pill's menu: `Mon 31 Aug · 1 sitting`. */
