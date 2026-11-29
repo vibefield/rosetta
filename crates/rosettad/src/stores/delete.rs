@@ -114,6 +114,11 @@ pub(crate) fn delete_locked(
         stores.set_life(name, Life::Failed(error.clone()));
         return Err(ControlError::Internal(error));
     }
+    // A store the split was building leaves it: the split no longer waits
+    // for it to join.
+    if let Some(split) = stores.split() {
+        split.dropped(name);
+    }
     // 3. The hub first, then the set: a reader finds no session of it before
     // its handle goes.
     stores.hub().remove_store(name, now_ms());

@@ -172,12 +172,11 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
     std::fs::create_dir_all(&root)
         .map_err(|error| format!("creating {}: {error}", root.display()))?;
     delete::sweep_at_start(&root, &record)?;
-    let split = split::run_if_needed(&db, &record)?.map(Arc::new);
     // A split with nothing left to build (each store was built by an earlier
-    // start) ends before anything is served.
-    if let Some(split) = split.as_ref().filter(|split| split.nothing_to_build()) {
-        split.finish()?;
-    }
+    // start) is served as any running split is, and ends after the daemon is
+    // ready (`spawn_end`): its count may read the whole old ledger, and its
+    // end may fail, neither before the ready line.
+    let split = split::run_if_needed(&db, &record)?.map(Arc::new);
 
     let hub = Arc::new(Hub::new(HubConfig::default(), now_ms() as u64));
     let retired = Stores::retired(&root, &record);
@@ -250,7 +249,10 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
             }
             // A store the split builds is rebuilt from the copy of its part
             // of the old ledger, in the same turn as a rebuild.
-            let splitting = split.as_ref().filter(|split| split.builds(&name)).cloned();
+            let splitting = split
+                .as_ref()
+                .filter(|split| split.building(&name))
+                .cloned();
             let rebuild = splitting.is_some() || crate::stores::rebuild::needed(&paths.db)?;
             stores.engine_started(&name);
             let started_as = name.clone();
@@ -507,19 +509,51 @@ fn join(
         }
     }
     let _ = store.go.send(Ok(()));
-    if let Some(split) = stores.split()
-        && split.joined(&store.name)
-    {
-        end_split(split, stores, set, hub);
+    // The end, once due, is begun by the daemon's loop (`spawn_end`).
+    if let Some(split) = stores.split() {
+        split.joined(&store.name);
     }
     Ok(())
 }
 
-/// Every store the split built has joined: the old index leaves the hub and
-/// the served set (its sessions that no store took leave every list), then
-/// it is moved aside and the split's end is recorded. A failure is said, and
-/// the next start ends it.
-fn end_split(split: &Split, stores: &Stores, set: &StoreSet, hub: &Hub) {
+/// The split's end on a thread of its own, the first time it is due (every
+/// store the split builds has joined or left it, or it builds none): never
+/// before the ready line, and never on the daemon's loop, whose words it
+/// would hold while it counts.
+fn spawn_end(
+    stores: &Arc<Stores>,
+    set: &Arc<StoreSet>,
+    hub: &Arc<Hub>,
+    stopping: &Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let split = stores.split()?.clone();
+    if stopping.load(Ordering::SeqCst) || !split.take_end() {
+        return None;
+    }
+    let (stores, set, hub, stopping) = (stores.clone(), set.clone(), hub.clone(), stopping.clone());
+    match std::thread::Builder::new()
+        .name("rosettad-split-end".to_string())
+        .spawn(move || end_split(&split, &stores, &set, &hub, &stopping))
+    {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            eprintln!("rosettad: the split's end did not start: {error}; the next start ends it");
+            None
+        }
+    }
+}
+
+/// The split's end: the count first, while the old index still answers;
+/// then the old index leaves the hub and the served set (its sessions that
+/// no store took leave every list), it is moved aside and the end is
+/// recorded. A stop before the count is done moves nothing. An end that
+/// fails is said, the old index is served again from wherever its
+/// projection is now, and the next start ends the split.
+fn end_split(split: &Split, stores: &Stores, set: &StoreSet, hub: &Hub, stop: &AtomicBool) {
+    let Some(unassigned) = split.count_for_end(stop) else {
+        println!("split: the end was stopped before anything moved; the next start ends it");
+        return;
+    };
     if split.legacy_served() {
         split.set_legacy_served(false);
         hub.remove_store(LEGACY, now_ms());
@@ -532,9 +566,32 @@ fn end_split(split: &Split, stores: &Stores, set: &StoreSet, hub: &Hub) {
         hub.set_stores(order.clone());
         set.set_order(&order);
     }
-    if let Err(error) = split.finish() {
+    if let Err(error) = split.finish(unassigned) {
         eprintln!("rosettad: the split did not end: {error}; the next start ends it");
+        serve_legacy_again(split, stores, set, hub);
     }
+}
+
+/// After an end that failed: the old index is served again, last, from
+/// wherever its projection is now, so what no store holds still answers
+/// until the next start ends the split.
+fn serve_legacy_again(split: &Split, stores: &Stores, set: &StoreSet, hub: &Hub) {
+    split.set_legacy_served(true);
+    let order = stores.served_order();
+    hub.set_stores(order.clone());
+    match serve_read_only(&split.legacy_db(), LEGACY, hub, stores) {
+        Ok(Some(handle)) => {
+            set.insert(Arc::new(handle));
+            set.set_order(&order);
+            return;
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("rosettad: the old index is not served again: {error}"),
+    }
+    split.set_legacy_served(false);
+    let order = stores.served_order();
+    hub.set_stores(order.clone());
+    set.set_order(&order);
 }
 
 /// Open a folder the record no longer names, read-only: its projection is
@@ -824,11 +881,16 @@ fn run_transport(
     let serves_on = |ended_by_itself: bool| {
         !(stopping.load(Ordering::SeqCst) || flags.ticks.is_some() || ended_by_itself)
     };
+    let mut ending: Option<std::thread::JoinHandle<()>> = None;
     loop {
         // Once a stop is asked, a reload or a delete that has not begun
         // answers `shutting_down` and no store starts any more.
         if stopping.load(Ordering::SeqCst) {
             stores.raise_stopping();
+        }
+        // The split's end, once it is due.
+        if ending.is_none() {
+            ending = spawn_end(stores, &set, hub, &stopping);
         }
         // A reload's new or changed store: its engine starts here, on the
         // daemon's own scope, and joins once it hands its parts.
@@ -920,6 +982,15 @@ fn run_transport(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    // The split's end finishes before the daemon does (a stop ends its count
+    // and moves nothing); one that came due after the loop's last look is
+    // made here, unless a stop was asked.
+    if let Some(handle) = ending.take() {
+        let _ = handle.join();
+    }
+    if let Some(handle) = spawn_end(stores, &set, hub, &stopping) {
+        let _ = handle.join();
     }
     // No start is served from here on: a reload waiting on one hears that
     // the daemon is stopping, so its request ends and the server can stop.

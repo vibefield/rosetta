@@ -750,3 +750,262 @@ fn a_reload_during_the_split_is_accepted_and_answers_the_split() {
         "{held_by_named}"
     );
 }
+
+/// A segment of the old ledger that is a pipe, held open for reading and
+/// writing: it opens at once for a reader, whose read then waits until it
+/// is let go (`let_go`). Answers the pipe, its runtime directory and the
+/// held end.
+#[cfg(unix)]
+fn hold_the_old_ledger(home: &Home) -> (PathBuf, PathBuf, std::fs::File) {
+    let runtime = std::fs::read_dir(home.db.with_extension("ledger"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.path().is_dir())
+        .unwrap()
+        .path();
+    let pipe = runtime.join("999999.rledger");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .unwrap();
+    (pipe, runtime, held)
+}
+
+/// The pipe leaves the segments, then its last writer closes it.
+#[cfg(unix)]
+fn let_go(pipe: &Path, runtime: &Path, held: std::fs::File) {
+    std::fs::rename(pipe, runtime.join("pipe.aside")).unwrap();
+    drop(held);
+}
+
+/// A reload that leaves a store the split is building out of the record
+/// (retired), or names it in `delete`, while the copy runs: the split waits
+/// for it no more and ends in that start, counted over the stores still in
+/// it. Without that the split stayed `running` for the daemon's life:
+/// `_legacy` served, its delete refused, every clear of a host refused.
+#[cfg(unix)]
+fn a_reload_that_drops_a_store_the_split_builds(delete: bool) {
+    let home = Home::new();
+    let (one, two) = legacy_index(&home);
+    let unassigned = sessions_of_root(&home.db, &two);
+    let of_one = sessions_of_root(&home.db, &one);
+    let three = write_stores(&home, &one);
+    let (pipe, runtime, held) = hold_the_old_ledger(&home);
+
+    let mut daemon = home.spawn(&[]);
+    let deadline = std::time::Instant::now() + CEILING;
+    let copier = loop {
+        if let Some(line) = daemon
+            .stdout()
+            .into_iter()
+            .find(|line| line.starts_with("split: copying the old ledger"))
+        {
+            break line;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no store began the copy: {:?}",
+            daemon.stdout()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // A store that waits for the copy, never the one making it (its stop
+    // would wait on the held read).
+    let dropped = if copier.contains("\"gamma\"") {
+        "beta"
+    } else {
+        "gamma"
+    };
+    let stores: Vec<_> = [
+        json!({ "name": "alpha", "sources": [{ "kind": "claude-code" }] }),
+        json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": one }] }),
+        json!({ "name": "gamma", "sources": [{ "kind": "claude-code", "root": three }] }),
+    ]
+    .into_iter()
+    .filter(|store| store["name"] != dropped)
+    .collect();
+    let mut record = json!({ "format": 2, "stores": stores });
+    if delete {
+        record["delete"] = json!([dropped]);
+    }
+    home.write_record_text(&record.to_string());
+    let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=500", &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    let change = answer["stores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == dropped)
+        .map(|row| row["change"].clone());
+    assert_eq!(
+        change,
+        Some(json!(if delete { "deleted" } else { "retired" })),
+        "{answer}"
+    );
+    assert_eq!(answer["split"]["state"], "running", "{answer}");
+    assert_eq!(answer["split"]["stores_total"], 2, "{answer}");
+
+    let_go(&pipe, &runtime, held);
+    let stores = daemon.wait_for("/api/stores", "the split done", |stores| {
+        stores["split"]["state"] == "done"
+    });
+    // What the dropped store was to hold is held by no store: counted.
+    let expected = if dropped == "beta" {
+        unassigned + of_one
+    } else {
+        unassigned
+    };
+    assert_eq!(stores["split"]["unassigned_sessions"], expected, "{stores}");
+    assert_eq!(
+        (
+            &stores["split"]["stores_done"],
+            &stores["split"]["stores_total"]
+        ),
+        (&json!(2), &json!(2)),
+        "{stores}"
+    );
+    assert_eq!(stores["legacy"]["state"], "kept", "{stores}");
+    let (status, body) = daemon.post("/api/stores/_legacy/delete", &json!({}));
+    assert_eq!(status, 200, "{body}");
+    drop(daemon);
+    let end = split_end(&home);
+    let kept: Vec<&str> = ["alpha", "beta", "gamma"]
+        .into_iter()
+        .filter(|name| *name != dropped)
+        .collect();
+    assert_eq!(end["stores"], json!(kept), "{end}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reload_that_retires_a_store_the_split_builds_lets_the_split_end() {
+    a_reload_that_drops_a_store_the_split_builds(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reload_that_deletes_a_store_the_split_builds_lets_the_split_end() {
+    a_reload_that_drops_a_store_the_split_builds(true);
+}
+
+/// A start that only ends the split (every store built, the end not
+/// written) says ready while the old ledger is still being read for the
+/// end's count: the read is held by a segment that is a pipe. Before, the
+/// ready line waited for the whole read, and a supervisor that gives the
+/// daemon a few seconds to say ready gave up on it at every start. Once
+/// the read is let go, the split ends with its count.
+#[cfg(unix)]
+#[test]
+fn a_start_that_only_ends_the_split_says_ready_before_it_reads_the_old_ledger() {
+    let home = Home::new();
+    let (one, two) = legacy_index(&home);
+    let unassigned = sessions_of_root(&home.db, &two);
+    write_stores(&home, &one);
+    succeeded(&home.serve_once(&[]));
+    undo_the_end(&home);
+    let (pipe, runtime, held) = hold_the_old_ledger(&home);
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tell, told) = std::sync::mpsc::channel::<()>();
+    let releaser = {
+        let released = released.clone();
+        std::thread::spawn(move || {
+            // Let go at the latest after this bound, so a ready line that
+            // waits for the read still comes, late, and the case fails.
+            let _ = told.recv_timeout(std::time::Duration::from_secs(30));
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            let_go(&pipe, &runtime, held);
+        })
+    };
+
+    let daemon = home.spawn(&[]);
+    let ready_while_held = !released.load(std::sync::atomic::Ordering::SeqCst);
+    let stores = daemon.get("/api/stores");
+    let _ = tell.send(());
+    releaser.join().unwrap();
+    assert!(
+        ready_while_held,
+        "the ready line waited for the old ledger's read"
+    );
+    assert_eq!(stores["split"]["state"], "running", "{stores}");
+    assert_eq!(stores["legacy"]["state"], "serving", "{stores}");
+    assert_eq!(
+        (
+            &stores["split"]["stores_done"],
+            &stores["split"]["stores_total"]
+        ),
+        (&json!(3), &json!(3)),
+        "{stores}"
+    );
+    let stores = daemon.wait_for("/api/stores", "the split done", |stores| {
+        stores["split"]["state"] == "done"
+    });
+    assert_eq!(
+        stores["split"]["unassigned_sessions"], unassigned,
+        "{stores}"
+    );
+    drop(daemon);
+    assert_eq!(split_end(&home)["unassigned_sessions"], unassigned);
+}
+
+/// An end that cannot be written (a directory where `split.json`'s temporary
+/// file goes stands for a full disk) at a start that only ends the split:
+/// the daemon serves, says the error, keeps the split `running` and serves
+/// the old index again, so a session no store holds still answers. Before,
+/// every such start exited before its ready line. Once the way is clear, the
+/// next start ends the split.
+#[test]
+fn an_end_that_cannot_be_written_is_said_and_the_daemon_serves_on() {
+    let home = Home::new();
+    let (one, two) = legacy_index(&home);
+    let unassigned = sessions_of_root(&home.db, &two);
+    let natives_two = natives_of_root(&home.db, &two);
+    assert!(!natives_two.is_empty());
+    write_stores(&home, &one);
+    succeeded(&home.serve_once(&[]));
+    undo_the_end(&home);
+    let in_the_way = home.stores_root().join(".split.json.tmp");
+    std::fs::create_dir_all(in_the_way.join("a file's place")).unwrap();
+
+    for start in ["first", "second"] {
+        let daemon = home.spawn(&[]);
+        let deadline = std::time::Instant::now() + CEILING;
+        while !daemon.stderr().contains("the split did not end") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{start} start: no line names the end's error; stderr:\n{}",
+                daemon.stderr()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            daemon.stderr().contains("split.json"),
+            "{}",
+            daemon.stderr()
+        );
+        let stores = daemon.get("/api/stores");
+        assert_eq!(stores["split"]["state"], "running", "{start}: {stores}");
+        assert_eq!(stores["legacy"]["state"], "serving", "{start}: {stores}");
+        let listed = daemon.wait_for("/api/sessions", "the old index served again", |listed| {
+            listed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["native_session_id"] == natives_two[0].as_str())
+        });
+        assert!(listed["sessions"].is_array());
+        let (status, body) = daemon.post("/api/stores/_legacy/delete", &json!({}));
+        assert_eq!(status, 409, "{start}: {body}");
+        drop(daemon);
+        assert!(!home.stores_root().join("split.json").exists());
+    }
+
+    std::fs::remove_dir_all(&in_the_way).unwrap();
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(split_end(&home)["unassigned_sessions"], unassigned);
+}

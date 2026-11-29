@@ -273,6 +273,11 @@ fn apply_locked(
             stores
                 .stop_engine(&store.name, ENGINE_WAIT)
                 .map_err(internal)?;
+            // A store the split was building leaves it: the split no longer
+            // waits for it to join.
+            if let Some(split) = stores.split() {
+                split.dropped(&store.name);
+            }
             changes.push(row(&store.name, StoreChange::Retired));
         }
     }

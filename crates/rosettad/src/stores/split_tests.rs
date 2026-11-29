@@ -155,10 +155,14 @@ fn a_start_builds_what_is_not_done_again_whole_and_keeps_a_folder_it_did_not_mak
     // The end moves the old set, never the lock, and records it.
     std::fs::write(crate::sidecar(&db, ".lock"), b"").unwrap();
     split.built("beta").unwrap();
-    assert!(!split.joined("beta"));
+    split.joined("beta");
+    assert!(!split.take_end(), "delta has not joined");
     split.built("delta").unwrap();
-    assert!(split.joined("delta"));
-    split.finish().unwrap();
+    split.joined("delta");
+    assert!(split.take_end());
+    assert!(!split.take_end(), "the end is begun once");
+    let unassigned = split.count_for_end(&AtomicBool::new(false)).unwrap();
+    split.finish(unassigned).unwrap();
     assert!(!db.exists());
     assert!(crate::sidecar(&db, ".lock").exists());
     let legacy = stores_root(&db).join(".legacy");
@@ -180,4 +184,63 @@ fn a_start_builds_what_is_not_done_again_whole_and_keeps_a_folder_it_did_not_mak
     assert!(!again.running());
     assert!(again.progress().is_none());
     assert_eq!(again.legacy().unwrap().state, LegacyState::Kept);
+}
+
+/// A store that leaves the split before it joins (a reload retired it, or a
+/// delete removed it) is waited for no more, and is counted in neither
+/// figure; one that joined first is still counted done.
+#[test]
+fn a_store_that_leaves_the_split_is_waited_for_no_more_and_counted_in_neither_figure() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("rosetta.db");
+    let record = record(temp.path(), &["alpha", "beta", "gamma"]);
+    std::fs::write(&db, b"an index").unwrap();
+    let split = run_if_needed(&db, &record).unwrap().unwrap();
+
+    split.built("alpha").unwrap();
+    split.joined("alpha");
+    split.dropped("alpha");
+    split.dropped("gamma");
+    assert!(!split.take_end(), "beta has not joined");
+    assert!(!split.splitting("gamma") && !split.building("gamma"));
+    assert!(split.building("beta"));
+    let progress = split.progress().unwrap();
+    assert_eq!((progress.stores_done, progress.stores_total), (1, 2));
+    // A store that left joins nothing (a reload that names it again starts
+    // it as any new store).
+    split.joined("gamma");
+    assert!(!split.take_end());
+
+    split.built("beta").unwrap();
+    split.joined("beta");
+    assert!(split.take_end());
+    split
+        .finish(split.count_for_end(&AtomicBool::new(false)).unwrap())
+        .unwrap();
+    let end: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(stores_root(&db).join(SPLIT_FILE)).unwrap()).unwrap();
+    assert_eq!(end["stores"], json!(["alpha", "beta"]));
+    let done = split.progress().unwrap();
+    assert_eq!(done.state, SplitState::Done);
+    assert_eq!((done.stores_done, done.stores_total), (2, 2));
+}
+
+/// A split with nothing to build is due at once: its end is begun after the
+/// daemon is ready, never before.
+#[test]
+fn a_split_with_nothing_to_build_is_due_at_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("rosetta.db");
+    let record = record(temp.path(), &["alpha"]);
+    std::fs::write(&db, b"an index").unwrap();
+    let folder = StorePaths::of(&db, "alpha").folder.unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(DONE), b"").unwrap();
+    let split = run_if_needed(&db, &record).unwrap().unwrap();
+    assert!(split.running());
+    assert!(db.is_file(), "nothing moves before the end is begun");
+    assert!(split.take_end());
+    // A stop before the count is done moves nothing.
+    assert_eq!(split.count_for_end(&AtomicBool::new(true)), None);
+    assert!(db.is_file());
 }

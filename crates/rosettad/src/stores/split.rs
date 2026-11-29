@@ -23,11 +23,16 @@
 //!    (`stores::rebuild`), its cursors written at this build's normalizer
 //!    versions with their files' tails, so its warm start reads no source
 //!    again; the store's folder gets `split-done`, and the store joins.
-//! 4. Once every store the split builds has joined, `_legacy` leaves the hub
-//!    and the served set, the old set is moved under `<db>.stores/.legacy/`
-//!    (never the lock, never `.stores`, never the parent), and
-//!    `<db>.stores/split.json` records the end. The remnant is kept until it
-//!    is deleted by name (`POST /api/stores/_legacy/delete`, refused while the
+//! 4. Once every store the split builds has joined (or left the split: a
+//!    reload retired it, or a delete removed it, before it joined), the end
+//!    runs on a thread of its own after the daemon is ready, never before:
+//!    the count is taken while `_legacy` still answers, then `_legacy` leaves
+//!    the hub and the served set, the old set is moved under
+//!    `<db>.stores/.legacy/` (never the lock, never `.stores`, never the
+//!    parent), and `<db>.stores/split.json` records the end. An end that
+//!    fails is said, `_legacy` is served again from wherever its projection
+//!    is, and the next start ends the split. The remnant is kept until it is
+//!    deleted by name (`POST /api/stores/_legacy/delete`, refused while the
 //!    split runs); nothing ever writes to it.
 //!
 //! Interrupted, the next start finds no `split.json` and redoes every store
@@ -103,6 +108,10 @@ struct State {
     legacy_bytes: Option<u64>,
     /// What the copy of this start read of the old ledger.
     ledgered: Option<Ledgered>,
+    /// Stores this start builds that left the split before they joined.
+    dropped: BTreeSet<String>,
+    /// The end was begun (it is begun once a start).
+    ending: bool,
 }
 
 /// The old ledger's top-level sessions, as a walk of it found them.
@@ -250,6 +259,8 @@ impl Split {
                 legacy_served: false,
                 legacy_bytes,
                 ledgered: None,
+                dropped: BTreeSet::new(),
+                ending: false,
             }),
             copy: Mutex::new(None),
         }
@@ -316,7 +327,17 @@ impl Split {
     /// `splitting`.
     pub(crate) fn splitting(&self, name: &str) -> bool {
         let state = self.state();
-        self.builds(name) && state.phase == Phase::Running && !state.built.contains(name)
+        self.builds(name)
+            && state.phase == Phase::Running
+            && !state.built.contains(name)
+            && !state.dropped.contains(name)
+    }
+
+    /// Whether an engine of store `name` started now is built by the split:
+    /// it is one this start builds, and it has not left the split (a store
+    /// a reload names again after it left starts as any new store does).
+    pub(crate) fn building(&self, name: &str) -> bool {
+        self.builds(name) && !self.state().dropped.contains(name)
     }
 
     /// The copy into every store this start builds, made by the first caller
@@ -409,7 +430,7 @@ impl Split {
             let mut ledgers: BTreeMap<usize, Ledger> = BTreeMap::new();
             for &store in &plan.stores {
                 let name = &selections[store].0;
-                if !self.builds(name) || copied.failed.contains_key(name) {
+                if !self.building(name) || copied.failed.contains_key(name) {
                     continue;
                 }
                 match self.begin(name, &entry.runtime) {
@@ -494,26 +515,63 @@ impl Split {
         Ok(())
     }
 
-    /// Store `name` joined. True once every store this start builds has
-    /// joined, the first time: the caller then ends the split.
-    pub(crate) fn joined(&self, name: &str) -> bool {
+    /// Store `name` joined.
+    pub(crate) fn joined(&self, name: &str) {
         let mut state = self.state();
-        if state.phase != Phase::Running || !self.builds(name) {
-            return false;
+        if state.phase == Phase::Running && self.builds(name) && !state.dropped.contains(name) {
+            state.joined.insert(name.to_string());
         }
-        state.joined.insert(name.to_string());
-        self.builds.iter().all(|name| state.joined.contains(name))
     }
 
-    /// Whether the split has nothing to build (it ends at the bind).
-    pub(crate) fn nothing_to_build(&self) -> bool {
-        self.running() && self.builds.is_empty()
+    /// Store `name` left the split before it joined: a reload retired it, or
+    /// a delete removed it, and its engine is stopped. The split no longer
+    /// waits for it, and it is counted in neither `stores_done` nor
+    /// `stores_total`; a session it was to hold is counted at the end unless
+    /// another store holds it.
+    pub(crate) fn dropped(&self, name: &str) {
+        let mut state = self.state();
+        if state.phase == Phase::Running && self.builds(name) && !state.joined.contains(name) {
+            state.dropped.insert(name.to_string());
+        }
+    }
+
+    /// Whether the end is due, the first time it is: every store this start
+    /// builds has joined or left the split (at once when it builds none).
+    /// The caller then ends the split; an end that fails is not begun again
+    /// by this start.
+    pub(crate) fn take_end(&self) -> bool {
+        let mut state = self.state();
+        let settled = self
+            .builds
+            .iter()
+            .all(|name| state.joined.contains(name) || state.dropped.contains(name));
+        if state.phase != Phase::Running || state.ending || !settled {
+            return false;
+        }
+        state.ending = true;
+        true
+    }
+
+    /// The end's count, taken before anything moves and while `_legacy` is
+    /// still served. `None` when `stop` came first: nothing has moved, and
+    /// the next start ends the split.
+    pub(crate) fn count_for_end(&self, stop: &AtomicBool) -> Option<u64> {
+        let unassigned = self.count_unassigned(stop)?;
+        (!stop.load(Ordering::SeqCst)).then_some(unassigned)
     }
 
     /// The end, once `_legacy` left the hub and the served set: the old set
-    /// moves under `.legacy`, then `split.json` records the end.
-    pub(crate) fn finish(&self) -> Result<(), String> {
-        let unassigned = self.count_unassigned();
+    /// moves under `.legacy`, then `split.json` records the end with
+    /// `unassigned` (`count_for_end`).
+    pub(crate) fn finish(&self, unassigned: u64) -> Result<(), String> {
+        let stores: Vec<String> = {
+            let state = self.state();
+            self.total
+                .iter()
+                .filter(|name| !state.dropped.contains(*name))
+                .cloned()
+                .collect()
+        };
         let legacy = LegacyPaths::of(&self.db, &self.legacy_ledger);
         std::fs::create_dir_all(&legacy.folder)
             .map_err(|error| format!("creating {}: {error}", legacy.folder.display()))?;
@@ -533,7 +591,7 @@ impl Split {
         let end = json!({
             "format": 1,
             "unassigned_sessions": unassigned,
-            "stores": self.total,
+            "stores": stores,
         });
         let temp = root.join(format!(".{SPLIT_FILE}.tmp"));
         std::fs::write(&temp, serde_json::to_vec_pretty(&end).unwrap_or_default())
@@ -547,7 +605,7 @@ impl Split {
         state.legacy_bytes = Some(bytes);
         println!(
             "milestone: split-done stores={} unassigned_sessions={unassigned}",
-            self.total.len()
+            stores.len()
         );
         Ok(())
     }
@@ -557,7 +615,8 @@ impl Split {
     /// ledger (as this start's copy read it, or read now when no copy ran).
     /// When part of the old set could not be read and nothing was found, the
     /// count is one: the remnant is never taken for one that holds nothing.
-    fn count_unassigned(&self) -> u64 {
+    /// `None` when `stop` came during the read of the old ledger.
+    fn count_unassigned(&self, stop: &AtomicBool) -> Option<u64> {
         let mut old = BTreeSet::new();
         let projection = match self.projection_now() {
             None => Read::Absent,
@@ -573,7 +632,10 @@ impl Split {
             },
         };
         let cached = self.state().ledgered.clone();
-        let ledgered = cached.unwrap_or_else(|| self.read_ledger());
+        let ledgered = match cached {
+            Some(ledgered) => ledgered,
+            None => self.read_ledger(stop)?,
+        };
         old.extend(ledgered.roots.iter().cloned());
         let ledger = self.ledger_now();
         let staged = crate::cold_stage::staged_path(&self.legacy_ledger).is_ok_and(|staged| {
@@ -592,37 +654,38 @@ impl Split {
             );
             unassigned = 1;
         }
-        unassigned
+        Some(unassigned)
     }
 
     /// Every runtime ledger of the old ledger, read for its top-level
-    /// sessions alone (a start that ends the split without copying).
-    fn read_ledger(&self) -> Ledgered {
+    /// sessions alone (a start that ends the split without copying). `None`
+    /// when `stop` came first.
+    fn read_ledger(&self, stop: &AtomicBool) -> Option<Ledgered> {
         let mut ledgered = Ledgered::default();
         let ledger = self.ledger_now();
         if !ledger.is_dir() {
-            return ledgered;
+            return Some(ledgered);
         }
-        let never = AtomicBool::new(false);
         let Ok(runtimes) = ledger_runtimes_each(&ledger, &crate::registry(), None) else {
             ledgered.unread = true;
-            return ledgered;
+            return Some(ledgered);
         };
         for entry in runtimes {
-            match entry.and_then(|entry| session_facts(&entry.dir, &never)) {
+            match entry.and_then(|entry| session_facts(&entry.dir, stop)) {
                 Ok(facts) => ledgered.roots.extend(
                     facts
                         .into_iter()
                         .filter(|(id, fact)| *id == fact.root)
                         .map(|(id, _)| id),
                 ),
+                Err(_) if stop.load(Ordering::SeqCst) => return None,
                 Err(error) => {
                     println!("split: counting the old ledger: {error}");
                     ledgered.unread = true;
                 }
             }
         }
-        ledgered
+        Some(ledgered)
     }
 
     /// Every session id a store folder's projection holds.
@@ -667,11 +730,13 @@ impl Split {
             Phase::Done => SplitState::Done,
             Phase::Kept => return None,
         };
+        // Over the stores still in the split: one that left it before it
+        // joined is counted in neither figure.
         let built_before = self.total.len() - self.builds.len();
         Some(StoreSplit {
             state: split_state,
             stores_done: u32::try_from(built_before + state.joined.len()).unwrap_or(u32::MAX),
-            stores_total: u32::try_from(self.total.len()).unwrap_or(u32::MAX),
+            stores_total: u32::try_from(self.total.len() - state.dropped.len()).unwrap_or(u32::MAX),
             unassigned_sessions: state.unassigned,
         })
     }
