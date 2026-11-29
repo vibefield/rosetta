@@ -14,6 +14,7 @@ import { ApiRequestError, CursorExpiredError } from "../../ts/client.ts";
 import { importGraph } from "./support/import-graph.mjs";
 import {
   conversationLeads,
+  conversationRowsAfter,
   conversationRowsOf,
   estimateRowHeight,
   knownParts,
@@ -121,6 +122,66 @@ test("the tail is last when asked and absent when not; an empty chain has only i
   assert.deepEqual(keys(rowsOf([], { items: [{ key: "hello", at: T0, side: "agent" }], tail: true })), ["i:hello", "tail"]);
   // A session with no turn yet still has its boundary; items stand after it.
   assert.deepEqual(keys(rowsOf([{ sessionId: "s", turns: [] }], { items: [{ key: "x", at: T0, side: "none" }] })), ["b:s", "i:x"]);
+});
+
+/* ── the rows grown as turns arrive ──────────────────────────────────── */
+
+/** A seeded stream of numbers in [0, 1). */
+function seededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
+}
+
+test("rows grown as turns arrive are conversationRowsOf's, whatever the items, the times and the tail", () => {
+  for (let seed = 1; seed <= 60; seed += 1) {
+    const next = seededRandom(seed);
+    let clock = T0;
+    let n = 0;
+    const turn = () => {
+      clock += next() < 0.2 ? DAY : next() < 0.1 ? -30 * MINUTE : 7 * MINUTE;
+      n += 1;
+      return { key: `k${n}`, first_at: next() < 0.15 ? null : clock };
+    };
+    const sessions = [];
+    for (let s = 0; s < 1 + Math.floor(next() * 3); s += 1) {
+      sessions.push({ sessionId: `s${s}`, turns: Array.from({ length: Math.floor(next() * 4) }, turn) });
+    }
+    const items = Array.from({ length: Math.floor(next() * 5) }, (_, i) => ({
+      key: `it${i}`, at: T0 + Math.floor(next() * 40) * 30 * MINUTE, side: "agent",
+    }));
+    const tail = next() < 0.5;
+    let made = null;
+    for (let step = 0; step < 25; step += 1) {
+      const input = { sessions: sessions.map((session) => ({ ...session })), items, dayOf, tail };
+      made = conversationRowsAfter(made, input);
+      assert.deepEqual(made.rows, conversationRowsOf(input), `seed ${seed}, step ${step}`);
+      // One or two turns arrive at the end of the chain's last session; now and
+      // then another session is reached, or a turn's time is read again.
+      const last = sessions.at(-1);
+      const roll = next();
+      if (roll < 0.06) sessions.push({ sessionId: `s${sessions.length}`, turns: [turn()] });
+      else if (roll < 0.1 && last.turns.length > 0) last.turns = last.turns.map((each, i) => (i === 0 ? { ...each, first_at: clock } : each));
+      else last.turns = [...last.turns, ...Array.from({ length: 1 + Math.floor(next() * 2) }, turn)];
+    }
+  }
+});
+
+test("an arriving turn reads the day of the new turn alone, at 5,000 turns as at 200", () => {
+  const calls = { n: 0 };
+  const counted = (at) => { calls.n += 1; return dayOf(at); };
+  const items = [];   // the host's same items: another array is other items
+  for (const size of [200, 5000]) {
+    const turns = Array.from({ length: size }, (_, i) => ({ key: `k${i}`, first_at: T0 + i * MINUTE }));
+    let made = conversationRowsAfter(null, { sessions: [{ sessionId: "s", turns }], items, dayOf: counted, tail: true });
+    calls.n = 0;
+    const grown = [...turns, { key: "new", first_at: T0 + size * MINUTE }];
+    made = conversationRowsAfter(made, { sessions: [{ sessionId: "s", turns: grown }], items, dayOf: counted, tail: true });
+    assert.ok(calls.n <= 2, `${size} turns: an arrival read ${calls.n} days`);
+    assert.deepEqual(keys(made.rows.slice(-2)), ["t:s:new", "tail"]);
+  }
 });
 
 /* ── the agent's lead ────────────────────────────────────────────────── */

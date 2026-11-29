@@ -79,6 +79,113 @@ export function conversationRowsOf(input: ConversationRowsInput): readonly Conve
   return rows;
 }
 
+/** Rows `conversationRowsAfter` made, and the time the next ones grow from. */
+export interface ConversationRowsMade {
+  readonly input: ConversationRowsInput;
+  readonly rows: readonly ConversationRowRef[];
+  /** The time the chain's last turn stands at (its own, or the one it took
+   * from a turn before it); null when no turn has a time. */
+  readonly lastAt: number | null;
+}
+
+/**
+ * `conversationRowsOf(input)`: the same rows in the same order, made from the
+ * rows of the input before it when the new one only adds turns at the end of
+ * the chain's last session (a turn heard live). The rows before stay as they
+ * were and only the new turns' rows are made, so an arriving turn costs at
+ * 5,000 turns what it costs at 200. Anything else (a session reached or
+ * dropped, a turn's key or time changed, other items, the tail asked or not)
+ * makes them whole.
+ *
+ * The kept rows stay right because of the host's items alone could anything
+ * before the new turns move: an item stands after the last turn at or before
+ * it, so new turns at or after the last turn's time move only the items that
+ * stood after that last turn, and those are placed again among the new turns.
+ * A new turn earlier than it makes the rows whole.
+ */
+export function conversationRowsAfter(previous: ConversationRowsMade | null, input: ConversationRowsInput): ConversationRowsMade {
+  const grown = previous === null ? null : grownTurns(previous, input);
+  if (previous === null || grown === null) {
+    let lastAt: number | null = null;
+    for (const session of input.sessions) for (const turn of session.turns) lastAt = turn.first_at ?? lastAt;
+    return { input, rows: conversationRowsOf(input), lastAt };
+  }
+  const session = input.sessions[input.sessions.length - 1]!;
+  const added = session.turns.slice(session.turns.length - grown);
+  const ats: (number | null)[] = [];
+  let before = previous.lastAt;
+  for (const turn of added) {
+    before = turn.first_at ?? before;
+    ats.push(before);
+  }
+  const lastAt = previous.lastAt;
+  if (input.items.length > 0 && (lastAt === null || ats.some((at) => at === null || at < lastAt))) {
+    return conversationRowsAfter(null, input);
+  }
+  // The rows after the last turn row before: the items that stood after it,
+  // then the tail.
+  const rows = previous.rows.slice();
+  if (input.tail) rows.pop();
+  let cut = rows.length;
+  while (cut > 0 && rows[cut - 1]!.kind === "item") cut -= 1;
+  const moved = cut === rows.length ? [] : rows.splice(cut).map((row) => row.itemKey!);
+  const itemOf = moved.length === 0 ? null : new Map(input.items.map((each) => [each.key, each]));
+  const placed = itemsByTurn(ats.map((at) => ({ at })), moved.map((key) => itemOf!.get(key)!));
+  const item = (each: ConversationHostItem): ConversationRowRef => ({ kind: "item", key: `i:${each.key}`, itemKey: each.key });
+  for (const each of placed[0]!) rows.push(item(each));
+  const sessionId = session.sessionId;
+  let day = lastAt === null ? null : input.dayOf(lastAt);
+  for (const [i, turn] of added.entries()) {
+    const at = ats[i]!;
+    if (at !== null) {
+      const here = input.dayOf(at);
+      if (here !== day) rows.push({ kind: "day", key: `d:${sessionId}:${turn.key}`, sessionId, turnKey: turn.key });
+      day = here;
+    }
+    rows.push({ kind: "turn", key: `t:${sessionId}:${turn.key}`, sessionId, turnKey: turn.key });
+    for (const each of placed[i + 1]!) rows.push(item(each));
+  }
+  if (input.tail) rows.push({ kind: "tail", key: "tail" });
+  return { input, rows, lastAt: ats[ats.length - 1] ?? null };
+}
+
+type TurnTimes = readonly { key: string; first_at: number | null }[];
+
+/** How many turns `input` adds at the end of the chain's last session to the
+ * input `previous` was made from, all else as it was; null when anything else
+ * changed, or the last session had no turn. */
+function grownTurns(previous: ConversationRowsMade, input: ConversationRowsInput): number | null {
+  const was = previous.input;
+  if (input.items !== was.items || input.dayOf !== was.dayOf || input.tail !== was.tail) return null;
+  const count = input.sessions.length;
+  if (count === 0 || count !== was.sessions.length) return null;
+  for (let s = 0; s < count; s += 1) {
+    const now = input.sessions[s]!;
+    const then = was.sessions[s]!;
+    if (now === then) {
+      if (s === count - 1) return null;
+      continue;
+    }
+    if (now.sessionId !== then.sessionId) return null;
+    if (s < count - 1 && (now.turns.length !== then.turns.length || !samePrefix(now.turns, then.turns))) return null;
+  }
+  const now = input.sessions[count - 1]!.turns;
+  const then = was.sessions[count - 1]!.turns;
+  if (then.length === 0 || now.length <= then.length || !samePrefix(now, then)) return null;
+  return now.length - then.length;
+}
+
+/** `now` begins with `then`'s turns: the same keys and times. */
+function samePrefix(now: TurnTimes, then: TurnTimes): boolean {
+  if (now === then) return true;
+  for (let i = 0; i < then.length; i += 1) {
+    const a = now[i]!;
+    const b = then[i]!;
+    if (a !== b && (a.key !== b.key || a.first_at !== b.first_at)) return false;
+  }
+  return true;
+}
+
 /**
  * The host's items grouped by the row they stand after: slot 0 is before
  * every turn, slot i + 1 after the chain's i-th turn. The last turn at or
