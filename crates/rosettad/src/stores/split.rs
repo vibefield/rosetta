@@ -48,8 +48,10 @@
 //! alone: every top-level session of the old projection or the old ledger
 //! that no store's projection holds. A start that only ends the split, a
 //! store kept as it was, a record changed between two starts of one split:
-//! each is counted the same. When part of the old set cannot be read and the
-//! count found nothing, it says one, so the remnant is never taken for empty.
+//! each is counted the same. When part of the old set cannot be read (a
+//! runtime ledger passed over, a staged generation, a segment that ends in
+//! damage, so its later entries reached no store) and the count found
+//! nothing, it says one, so the remnant is never taken for empty.
 //!
 //! A runtime ledger the copy cannot name or read is passed over with a line:
 //! its sessions stay in the remnant and are counted. A store the copy cannot
@@ -120,6 +122,9 @@ struct Ledgered {
     roots: BTreeSet<String>,
     /// A runtime ledger the walk could not name or read.
     unread: bool,
+    /// A segment that ends in damage (a frame whose checksum fails, a
+    /// corrupt container): what follows it in that segment reached no store.
+    torn: bool,
 }
 
 /// What the copy gave the stores this start builds.
@@ -410,8 +415,8 @@ impl Split {
                     continue;
                 }
             };
-            let facts = match session_facts(&entry.dir, stop) {
-                Ok(facts) => facts,
+            let (facts, torn) = match session_facts(&entry.dir, stop) {
+                Ok(read) => read,
                 Err(_) if stop.load(Ordering::SeqCst) => return copied,
                 Err(error) => {
                     println!("{error}; its sessions stay in the remnant");
@@ -419,6 +424,10 @@ impl Split {
                     continue;
                 }
             };
+            if torn {
+                say_torn(&entry.dir);
+                ledgered.torn = true;
+            }
             ledgered.roots.extend(
                 facts
                     .iter()
@@ -455,6 +464,10 @@ impl Split {
             });
             if stop.load(Ordering::SeqCst) {
                 return copied;
+            }
+            if !torn && walked.as_ref().is_ok_and(|visit| visit.torn_segments > 0) {
+                say_torn(&entry.dir);
+                ledgered.torn = true;
             }
             for (store, mut ledger) in ledgers {
                 if let Err(error) = ledger.flush() {
@@ -641,11 +654,16 @@ impl Split {
         let staged = crate::cold_stage::staged_path(&self.legacy_ledger).is_ok_and(|staged| {
             staged.is_dir() || self.moved(&staged).is_some_and(|moved| moved.is_dir())
         });
-        let complete = match projection {
-            Read::Whole => true,
-            Read::Absent => !ledgered.unread && !staged,
-            Read::Unreadable => ledger.is_dir() && !ledgered.unread,
-        };
+        // A projection read whole does not make the count complete: a runtime
+        // ledger passed over or a staged generation can hold a session it
+        // does not, and a segment that ends in damage leaves its later
+        // entries (a session's later turns among them) in no store, while
+        // the store holds the session by its id.
+        let complete = !ledgered.torn
+            && match projection {
+                Read::Whole | Read::Absent => !ledgered.unread && !staged,
+                Read::Unreadable => ledger.is_dir() && !ledgered.unread,
+            };
         let held = self.held_sessions();
         let mut unassigned = old.difference(&held).count() as u64;
         if !complete && unassigned == 0 {
@@ -671,13 +689,22 @@ impl Split {
             return Some(ledgered);
         };
         for entry in runtimes {
-            match entry.and_then(|entry| session_facts(&entry.dir, stop)) {
-                Ok(facts) => ledgered.roots.extend(
-                    facts
-                        .into_iter()
-                        .filter(|(id, fact)| *id == fact.root)
-                        .map(|(id, _)| id),
-                ),
+            let read = entry.and_then(|entry| {
+                session_facts(&entry.dir, stop).map(|(facts, torn)| (entry.dir, facts, torn))
+            });
+            match read {
+                Ok((dir, facts, torn)) => {
+                    if torn {
+                        say_torn(&dir);
+                        ledgered.torn = true;
+                    }
+                    ledgered.roots.extend(
+                        facts
+                            .into_iter()
+                            .filter(|(id, fact)| *id == fact.root)
+                            .map(|(id, _)| id),
+                    );
+                }
                 Err(_) if stop.load(Ordering::SeqCst) => return None,
                 Err(error) => {
                     println!("split: counting the old ledger: {error}");
@@ -752,10 +779,11 @@ pub(crate) struct Facts {
 }
 
 /// Every session's facts in one runtime ledger: the last metadata row of
-/// each session wins, as in the projection.
-fn session_facts(dir: &Path, stop: &AtomicBool) -> Result<BTreeMap<String, Facts>, String> {
+/// each session wins, as in the projection. Answers too whether a segment
+/// ended in damage.
+fn session_facts(dir: &Path, stop: &AtomicBool) -> Result<(BTreeMap<String, Facts>, bool), String> {
     let mut facts = BTreeMap::new();
-    visit_ledger::<Failed, _>(dir, |entry| {
+    let visit = visit_ledger::<Failed, _>(dir, |entry| {
         if stop.load(Ordering::SeqCst) {
             return Err(Failed("the split was stopped".to_string()));
         }
@@ -779,7 +807,15 @@ fn session_facts(dir: &Path, stop: &AtomicBool) -> Result<BTreeMap<String, Facts
         Ok(())
     })
     .map_err(|Failed(error)| format!("split: reading {}: {error}", dir.display()))?;
-    Ok(facts)
+    Ok((facts, visit.torn_segments > 0))
+}
+
+/// The line for a runtime ledger with a segment that ends in damage.
+fn say_torn(dir: &Path) {
+    println!(
+        "split: a segment of {} ends in damage; what follows it there reached no store, and the remnant keeps it",
+        dir.display()
+    );
 }
 
 /// How a part of the old set was read for the count.

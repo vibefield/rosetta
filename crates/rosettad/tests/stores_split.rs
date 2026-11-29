@@ -1009,3 +1009,110 @@ fn an_end_that_cannot_be_written_is_said_and_the_daemon_serves_on() {
     succeeded(&home.serve_once(&[]));
     assert_eq!(split_end(&home)["unassigned_sessions"], unassigned);
 }
+
+/// A frame of the old ledger damaged in the middle (one byte of a segment a
+/// later pass wrote, flipped): its segment's walk ends there without an
+/// error, so the session's later turns reach no store while the store holds
+/// the session by its id. The split says so, and its end never records 0:
+/// a host that clears a remnant of nothing would clear the only copy of
+/// those turns once their agent file is gone.
+#[test]
+fn a_damaged_old_ledger_is_said_and_its_end_never_records_nothing_unassigned() {
+    fn messages_of(db: &Path, native: &str) -> i64 {
+        let conn =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM message m JOIN session s ON s.id = m.session_id
+             WHERE s.native_session_id = ?1",
+            [native],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+    fn segment_sizes(ledger: &Path) -> BTreeMap<PathBuf, u64> {
+        let mut sizes = BTreeMap::new();
+        for dir in std::fs::read_dir(ledger).unwrap().filter_map(Result::ok) {
+            if !dir.path().is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+            {
+                let path = file.path();
+                if path.extension().is_some_and(|ext| ext == "rledger") {
+                    sizes.insert(path.clone(), file.metadata().unwrap().len());
+                }
+            }
+        }
+        sizes
+    }
+
+    let home = Home::new();
+    let (one, two) = legacy_index(&home);
+    let ledger = home.db.with_extension("ledger");
+    let before = segment_sizes(&ledger);
+    // A turn appended to the tool-use transcript, taken in by a second pass
+    // of the old index into a segment of its own.
+    let file = transcript(&one, TOOL_SESSION);
+    let mut lines = std::fs::read_to_string(&file).unwrap();
+    lines.push_str(
+        &json!({
+            "type": "user",
+            "parentUuid": "85acd8c4-dd52-415f-b562-fc3de3418ed7",
+            "isSidechain": false,
+            "message": { "role": "user", "content": "a turn of the second pass" },
+            "uuid": "44444444-4444-4444-4444-444444444444",
+            "timestamp": "2026-08-25T02:35:20.000Z",
+            "sessionId": TOOL_SESSION,
+            "version": "2.1.241",
+            "cwd": "/private/tmp/rosetta-farm/tool-use/project",
+            "gitBranch": "HEAD",
+            "userType": "external",
+        })
+        .to_string(),
+    );
+    lines.push('\n');
+    std::fs::write(&file, lines).unwrap();
+    succeeded(&home.serve_once(&[]));
+    let old_messages = messages_of(&home.db, TOOL_SESSION);
+    let (segment, start) = segment_sizes(&ledger)
+        .into_iter()
+        .map(|(path, len)| {
+            let old = before.get(&path).copied();
+            let grew = len - old.unwrap_or(0);
+            (path, old.unwrap_or(4), grew)
+        })
+        .max_by_key(|(_, _, grew)| *grew)
+        .map(|(path, start, _)| (path, start))
+        .unwrap();
+    let mut bytes = std::fs::read(&segment).unwrap();
+    let at = usize::try_from(start + 6).unwrap();
+    bytes[at] ^= 0xff;
+    std::fs::write(&segment, bytes).unwrap();
+    // The agent no longer has the transcript: only the old index does.
+    std::fs::rename(&file, home.path().join("moved-away.jsonl")).unwrap();
+    let three = home.root("three", &["basic-chat"]);
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
+        { "name": "beta", "sources": [
+            { "kind": "claude-code", "root": one },
+            { "kind": "claude-code", "root": two },
+        ] },
+        { "name": "gamma", "sources": [{ "kind": "claude-code", "root": three }] },
+    ]));
+
+    let out = home.serve_once(&[]);
+    succeeded(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ends in damage"), "{stdout}");
+    let in_store = messages_of(&home.store("beta").join("store.db"), TOOL_SESSION);
+    let kept = messages_of(&home.stores_root().join(".legacy/rosetta.db"), TOOL_SESSION);
+    assert_eq!(kept, old_messages);
+    assert!(
+        in_store < kept,
+        "the damage cost the store no turn: {in_store} of {kept}"
+    );
+    assert_eq!(split_end(&home)["unassigned_sessions"], 1);
+}
