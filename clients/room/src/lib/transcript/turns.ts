@@ -736,16 +736,37 @@ export function documentTurns(
   options: DocumentOptions = {},
 ): Turn[] {
   const context = options.context ?? {};
+  const cutBefore = options.cutBefore ?? NO_CUTS;
+  // Rows that extend the last ones folded resume the fold at the last turn
+  // they began (2026-11-29, the reader's arrival cost): the turns before it are
+  // handed back as they were, so one arriving row reads the turn it joins and
+  // not every row of the document. `resumable` says when that is exact.
+  const head = rows[0];
+  const folds = head === undefined ? undefined : turnFolds.get(head);
+  const held = folds?.find((fold) => resumable(fold, rows, options, cutBefore));
+  const from = held?.lastStart ?? 0;
+  const firstIndex = held?.firstIndex ?? new Map<string, number>();
+  let lastStamped = held?.lastStamped ?? -1;
+  for (let index = held?.rows.length ?? 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (!firstIndex.has(row.timeline_id)) firstIndex.set(row.timeline_id, index);
+    if (row.at !== null) lastStamped = index;
+  }
 
   // The next stamped row, for a reasoning segment's span: only a reasoning
   // segment reads it, so only the ids of reasoning rows are kept, each from
   // the last row that carries the id (2026-11-29, the reader's arrival cost).
+  // A resumed fold reads the rows it folds again: no row before them carries
+  // one of their ids, and each row before them has a stamped row after it.
   const nextAt = new Map<string, number | null>();
   const thinkingIds = new Set<string>();
-  for (const row of rows) if (row.body.type === "thinking") thinkingIds.add(row.timeline_id);
+  for (let index = from; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (row.body.type === "thinking") thinkingIds.add(row.timeline_id);
+  }
   if (thinkingIds.size > 0) {
     let following: number | null = null;
-    for (let index = rows.length - 1; index >= 0; index -= 1) {
+    for (let index = rows.length - 1; index >= from; index -= 1) {
       const row = rows[index]!;
       if (thinkingIds.has(row.timeline_id) && !nextAt.has(row.timeline_id)) nextAt.set(row.timeline_id, following);
       if (row.at !== null) following = row.at;
@@ -756,25 +777,25 @@ export function documentTurns(
   // Group the rows into turns, absorbing a command prompt's `command_output`
   // notice as we go — the pair is one object, decided by adjacency and nothing
   // else, so the notice never also draws as a marker.
-  const groups: {
-    prompt: TimelineEntry | null;
-    output: TimelineEntry | null;
-    body: TimelineEntry[];
-  }[] = [];
-  for (const row of rows) {
+  const groups: TurnGroup[] = held === undefined ? [] : held.groups.slice(0, -1);
+  let lastStart = held === undefined ? 0 : from;
+  for (let index = from; index < rows.length; index += 1) {
+    const row = rows[index]!;
     if (opensTurn(row, options)) {
       groups.push({ prompt: row, output: null, body: [] });
+      lastStart = index;
       continue;
     }
     const current = groups.at(-1);
     if (current === undefined) {
       groups.push({ prompt: null, output: null, body: [row] });
+      lastStart = index;
       continue;
     }
     const promptRow = current.prompt;
     if (
       promptRow !== null &&
-      !options.cutBefore?.has(row.timeline_id) &&
+      !cutBefore.has(row.timeline_id) &&
       current.output === null &&
       current.body.length === 0 &&
       row.body.type === "notice" &&
@@ -791,33 +812,135 @@ export function documentTurns(
     current.body.push(row);
   }
 
-  const turns: Turn[] = [];
-  let previousPromptAt: number | null = null;
-  let previousHadReply = true;
-  let previousWasHumanSetting = false;
-
-  const cutBefore = options.cutBefore ?? new Set<string>();
-  for (const group of groups) {
-    const built = builtTurn(group, nextAtOf, context, cutBefore, turns.length);
+  const turns: Turn[] = held === undefined ? [] : held.turns.slice(0, -1);
+  let state: ClusterState = held === undefined ? FIRST_CLUSTER_STATE : held.beforeLast;
+  let beforeLast = state;
+  for (let at = turns.length; at < groups.length; at += 1) {
+    beforeLast = state;
+    const built = builtTurn(groups[at]!, nextAtOf, context, cutBefore, turns.length);
     const prompt = built.turn.prompt;
     const clusteredWithPrevious =
       prompt !== null &&
       prompt.setting !== null &&
       !prompt.fromParent &&
-      previousWasHumanSetting &&
-      !previousHadReply &&
-      withinPromptCluster(previousPromptAt, prompt.at);
+      state.previousWasHumanSetting &&
+      !state.previousHadReply &&
+      withinPromptCluster(state.previousPromptAt, prompt.at);
     if (clusteredWithPrevious) built.clustered ??= { ...built.turn, clusteredWithPrevious: true };
     turns.push(clusteredWithPrevious ? built.clustered! : built.turn);
 
     if (prompt !== null) {
-      previousPromptAt = prompt.at;
-      previousHadReply = built.replied;
-      previousWasHumanSetting = prompt.setting !== null && !prompt.fromParent;
+      state = {
+        previousPromptAt: prompt.at,
+        previousHadReply: built.replied,
+        previousWasHumanSetting: prompt.setting !== null && !prompt.fromParent,
+      };
     }
   }
 
+  if (head !== undefined) {
+    const fold: TurnFold = {
+      rows: rows.slice(),
+      cwd: context.cwd ?? null,
+      home: context.home ?? null,
+      shared: options.sharedCollaborationSessionIds === undefined ? null : [...options.sharedCollaborationSessionIds],
+      cuts: [...cutBefore],
+      firstIndex,
+      lastStamped,
+      lastStart,
+      groups,
+      turns: turns.slice(),
+      beforeLast,
+    };
+    // Two folds per conversation: its column and its document may fold two
+    // chronologies that begin with the same row, one after the other.
+    const others = (folds ?? []).filter((fold) => fold !== held).slice(0, 1);
+    turnFolds.set(head, [fold, ...others]);
+  }
   return turns;
+}
+
+const NO_CUTS: ReadonlySet<string> = new Set();
+
+interface TurnGroup {
+  prompt: TimelineEntry | null;
+  output: TimelineEntry | null;
+  body: TimelineEntry[];
+}
+
+/** What the setting-cluster rule carries from one turn to the next. */
+interface ClusterState {
+  readonly previousPromptAt: number | null;
+  readonly previousHadReply: boolean;
+  readonly previousWasHumanSetting: boolean;
+}
+
+const FIRST_CLUSTER_STATE: ClusterState = {
+  previousPromptAt: null,
+  previousHadReply: true,
+  previousWasHumanSetting: false,
+};
+
+/** One fold of a conversation's rows into turns, and what it was folded from. */
+interface TurnFold {
+  /** A copy: a caller may grow its own array after a call. */
+  readonly rows: readonly TimelineEntry[];
+  readonly cwd: string | null;
+  readonly home: string | null;
+  readonly shared: readonly string[] | null;
+  readonly cuts: readonly string[];
+  /** Each id's first row. The fold that reads it next adds its own rows, then hands it on. */
+  readonly firstIndex: Map<string, number>;
+  /** The last row with a stamp, or -1. */
+  readonly lastStamped: number;
+  /** The row the last turn begins at. */
+  readonly lastStart: number;
+  readonly groups: readonly TurnGroup[];
+  readonly turns: readonly Turn[];
+  /** The cluster rule's state before the last turn. */
+  readonly beforeLast: ClusterState;
+}
+
+/** The last folds of each conversation, by its first row (2026-11-29, the reader's arrival cost). */
+const turnFolds = new WeakMap<TimelineEntry, readonly TurnFold[]>();
+
+/**
+ * Whether `rows` resume `fold` at its last turn and fold into what a fold of
+ * every row makes. The rows begin with every row it read, as the same objects;
+ * the options are the same, but for cuts placed on the rows it folds again;
+ * no row from its last turn on carries the id of a row before that turn; and a
+ * row before that turn has a stamped row after it, so no reasoning span before
+ * the last turn moves.
+ */
+function resumable(
+  fold: TurnFold,
+  rows: readonly TimelineEntry[],
+  options: DocumentOptions,
+  cutBefore: ReadonlySet<string>,
+): boolean {
+  const read = fold.rows;
+  if (fold.lastStart === 0 || read.length > rows.length || fold.lastStamped < fold.lastStart) return false;
+  if ((options.context?.cwd ?? null) !== fold.cwd || (options.context?.home ?? null) !== fold.home) return false;
+  const shared = options.sharedCollaborationSessionIds;
+  if (shared === undefined ? fold.shared !== null
+    : fold.shared === null || fold.shared.length !== shared.size || !fold.shared.every((id) => shared.has(id))) {
+    return false;
+  }
+  for (let index = read.length - 1; index >= 0; index -= 1) if (read[index] !== rows[index]) return false;
+  const before = (id: string) => {
+    const first = fold.firstIndex.get(id);
+    return first !== undefined && first < fold.lastStart;
+  };
+  for (let index = fold.lastStart; index < read.length; index += 1) {
+    if (fold.firstIndex.get(read[index]!.timeline_id) !== index) return false;
+  }
+  for (let index = read.length; index < rows.length; index += 1) {
+    if (fold.firstIndex.has(rows[index]!.timeline_id)) return false;
+  }
+  const was = new Set(fold.cuts);
+  for (const id of cutBefore) if (!was.delete(id) && before(id)) return false;
+  for (const id of was) if (before(id)) return false;
+  return true;
 }
 
 /** One turn as it was last derived, with everything it was derived from. */

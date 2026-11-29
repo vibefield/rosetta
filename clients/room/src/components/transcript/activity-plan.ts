@@ -79,7 +79,7 @@ export function activityCuts(rows: readonly TimelineEntry[], watermark: number |
     (held.displayedRows === null ? displayed === null : displayed !== null && sameEntries(held.displayedRows, displayed))) {
     return held.cuts;
   }
-  const cuts = cutsOf(rows, watermark, displayedRows);
+  const cuts = displayed === null ? foldedCuts(rows, watermark) : cutsOf(rows, watermark, displayedRows);
   madeCuts.set(rows, { watermark, rows: rows.slice(), displayedRows: displayed === null ? null : displayed.slice(), cuts });
   return cuts;
 }
@@ -119,6 +119,92 @@ function cutsOf(rows: readonly TimelineEntry[], watermark: number | null, displa
   }
   return {
     gaps, watermarkId, trailingGap: trailingRow === null ? null : { count: trailingCount, row: trailingRow },
+    cutBefore: new Set([...gaps.keys(), ...(watermarkId === null ? [] : [watermarkId])]),
+  };
+}
+
+/** One reading of a conversation's cuts with every row drawn but a finished end, and the state it ended in. */
+interface CutsFold {
+  /** A copy: a caller may grow its own array after a call. */
+  readonly rows: readonly TimelineEntry[];
+  readonly watermark: number | null;
+  /** Each session's last ordinal, and every stretch missing before a row, as the rows were read in order. */
+  readonly previous: ReadonlyMap<string, number>;
+  readonly missing: ReadonlyMap<string, number>;
+  /** The first row past the watermark, as read in order, and its index. */
+  readonly watermarkRow: { readonly id: string; readonly index: number } | null;
+  /** The last row drawn (-1 for none), and the cuts on the rows up to it. */
+  readonly lastDrawn: number;
+  readonly gaps: ReadonlyMap<string, number>;
+  /** The live line, when the first row past the watermark is at or before the last row drawn. */
+  readonly watermarkId: string | null;
+}
+
+/** The last reading of each conversation's cuts, by its first row (2026-11-29, the reader's arrival cost). */
+const cutFolds = new WeakMap<TimelineEntry, CutsFold>();
+
+/**
+ * `cutsOf` with every row drawn but a finished end, resumed. A gap and the
+ * live line are carried only forward, to the next drawn row, so the cuts on
+ * the rows up to the last one drawn are the same when rows arrive after them.
+ * Rows that extend the rows read before, under the same watermark, resume the
+ * forward pass where it ended and run the backward pass down to that last
+ * drawn row: one arriving row reads itself and the finished ends just before
+ * it, not the document (2026-11-29, the reader's arrival cost).
+ */
+function foldedCuts(rows: readonly TimelineEntry[], watermark: number | null): ActivityCuts {
+  const head = rows[0];
+  const held = head === undefined ? undefined : cutFolds.get(head);
+  const resumes = held !== undefined && held.watermark === watermark && held.rows.length <= rows.length &&
+    held.rows.every((row, index) => row === rows[index]);
+  const previous = new Map(resumes ? held.previous : []);
+  const missing = new Map(resumes ? held.missing : []);
+  let watermarkRow = resumes ? held.watermarkRow : null;
+  for (let index = resumes ? held.rows.length : 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    const ordinal = previous.get(row.session_id);
+    if (ordinal !== undefined && row.ordinal > ordinal + 1) missing.set(row.timeline_id, row.ordinal - ordinal - 1);
+    previous.set(row.session_id, row.ordinal);
+    if (watermarkRow === null && watermark !== null && row.ordinal > watermark) watermarkRow = { id: row.timeline_id, index };
+  }
+  // The rows whose cuts are not yet known: those after the last row drawn before.
+  const from = resumes ? held.lastDrawn + 1 : 0;
+  const gaps = new Map(resumes ? held.gaps : []);
+  let watermarkId = resumes ? held.watermarkId : null;
+  const watermarkAhead = watermarkRow !== null && watermarkRow.index >= from ? watermarkRow.id : null;
+  const carried = new Map<string, number>();
+  let next: string | null = null;
+  let trailingCount = 0;
+  let trailingRow: TimelineEntry | null = null;
+  let lastDrawn = from - 1;
+  // index walks rows from its last index down to `from`.
+  for (let index = rows.length - 1; index >= from; index -= 1) {
+    const row = rows[index]!;
+    const id = row.timeline_id;
+    const gap = missing.get(id);
+    if (!drawsNoMarker(row)) {
+      if (next === null) lastDrawn = index;
+      if (gap !== undefined) carried.set(id, (carried.get(id) ?? 0) + gap);
+      next = id;
+      if (watermarkAhead === id) watermarkId = id;
+      continue;
+    }
+    if (gap !== undefined) {
+      if (next !== null) carried.set(next, (carried.get(next) ?? 0) + gap);
+      else { trailingCount += gap; trailingRow = row; }
+    }
+    if (watermarkAhead === id) watermarkId = next;
+  }
+  for (const [id, gap] of [...carried].reverse()) gaps.set(id, gap);
+  if (head !== undefined) {
+    cutFolds.set(head, {
+      rows: rows.slice(), watermark, previous, missing, watermarkRow, lastDrawn, gaps,
+      watermarkId: watermarkRow !== null && watermarkRow.index <= lastDrawn ? watermarkId : null,
+    });
+  }
+  return {
+    gaps: new Map(gaps), watermarkId,
+    trailingGap: trailingRow === null ? null : { count: trailingCount, row: trailingRow },
     cutBefore: new Set([...gaps.keys(), ...(watermarkId === null ? [] : [watermarkId])]),
   };
 }

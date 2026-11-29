@@ -67,16 +67,41 @@ function buildRepresentatives(turns: readonly Turn[]): Map<string, string> {
   return map;
 }
 
-function buildGaps(rows: readonly TimelineEntry[]): Map<string, number> {
-  const gaps = new Map<string, number>();
-  const previousBySession = new Map<string, number>();
-  for (const row of rows) {
+/** What the model reads off the rows in one pass, in order: the rows drawn, and the gaps. */
+interface RowsRead {
+  /** A copy: a caller may grow its own array after a call. */
+  readonly rows: readonly TimelineEntry[];
+  /** The rows drawn (a finished end is not), which the sittings are cut over. */
+  readonly drawn: readonly TimelineEntry[];
+  readonly gaps: ReadonlyMap<string, number>;
+  /** Each session's last ordinal. */
+  readonly previous: ReadonlyMap<string, number>;
+}
+
+/** The last read of each conversation's rows, by its first row (2026-11-29, the reader's arrival cost). */
+const rowsRead = new WeakMap<TimelineEntry, RowsRead>();
+
+/** The rows drawn and the gaps. Both are read in order and carry nothing back,
+ * so rows that extend the rows read last read only the rows that arrived. */
+function readRows(rows: readonly TimelineEntry[]): RowsRead {
+  const head = rows[0];
+  const held = head === undefined ? undefined : rowsRead.get(head);
+  const resumes = held !== undefined && held.rows.length <= rows.length &&
+    held.rows.every((row, index) => row === rows[index]);
+  const drawn = resumes ? held.drawn.slice() : [];
+  const gaps = new Map(resumes ? held.gaps : []);
+  const previousBySession = new Map(resumes ? held.previous : []);
+  for (let index = resumes ? held.rows.length : 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (!drawsNoMarker(row)) drawn.push(row);
     const previous = previousBySession.get(row.session_id);
     const missing = previous === undefined ? 0 : row.ordinal - previous - 1;
     if (missing > 0) gaps.set(row.timeline_id, missing);
     previousBySession.set(row.session_id, row.ordinal);
   }
-  return gaps;
+  const read: RowsRead = { rows: rows.slice(), drawn, gaps, previous: previousBySession };
+  if (head !== undefined) rowsRead.set(head, read);
+  return read;
 }
 
 export function transcriptModel(
@@ -91,8 +116,9 @@ export function transcriptModel(
   // cut over the rows the reader draws: a turn that finished draws nothing,
   // so it opens no sitting, is counted in none and is no day's target, and a
   // pause is measured from the last row drawn before it.
-  const list = sittings(rows.filter((row) => !drawsNoMarker(row)), now);
-  const gaps = buildGaps(rows);
+  const read = readRows(rows);
+  const list = sittings(read.drawn, now);
+  const gaps = new Map(read.gaps);
   const cutBefore = new Set(
     [...(options.cutBefore ?? gaps.keys()), ...list
       .slice(1)
