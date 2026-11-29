@@ -4970,7 +4970,9 @@ answers throughout. Nothing is purged without a move: a session no store takes s
 and one whose file is gone cannot be copied, so it never moves. A store the record leaves out is
 deleted when `delete` names it, else retired and served read-only. Limits: a move whose copy is
 not listed within the wait is purged at a later reload or rebuild; a newly named id that matches
-no file reads `pending`, never `absent`; the first warm start of a store that takes chosen sessions
+no file reads `absent` only when its store's running engine took the new selection and answered
+within the wait (and no store holds the id), and `pending` when the store started again, since no
+engine has answered for it then; the first warm start of a store that takes chosen sessions
 writes to its ledger once.
 
 **Delete** (`POST /api/stores/{name}/delete`; `crates/rosettad/src/stores/delete.rs`) deletes one
