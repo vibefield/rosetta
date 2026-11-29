@@ -170,17 +170,21 @@ queued suffixes flow into the ordinary live runner after publication. Cross-sess
 protocol-v7 `not_ready` while the reader
 targets shared RAM; this prevents presentation scans from contending with the sole canonical
 writer. The renderer waits for `canonical_ready` and hydrates project aggregates with bounded
-concurrency after publication. An existing complete projection is live immediately: watchers arm
-before one bounded current-inventory skim (which reads every session's readiness in one statement,
-stops between sources on a stop, and applies only the session and project rows it changes), then
+concurrency after publication. An existing complete projection is live immediately: watchers arm,
+then each runtime's first tail reads the cursors of the census's newest plain transcripts (at most
+128, in one statement) and catches up the ones behind their committed evidence, so a line appended
+while the daemon was down is readable before any inventory; then one bounded current-inventory
+skim (which reads every session's readiness in one statement, stops between sources on a stop, and
+applies only the session and project rows it changes) hands the runner its roster, and
 `LiveRunner::catch_up` drains queued hints and forces one cursor-relative stat poll before the
 ordinary cadence. It does not re-enter cold/backfill state. Every walk down a session family
 names `session_parent` (`INDEXED BY`) and the walk up reads each parent by its key, because
 statistics are gathered only at finalization and a projection imported with no child session would
 otherwise plan each walk as a scan.
 Polls compare files with each source's committed cursor evidence (normalizer, observed length) held
-in RAM: seeded from the cold writer's final checkpoints on a fresh start, otherwise read from a cursor
-row once, and forgotten whenever the runner streams that source.
+in RAM: seeded from the cold writer's final checkpoints on a fresh start, or, at a warm start, for the
+newest transcripts, from the one read the first tail made, otherwise read from a cursor row once,
+and forgotten whenever the runner streams that source.
 `--stop-after-meta` and legacy incomplete disk projections retain the disk-progressive `ColdEngine` path: its four lanes
 (live ▸ boost ▸ starter ▸ completion), slice budget, boost queue, and scoped row effects remain
 the recovery/audit topology. Only a legacy incomplete projection's `ColdEngine` run attaches and
@@ -267,6 +271,17 @@ generated TypeScript bindings are implemented. A feature-gated Tantivy prototype
 benchmark-only pending judged relevance, product query weighting, storage acceptance, and
 production lifecycle evidence. Consumer migrations and the two uncaptured roster agents
 remain Phase 4/Phase 1 work.
+
+**Stores and turns (0.1.12).** An enrollment record in format 2 names stores, each a set of
+sources (an agent kind and a root) with filters by project and by session; the daemon runs one
+engine per store under one transport, serves them through one hub by an owner rule, reloads the
+record and deletes a store while it runs, rebuilds a store from its own ledger, and splits a
+single-store index into the record's stores once, one way. A source with an `include` opens only
+what its filters pick by name or by a bound database query, and verifies every picked file against
+its name. A conversation is also read by turns (three routes and an opt-in socket view, from the
+canonical rows as they are, no schema change), a turn's end is a canonical `turn_ended` notice
+(Claude Code and Codex write it), and a stored member is served by byte range. The record's rules
+are numbered in `docs/ARCHITECTURE.md` ("Stores"), and code cites them by number.
 
 ## Repo map
 

@@ -23,7 +23,9 @@ half (`clients/ts/client.ts`), ported rule for rule.
   - mutations keyed by `timeline_id`, patches into earlier rows included;
   - `resync` barriers;
   - a reconnect on the backoff (500 ms doubling to 10 s) that resumes from the stamp;
-  - `fetchPage`, `reveal` and `loadEntry`, under the subscription's generation.
+  - `fetchPage`, `reveal` and `loadEntry`, under the subscription's generation;
+  - any handler may call `close()`: from then on `.closed` is the last status said, and no further frame, snapshot
+    or reset is handed over.
 - A session read by turns (a turn runs from a prompt to the row before the next one), on three more routes a grant
   for that session opens:
   - `turns(_:limit:before:since:watermark:)` is a `TurnPage`: the newest turns, oldest first, with `moreBefore` and
@@ -83,8 +85,10 @@ half (`clients/ts/client.ts`), ported rule for rule.
   - `firstFrame(_:maximumSize:renew:)` draws a video's first frame on the device, from those ranged reads: the daemon
     decodes no video. The first frame of a 64 MiB video costs a few small reads, under 1 MiB in all when its index
     is at its front.
-  - Both refuse any member that is not a video before any request. A 401 `expired` calls `renew` once for that GET;
-    `renew` answers whether it set a fresh credential on this client, and the GET is then asked again with it.
+  - Both refuse any member that is not a video before any request. `renew` is called once per GET that answered
+    401 `expired`, and answers whether it set a fresh credential on this client; that GET is then asked again with
+    it. GETs in flight at one expiry may each call it, so a host for which a renewal is costly shares one renewal
+    among them.
   - The credential is a header, never part of an address: AVFoundation is never given an address it could fetch
     itself.
 - The three reads above are bounded: 32 MiB for an image, 4 MiB for text and a command, unless `maxBytes` says

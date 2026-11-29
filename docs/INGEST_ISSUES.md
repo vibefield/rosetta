@@ -516,8 +516,11 @@ all transcript sessions.
    SQLite `conversation-summaries` stream.
 2. `AntigravityAdapter::stream_driver` drives `transcript` as `JsonLines` and
    `conversation-summaries` as `SqliteSnapshot`.
-3. `SUMMARIES_SQL` maps non-empty `conversation_summaries.title` to canonical
-   `title` and non-empty `preview` to canonical `summary`.
+3. The summary index's statement (then the constant `SUMMARIES_SQL`; since
+   2026-11-28 built by `summaries_sql` in
+   `crates/adapters/antigravity/src/adapter.rs`, whole or bound to chosen ids)
+   maps non-empty `conversation_summaries.title` to canonical `title` and
+   non-empty `preview` to canonical `summary`.
 4. Since the live database contains only one of four sessions and that row's
    title is empty, the snapshot contributes no title to any observed session.
 5. `AntigravityAdapter::skim` derives identity and the opening timestamp from

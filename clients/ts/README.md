@@ -88,6 +88,10 @@ socket with a timeline snapshot. The reads then throw a
 to `onError` and closes for good. A 404 `not_found` is a session or turn the
 daemon does not hold.
 
+Any handler of a turns or a session subscription may call `close()`: from then
+on `closed` is the last status said, and no further frame, snapshot or reset is
+handed over.
+
 ## Stored members
 
 `readAssetRange(asset, { start, end })` reads one byte range of a stored
