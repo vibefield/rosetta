@@ -187,6 +187,40 @@ ReportFindings ScheduleWakeup SendUserFile Workflow StructuredOutput — plus
 `mcp__<server>__<tool>` (split on `__`: server = part 1, tool = rest).
 Treat as open vocabulary; never an exhaustive enum.
 
+*MCP calls (2026-11-28).* An `mcp__<server>__<tool>` call is no registered
+tool, so it projects as `unknown`; its native reference keeps the name as
+written and carries `namespace: "mcp"` with the server's name as `provider`, so
+a reader counts one server's calls by the server's name alone
+(`crates/adapters/claude-code/src/turn_end.rs`).
+
+### 2.4.2 How a turn ends (2026-11-28)
+
+Claude Code writes no record that says how a turn ended: its `turn_duration`
+system record carries only a duration. Three records say it between them, and
+the adapter writes each as one canonical `turn_ended` notice after the turn's
+rows (`crates/adapters/claude-code/src/turn_end.rs`):
+
+- An assistant record whose `stop_reason` is terminal (`end_turn`,
+  `max_tokens`, `stop_sequence`, `refusal`) ends its turn **finished**.
+  `tool_use` and `pause_turn` go on, and a reason not named here is no end. One
+  response may be persisted as several records: the end is keyed by the
+  response's id, so it is one row, after the last record that says so. A record
+  of the `<synthetic>` model is no response (Claude writes "No response
+  requested." that way after an interruption), so it ends nothing.
+- The synthetic assistant record Claude writes in place of a reply when the
+  API call failed (`isApiErrorMessage`) ends its turn **failed**, with the
+  record's own text, bounded to 512 bytes, as the reason. It is no reply, so its
+  text projects no agent row.
+- The user record a person's interruption leaves, whose text begins
+  `[Request interrupted by user` and which carries no `turnOrigin`, ends the
+  turn **stopped**. It is no prompt, so it opens no turn; tool results in the
+  same record still fold onto their calls.
+
+A stop hook that sends the model on writes a later response, and with it a
+later end: the last end inside a turn stands. The normalizer is at 40 for this,
+so a daemon's first start at that version reads every Claude Code source again,
+once.
+
 ### 2.4.1 `task` is an overloaded product word
 
 Native spelling does not establish canonical identity. Claude Code has at least
@@ -546,6 +580,19 @@ have different native ownership and messaging evidence.
   cache/ (changelog.md, my-closed-issues.json — unstable shape).
 
 ## 6. Project slug encoding
+
+*Names and a take-in (2026-11-28).* Every file of a session is named after the
+session that holds it: a transcript after its own id, a subagent's transcript
+and sidecar after its root session's folder and its own agent id, a workflow
+run's snapshot and journal after the session that ran it. So a store that
+takes in chosen sessions picks their files by name, opens no other session's,
+and holds each picked transcript to the id its name gives. The project folder's
+name below is a slug that cannot be read back, so a take-in by project applies
+to Claude Code only where some source reads the whole folder, on the working
+folder each transcript records. A subagent whose parent's transcript is gone is
+still judged on its root: every source of a child names the root (the sidecar
+in the root's folder, the root's own transcript, the `sessionId` of every
+record).
 
 POSIX `/Users/me/app` → `-Users-me-app`; Windows `D:\Projects\app` →
 `D--Projects-app` (older builds `D:-Projects-app`). Detection is
