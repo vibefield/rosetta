@@ -14,7 +14,9 @@
 //! 4. it leaves the served set, and what the daemon kept to answer for it
 //!    (its projection reader, its search, its image cache) is dropped: the
 //!    image cache takes no more work, and the delete waits (at most ten
-//!    seconds) for the renditions under way to end;
+//!    seconds) for the renditions under way to end. One ends when its answer
+//!    has been written, and one still being made when the cache closes
+//!    answers 404, so past the wait no rendition of the store is answered;
 //! 5. its folder is renamed `.deleting-<name>-<ms>` and the parent is synced:
 //!    from here nothing of it is listed or served;
 //! 6. the renamed folder is removed. The answer waits at most five seconds for
@@ -123,7 +125,8 @@ pub(crate) fn delete_locked(
     // its handle goes.
     stores.hub().remove_store(name, now_ms());
     // 4. Its handle, its readers and its image cache: the cache takes no
-    // more work, and the renditions under way end before its folder goes.
+    // more work, and the renditions under way end, their answers written,
+    // before its folder goes.
     if let Some(set) = stores.served_set()
         && let Some(handle) = set.remove(name)
         && !handle.close_renditions(RENDITION_WAIT)

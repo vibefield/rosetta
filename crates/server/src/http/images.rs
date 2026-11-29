@@ -5,9 +5,15 @@
 //! is served without a worker permit; only a miss, which may encode, takes one
 //! of the four permits and then a codec slot. Live-file cache entries contain
 //! WebP bytes only.
+//!
+//! A store being deleted closes its cache. A closed cache starts no work, a
+//! piece of work that ends after its cache closed answers 404, and a piece of
+//! work lasts until its answer has been written to its connection: the bytes
+//! of the answer hold it. So when the delete's wait ends with no work under
+//! way, the daemon has no rendition of the store left to send.
 use super::Failure;
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     http::{HeaderValue, header},
     response::Response,
 };
@@ -108,8 +114,9 @@ pub(crate) struct ImageCache {
     locks: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>,
     disk: Mutex<()>,
     files: Mutex<BTreeMap<PathBuf, (Stamp, String)>>,
-    /// The renditions under way, and whether the cache still takes work: a
-    /// store being deleted closes its cache and waits for what is under way.
+    /// The renditions under way, each until its answer is written, and
+    /// whether the cache still takes work: a store being deleted closes its
+    /// cache and waits for what is under way.
     work: Mutex<Work>,
     idle: Condvar,
 }
@@ -121,9 +128,11 @@ struct Work {
 }
 
 /// One rendition (or cached read) under way; it ends when this is dropped.
-struct Busy<'a>(&'a ImageCache);
+/// The bytes of its answer take it with them ([`Busy::answer`]), so it ends
+/// once the connection has written them, or dropped them unsent.
+struct Busy(Arc<ImageCache>);
 
-impl Drop for Busy<'_> {
+impl Drop for Busy {
     fn drop(&mut self) {
         let mut work = self.0.work.lock().unwrap_or_else(|p| p.into_inner());
         work.busy -= 1;
@@ -131,6 +140,39 @@ impl Drop for Busy<'_> {
             self.0.idle.notify_all();
         }
     }
+}
+
+impl Busy {
+    /// The 200 this piece of work answers with, or 404 when its cache closed
+    /// while it was under way: a rendition that outlives the wait of its
+    /// store's delete answers nothing of the store. The work stays under way
+    /// until the answer's bytes are dropped, so a cache that closes now waits
+    /// for this answer to be written.
+    fn answer(self, bytes: Vec<u8>, immutable: bool) -> Result<Response, Failure> {
+        if self.0.is_closed() {
+            return Err(deleted());
+        }
+        Ok(response(
+            Bytes::from_owner(Answer { bytes, _busy: self }),
+            immutable,
+        ))
+    }
+}
+
+/// The bytes of an answer, with the piece of work that made them.
+struct Answer {
+    bytes: Vec<u8>,
+    _busy: Busy,
+}
+
+impl AsRef<[u8]> for Answer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn deleted() -> Failure {
+    Failure::not_found("the store of this image was deleted")
 }
 
 /// Rendition workers at once, across every store's cache: one daemon makes at
@@ -162,24 +204,30 @@ impl ImageCache {
     }
 
     /// A rendition begins, unless the cache is closed.
-    fn enter(&self) -> Option<Busy<'_>> {
+    fn enter(self: &Arc<Self>) -> Option<Busy> {
         let mut work = self.work.lock().unwrap_or_else(|p| p.into_inner());
         if work.closed {
             return None;
         }
         work.busy += 1;
-        Some(Busy(self))
+        Some(Busy(self.clone()))
     }
 
     /// Whether a rendition could begin now (the test of [`Self::close`]).
     #[cfg(test)]
-    pub(crate) fn enter_for_test(&self) -> Option<()> {
+    pub(crate) fn enter_for_test(self: &Arc<Self>) -> Option<()> {
         self.enter().map(|_| ())
     }
 
+    fn is_closed(&self) -> bool {
+        self.work.lock().unwrap_or_else(|p| p.into_inner()).closed
+    }
+
     /// The cache takes no more work (its store is being deleted), and waits at
-    /// most `wait` for the renditions under way to end. `false` when some
-    /// were still under way at the end of the wait.
+    /// most `wait` for the renditions under way to end, each when its answer
+    /// has been written. `false` when some were still under way at the end of
+    /// the wait: one still being made answers 404 when it ends, and an answer
+    /// its reader had not finished reading is still sent to it.
     pub(crate) fn close(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut work = self.work.lock().unwrap_or_else(|p| p.into_inner());
@@ -210,19 +258,25 @@ impl ImageCache {
     }
 
     /// A cached projection rendition, or `None` for a miss.
-    fn cached_asset(&self, name: &str, variant: ImageVariant) -> Option<Response> {
-        let _busy = self.enter()?;
+    fn cached_asset(self: &Arc<Self>, name: &str, variant: ImageVariant) -> Option<Response> {
+        let busy = self.enter()?;
         let (digest, _) = renditions::image_base(name)?;
-        renditions::cached(&self.root, digest, variant).map(|bytes| response(bytes, true))
+        let bytes = renditions::cached(&self.root, digest, variant)?;
+        busy.answer(bytes, true).ok()
     }
 
-    fn asset(&self, name: &str, variant: ImageVariant, retry: bool) -> Result<Response, Failure> {
+    fn asset(
+        self: &Arc<Self>,
+        name: &str,
+        variant: ImageVariant,
+        retry: bool,
+    ) -> Result<Response, Failure> {
         // Every variant, Full included, is a WebP encoding of the base's
         // pixels: a recorded original reaches the browser only through the
         // plain asset URL. Missing and evicted renditions are made here from
         // the base member; the background sweep makes the rest.
-        let Some(_busy) = self.enter() else {
-            return Err(Failure::not_found("the store of this image was deleted"));
+        let Some(busy) = self.enter() else {
+            return Err(deleted());
         };
         let made =
             renditions::rendition(&self.root, name, variant, retry).map_err(
@@ -238,17 +292,17 @@ impl ImageCache {
         if let Some(error) = made.cache_error {
             eprintln!("image rendition served uncached: {error}");
         }
-        Ok(response(made.bytes, true))
+        busy.answer(made.bytes, true)
     }
 
     pub(super) fn file(
-        &self,
+        self: &Arc<Self>,
         path: &Path,
         variant: ImageVariant,
         retry: bool,
     ) -> Result<Response, Failure> {
-        let Some(_busy) = self.enter() else {
-            return Err(Failure::not_found("the store of this image was deleted"));
+        let Some(busy) = self.enter() else {
+            return Err(deleted());
         };
         let lock = self.lock(path);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -272,7 +326,7 @@ impl ImageCache {
                 .join(&digest)
                 .join(format!("{}.webp", variant.name()));
             if let Ok(bytes) = renditions::read_webp(&cached) {
-                return Ok(response(bytes, false));
+                return busy.answer(bytes, false);
             }
         }
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -300,7 +354,9 @@ impl ImageCache {
         } else {
             let prepared = match rosetta_media::prepare(&bytes) {
                 Ok(prepared) => prepared,
-                Err(rosetta_media::MediaError::Unsupported) => return browser_fallback(bytes),
+                Err(rosetta_media::MediaError::Unsupported) => {
+                    return browser_fallback(busy, bytes);
+                }
                 Err(error) => return Err(media_error(error)),
             };
             let _disk = self.disk.lock().unwrap_or_else(|p| p.into_inner());
@@ -328,7 +384,8 @@ impl ImageCache {
             files.clear();
         }
         files.insert(path.to_owned(), (current, digest));
-        Ok(response(selected_bytes, false))
+        drop(files);
+        busy.answer(selected_bytes, false)
     }
 
     /// Bound obsolete versions of mutable tool files. Canonical projection
@@ -390,7 +447,7 @@ fn check_regular(metadata: &fs::Metadata) -> Result<(), Failure> {
     }
     Ok(())
 }
-fn response(bytes: Vec<u8>, immutable: bool) -> Response {
+fn response(bytes: Bytes, immutable: bool) -> Response {
     let digest = blake3::hash(&bytes).to_hex();
     let mut response = Response::new(Body::from(bytes));
     let headers = response.headers_mut();
@@ -422,7 +479,7 @@ fn io_error(error: std::io::Error) -> Failure {
 
 // SVG and AVIF were browser-readable tool sources before the raster pipeline.
 // Do not add a native codec dependency or copy their originals into the cache.
-fn browser_fallback(bytes: Vec<u8>) -> Result<Response, Failure> {
+fn browser_fallback(busy: Busy, bytes: Vec<u8>) -> Result<Response, Failure> {
     let prefix = &bytes[..bytes.len().min(4096)];
     let svg = std::str::from_utf8(prefix).ok().is_some_and(|text| {
         let text = text.trim_start_matches('\u{feff}').trim_start();
@@ -442,7 +499,7 @@ fn browser_fallback(bytes: Vec<u8>) -> Result<Response, Failure> {
     } else {
         return Err(media_error(rosetta_media::MediaError::Unsupported));
     };
-    let mut response = response(bytes, false);
+    let mut response = busy.answer(bytes, false)?;
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
@@ -478,3 +535,6 @@ pub(super) fn conditional(mut response: Response, request: &axum::http::HeaderMa
     }
     response
 }
+
+#[cfg(test)]
+mod tests;
