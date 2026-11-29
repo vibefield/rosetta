@@ -3848,23 +3848,32 @@ a session as one plain file (the 128 most recent, read by the warm start's first
 session, or one kept across several files, is readable once its folder has been looked over, and
 its figure is recorded, judged by no budget.
 
-The last figures (2026-11-28, release builds, one run each, on a laptop with the work folder on a
-USB drive shared with other work; the 30,000 run's skim took 21.5 s, so the drive was contended):
+The last figures (2026-11-29, release builds, one run each, on a laptop with the work folder on a
+USB drive shared with other work; the 30,000 corpus was read with a cold page cache, its measured
+restart's skim reading 1.6 GB in 42.2 s):
 
 | Leg | Append p50 / p99 | Restart readable | Added root listed | Stops | One request |
 |---|---|---|---|---|---|
-| 30,000, no child | 55.6 / 135.4 ms | 284.9 ms | 2,505.4 ms (miss) | 160.8–388.3 ms (the first-import stop 687.8 ms); the quiet-live stop 4,521.6 ms (miss) | 2.7 ms |
-| 6,000, children after import | 38.9 / 219.2 ms | pass | pass | pass | pass |
-| Codex, 30,000 rollouts | | 7,478.8 ms (`figure`) | | | |
+| 30,000, no child | 41.4 / 161.0 ms (miss) | 218.9 ms | 1,644.7 ms | 112.3–681.7 ms (the quiet-live stop 681.7 ms) | 2.5 ms |
+| 6,000, children after import | 33.1 / 229.7 ms (miss) | 101.0 ms | 490.3 ms | 15.2–408.0 ms | 3.2 ms |
+| Codex, 30,000 rollouts | | 7,478.8 ms (`figure`, 2026-11-28) | | | |
 
-On the same drive the sync alone is about 13 to 15 ms an append. Budget 1's tail is not the
-sync: at 6,000, in process, two or three appends in a hundred carry SQLite's WAL checkpoint inside
-their commit (about 300 ms each, once in about 33 appends), and the black box's slow appends sit
-near the projection file's writes rather than inside them; at 30,000 the daemon's own tail
-(100 to 190 ms, often among the first appends) is not located: every one of its slow appends
-wrote no projection file. At join time (2026-11-26) the two restart budgets and the added root were
-green twice each on the 30,000 leg after the first tail read only the newest transcripts' cursors
-(0.22 s after the write with a cold page cache). Budget 5's request takes 2.2 to 2.4 ms (83 KB).
+Every budget but the first holds on both legs. On 2026-11-28 the 30,000 leg also missed
+`added-root-listed` (2,505.4 ms) and `stop-honoured` (the quiet-live stop, 4,521.6 ms). A slow
+quiet-live stop is SQLite folding the projection's whole log at the stop. The one cause found, the
+rendition sweep's list read at utility QoS holding a read snapshot open on a cold page cache, is
+mended (the sweep reads its list at its own priority, under image renditions above), and the stop
+then took 681.7 ms with 8.8 MiB of log before it.
+
+On the same drive the raw ledger's sync is p50 11 ms and p99 17 to 20 ms an append, read in
+process. Budget 1's tail is not the sync: committed less the sync, its p99 is 309.3 ms at 30,000
+and 290.3 ms at 6,000. At 6,000, in process, two or three appends in a hundred carry SQLite's WAL
+checkpoint inside their commit (about 300 ms each, once in about 33 appends), and the black box's
+slow appends sit near the projection file's writes rather than inside them (2026-11-28); at 30,000
+the daemon's own tail is not located: two of its three appends over 100 ms (2026-11-29) wrote no
+projection file. At join time (2026-11-26) the two restart budgets and the added root were green
+twice each on the 30,000 leg after the first tail read only the newest transcripts' cursors (0.22 s
+after the write with a cold page cache). Budget 5's request takes 2.2 to 3.2 ms (about 83 KB).
 An old page of a 10,000-row session whose agent records no ends costs 7 ms, 2.5 ms with ends.
 
 ## 8. Workspace layout
