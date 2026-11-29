@@ -121,6 +121,12 @@ pub(super) async fn serve(
     })
     .await
     .map_err(|error| Failure::internal(format!("asset read task failed: {error}")))??;
+    // A store that closed while its member was being opened and checked
+    // answers nothing of it: no head of a 200 for a body that would be cut
+    // at its first read.
+    if store.as_ref().is_some_and(|store| store.is_closed()) {
+        return Err(missing());
+    }
 
     let etag = format!("\"{digest}\"");
     let mut response = Response::new(Body::empty());

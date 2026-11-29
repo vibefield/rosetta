@@ -197,6 +197,17 @@ pub struct Two {
 }
 
 pub fn two(alpha: Db, beta: Db, control: Option<Arc<dyn StoreControl>>) -> Two {
+    two_shaped(alpha, beta, control, |state, _| state)
+}
+
+/// [`two`], its state passed through `shape` (with the set it serves) before
+/// it is served.
+pub fn two_shaped(
+    alpha: Db,
+    beta: Db,
+    control: Option<Arc<dyn StoreControl>>,
+    shape: impl FnOnce(AppState, &Arc<StoreSet>) -> AppState,
+) -> Two {
     let hub = Arc::new(Hub::new(HubConfig::default(), 1));
     hub.set_stores(vec!["alpha".into(), "beta".into()]);
     hub.warm_store("alpha", alpha.store.conn()).unwrap();
@@ -208,10 +219,9 @@ pub fn two(alpha: Db, beta: Db, control: Option<Arc<dyn StoreControl>>) -> Two {
     let home = TempDir::new().unwrap();
     let home_db = home.path().join("projection.sqlite");
     let search = Arc::new(Fts5SidecarSearch::new(&home_db));
-    let app = router(
-        AppState::with_stores(hub.clone(), stores.clone(), control, home_db, search)
-            .with_auth(Arc::new(policy())),
-    );
+    let state = AppState::with_stores(hub.clone(), stores.clone(), control, home_db, search)
+        .with_auth(Arc::new(policy()));
+    let app = router(shape(state, &stores));
     Two {
         alpha,
         beta,

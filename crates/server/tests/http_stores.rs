@@ -558,6 +558,48 @@ async fn a_member_two_stores_hold_is_answered_by_the_other_once_one_is_closed() 
     );
 }
 
+/// A member whose check is still under way when its store closes is not
+/// found once the check ends, by GET and by HEAD: no head of a 200 follows
+/// the close. The store closes here from inside the check, its wait over at
+/// once, as a delete's is when a large member takes longer to hash.
+#[tokio::test]
+async fn a_member_whose_check_outlives_its_stores_close_is_not_found() {
+    use rosetta_server::http::members::{TRUST_AFTER, VerifiedMembers};
+    let asset = clip(4096);
+    let uri = format!("/api/assets/{}", asset.file_name().unwrap());
+    for method in ["GET", "HEAD"] {
+        let holding = db(
+            &["b1"],
+            vec![IngestOp::ProjectionAsset {
+                asset: asset.clone(),
+            }],
+        );
+        let t = two_shaped(
+            db(&["a1"], Vec::new()),
+            holding,
+            None,
+            |mut state, stores| {
+                let stores = stores.clone();
+                state.members = Arc::new(VerifiedMembers::with_clock(
+                    TRUST_AFTER,
+                    Arc::new(move || {
+                        if let Some(beta) = stores.get("beta") {
+                            beta.close_renditions(Duration::ZERO);
+                        }
+                        std::time::SystemTime::now()
+                    }),
+                ));
+                state
+            },
+        );
+        assert_eq!(
+            asked(&t.app, method, &uri, &[]).await.status(),
+            StatusCode::NOT_FOUND,
+            "{method}"
+        );
+    }
+}
+
 /// An answer that sends nothing of the member (a HEAD, a 304, a 416) holds
 /// nothing of its store once it is made: the close does not wait for it.
 #[tokio::test]
