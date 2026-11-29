@@ -4832,9 +4832,15 @@ roster drops it). A runner takes a new selection while it runs (`LiveRunner::res
 admission under it, and a list of the root sessions it admitted, those it no longer selects
 (kept as they are, read no further) and the named ids it found nowhere. The disk-progressive
 engine's mid-backfill hints keep to a store's selection the same way: a hint on a path the last
-inventory did not consider starts no inventory. A warm start writes its inventory's metadata
-batch to a store's ledger on every start, whole or selected; a restart with nothing new adds no
-source record. A runtime row written by a pass whose source takes in only chosen sessions or
+inventory did not consider starts no inventory. A metadata batch is journaled only when the
+ledger's last one does not already hold it: the runtime ledger's `.meta-head` names the last
+batch (its semantic key, which leaves out the discovery time and each session's stream state, the
+projection's own progress that the ledger's records and seals carry) and the key of each of its
+ops and of its source requirements; a batch whose every op the last one holds, with the same
+requirements, changes nothing replayed and is not written. A private cold build journals every
+batch and installs the head of its last at its final flush. So a warm start with nothing new,
+the first one after a build included, writes nothing to a store's ledger, and neither does a
+reselect that narrows a selection or widens it back to what the store holds. A runtime row written by a pass whose source takes in only chosen sessions or
 projects stays `enabled = false`.
 
 At a resumed cold build, a source left unsealed that this start's pass did not consider (a
@@ -4975,8 +4981,7 @@ deleted when `delete` names it, else retired and served read-only. Limits: a mov
 not listed within the wait is purged at a later reload or rebuild; a newly named id that matches
 no file reads `absent` only when its store's running engine took the new selection and answered
 within the wait (and no store holds the id), and `pending` when the store started again, since no
-engine has answered for it then; the first warm start of a store that takes chosen sessions
-writes to its ledger once.
+engine has answered for it then.
 
 **Delete** (`POST /api/stores/{name}/delete`; `crates/rosettad/src/stores/delete.rs`) deletes one
 store with the daemon up, once the record no longer names it in `stores` (409 while it does; 400
