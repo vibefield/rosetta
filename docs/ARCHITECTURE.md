@@ -2192,7 +2192,12 @@ read-only connection that it closes before any encode: the distinct bases withou
 rendition map that `message.detail` `$.attachments` and `$.event.attachments` and
 `message.tool_detail` `$.attachments` name, newest session first. It reads in pages of
 4,096 message ids, each one short statement with an `instr(…, '/api/assets/')` prefilter
-before `json_each`, so no long read transaction holds back WAL checkpoints. Workflow-run
+before `json_each`, so no long read transaction holds back WAL checkpoints. The thread
+reads that list at its own priority and lowers itself to utility QoS only once the list is
+read: macOS throttles a utility thread's disk reads while a busier writer uses the disk,
+and on a cold page cache one page's statement then waited as long as the live writer
+kept writing, its snapshot open, so the writer's checkpoints folded nothing behind it and
+the next stop folded the whole log. Workflow-run
 and canonical-document image resources, and legacy bundles, are left to their first
 view. A video member a row names is a reference like any other and never rendition work:
 the sweep is handed image bases only.
