@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rosetta_adapter_support::{AgentAdapter, StreamDriver};
+use rosetta_capture::input::InputSource;
 use rosetta_capture::{TailCheckpoint, TailItem, TailRead, Tailer, Transition};
 use rosetta_core::rows::{RuntimeRow, StreamState};
 use rosetta_store::{Batch, CheckpointUpdate, Store, queries};
@@ -14,6 +15,15 @@ use crate::{IngestOptions, Instrument, Metric, PipeCheckpoint, PipelineError, Se
 
 #[derive(Debug, Default)]
 pub struct RestoredPrefixes(BTreeMap<String, Prefix>);
+
+/// What [`RestoredPrefixes::reattach`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Reattached {
+    /// Cursors given the native tail of their file.
+    pub bound: usize,
+    /// Cursors left as the replay wrote them.
+    pub kept: usize,
+}
 
 #[derive(Debug, Default)]
 struct Prefix {
@@ -64,6 +74,73 @@ impl RestoredPrefixes {
         self.bind_positions(
             adapter, runtime, root, roster, store, opts, instrument, None,
         )
+    }
+
+    /// After a finite rebuild ([`RebuildOptions::restore_prefixes`]): give
+    /// each replayed cursor the native tail of the file it was read from,
+    /// where the file at `root` still holds exactly the records the ledger
+    /// replayed, so the next start resumes it where the ledger ends and reads
+    /// none of it again. A cursor is changed only when that holds: a source
+    /// whose file is gone, shorter, changed, or not a plain file at its path
+    /// keeps the tailless cursor the replay wrote (its next pass re-frames it
+    /// from byte zero, as before), and is never reset to a fresh one.
+    ///
+    /// [`RebuildOptions::restore_prefixes`]: crate::RebuildOptions::restore_prefixes
+    pub fn reattach(
+        self,
+        adapter: &dyn AgentAdapter,
+        runtime: &RuntimeRow,
+        root: &Path,
+        store: &mut Store,
+        opts: &IngestOptions,
+        instrument: &Instrument,
+    ) -> Result<Reattached, PipelineError> {
+        let tailer = Tailer::new(opts.tail.clone())?;
+        let mut reattached = Reattached::default();
+        for (path, prefix) in &self.0 {
+            opts.check_cancelled()?;
+            let Some(cursor) = queries::cursor_state(store.conn(), &runtime.id, path)? else {
+                reattached.kept += 1;
+                continue;
+            };
+            let Some(mut checkpoint) = PipeCheckpoint::decode(&cursor.checkpoint) else {
+                reattached.kept += 1;
+                continue;
+            };
+            if cursor.active_generation != prefix.generation
+                || checkpoint.source_generation != prefix.generation
+                || checkpoint.normalizer_version != adapter.normalizer_version()
+                || checkpoint.tail.is_some()
+            {
+                reattached.kept += 1;
+                continue;
+            }
+            let Some((tail, stamp)) = prefix.verify(root, path, None, &tailer, opts, instrument)?
+            else {
+                reattached.kept += 1;
+                continue;
+            };
+            checkpoint.tail = Some(tail.encode_hex());
+            checkpoint.snapshot_stamp = stamp;
+            instrument.apply(
+                store,
+                &Batch {
+                    ops: vec![],
+                    source: None,
+                    checkpoints: vec![CheckpointUpdate {
+                        runtime_id: runtime.id.clone(),
+                        stream: checkpoint.stream_id.clone(),
+                        path: path.clone(),
+                        session_id: cursor.session_id.clone(),
+                        expected: Some(cursor.checkpoint),
+                        next: checkpoint.encode(),
+                        updated_at: None,
+                    }],
+                },
+            )?;
+            reattached.bound += 1;
+        }
+        Ok(reattached)
     }
 
     /// Catch up all current sources after ledger replay. If any JSONL member
@@ -203,7 +280,14 @@ impl Prefix {
         {
             return Ok(None);
         }
-        let offset = match self.verify(root, file, tailer, opts, instrument)? {
+        let offset = match self.verify(
+            root,
+            &file.relative_path,
+            file.input.as_ref(),
+            tailer,
+            opts,
+            instrument,
+        )? {
             Some((tail, stamp)) => {
                 checkpoint.tail = Some(tail.encode_hex());
                 checkpoint.snapshot_stamp = stamp;
@@ -241,12 +325,13 @@ impl Prefix {
     fn verify(
         &self,
         root: &Path,
-        file: &SessionFile,
+        relative_path: &str,
+        input: Option<&InputSource>,
         tailer: &Tailer,
         opts: &IngestOptions,
         instrument: &Instrument,
     ) -> Result<Option<(TailCheckpoint, Option<String>)>, PipelineError> {
-        let mut input = match &file.input {
+        let mut input = match input {
             Some(source) => match source.open(root, || opts.check_cancelled().is_err()) {
                 Ok(Some(mut input)) => {
                     input.cancel = opts.cancel.clone();
@@ -261,7 +346,7 @@ impl Prefix {
             },
             None => None,
         };
-        let path = root.join(&file.relative_path);
+        let path = root.join(relative_path);
         let lf = self.payload_end.saturating_add(1);
         let mut end = lf;
         let mut previous = None;

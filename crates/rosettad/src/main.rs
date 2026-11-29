@@ -2561,6 +2561,7 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
                             allow_unsealed_sources: allow_retired_unsealed,
                             cancel: None,
                             withhold_session_health: false,
+                            restore_prefixes: false,
                         },
                     )
                     .map_err(|error| error.to_string())?;
@@ -2655,6 +2656,7 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
                     allow_unsealed_sources: allow_retired_unsealed,
                     cancel: None,
                     withhold_session_health: false,
+                    restore_prefixes: false,
                 },
             )
             .map_err(|error| error.to_string())?;

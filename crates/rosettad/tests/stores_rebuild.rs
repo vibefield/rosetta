@@ -183,14 +183,12 @@ fn a_store_on_another_schema_rebuilds_alone_while_the_other_serves() {
 }
 
 /// A rebuild writes each source's cursor as the build that read it would
-/// have, so the start after it reads no source again: the store's ledger keeps
-/// its bytes (a warm start of the store as built is the control).
-///
-/// It does not hold yet: the start after a rebuild reads every raw record of
-/// the store again (its ledger's `rawRecords` doubles). The replay's cursors
-/// are where it differs from a build's; until they match, this waits.
+/// have, its file's native tail included, so the start after it reads no
+/// source again: the store's ledger keeps its bytes and `ledger verify`
+/// counts the same raw records (a warm start of the store as built is the
+/// control). Without the tail the start read every source from its first
+/// byte and wrote each record to the ledger a second time.
 #[test]
-#[ignore = "the start after a rebuild reads its sources again"]
 fn the_start_after_a_rebuild_reads_no_source_again() {
     let home = Home::new();
     let root = home.root("other", &["tool-use"]);
@@ -224,6 +222,55 @@ fn the_start_after_a_rebuild_reads_no_source_again() {
         "the start after the rebuild read a source again; ledger before {totals}, after {}",
         ledger_totals(&folder)
     );
+    assert_eq!(ledger_totals(&folder), totals);
+    // And the start after that one: the tail the rebuild gave holds.
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(ledger_files(&folder), files);
+}
+
+/// A rebuild gives a source its file's tail only where the file still holds
+/// what the ledger replayed. A transcript that grew is resumed where the
+/// ledger ends, so the start after the rebuild writes only its new record; a
+/// transcript that is gone keeps the cursor the replay wrote, and its session
+/// stays, read from the ledger.
+#[test]
+fn after_a_rebuild_a_grown_source_is_read_from_its_end_and_a_gone_one_stays() {
+    let home = Home::new();
+    let root = home.root("other", &["basic-chat", "tool-use"]);
+    home.write_record(json!([
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    succeeded(&home.serve_once(&[]));
+    let folder = home.store("beta");
+    let before = ledger_totals(&folder);
+    let raw = |totals: &serde_json::Value| totals["total"]["rawRecords"].as_u64().unwrap();
+
+    let db = folder.join("store.db");
+    let current = schema_version(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", current - 1)
+        .unwrap();
+    // Moved out of the root, not removed: the agent no longer has it.
+    let gone = transcript(&root, BASIC_SESSION);
+    std::fs::rename(&gone, home.path().join("moved-away.jsonl")).unwrap();
+    append_picture_and_long_text(&transcript(&root, TOOL_SESSION));
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(schema_version(&db), current);
+
+    let after = ledger_totals(&folder);
+    assert_eq!(
+        raw(&after),
+        raw(&before) + 1,
+        "before {before}, after {after}"
+    );
+    let mut both = vec![BASIC_SESSION, TOOL_SESSION];
+    both.sort_unstable();
+    assert_eq!(projection_native_sessions(&db), both);
+    let files = ledger_files(&folder);
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(ledger_files(&folder), files);
 }
 
 /// With the daemon down, `rosettad rebuild --store` rebuilds one store from

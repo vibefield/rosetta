@@ -4,7 +4,11 @@
 //! its folder: every runtime ledger there replays into a private projection
 //! beside `store.db`, which replaces it atomically once every runtime replayed
 //! cleanly. The replay writes each source's cursor at this build's normalizer
-//! versions, so the warm start that follows streams no source again.
+//! versions, and each source whose file still holds exactly what the ledger
+//! replayed is then given its file's native tail, so the warm start that
+//! follows reads none of it again and writes nothing to the ledger for it. A
+//! source whose file is gone or changed keeps the cursor the replay wrote: it
+//! stays readable from the ledger, and a file that changed is read again.
 //!
 //! A store's ledger keeps the bytes of a session the store gave up: one its
 //! selection no longer takes and that another store of the record now takes
@@ -47,6 +51,9 @@ pub(crate) struct Rebuilt {
     pub(crate) sessions: usize,
     /// Sessions purged again because another store took and holds them.
     pub(crate) given_up: Vec<String>,
+    /// Sources whose cursor was given its file's native tail after the
+    /// replay, so the next start resumes them where the ledger ends.
+    pub(crate) reattached: usize,
 }
 
 /// Whether the projection at `db` is on another schema than this build's: a
@@ -148,6 +155,7 @@ pub(crate) fn rebuild_locked(
                 allow_unsealed_sources: chosen,
                 cancel: cancel.clone(),
                 withhold_session_health: false,
+                restore_prefixes: true,
             },
         )
         .map_err(|error| format!("store {name:?}: {error}"))?;
@@ -184,6 +192,27 @@ pub(crate) fn rebuild_locked(
                 entry.adapter.kind()
             ));
         }
+        // The replay leaves each cursor without the native tail of its file,
+        // which only the file can give; a cursor without one is read again
+        // from its first byte at the next start, and its records written to
+        // the ledger a second time. Each file that still holds exactly what
+        // the ledger replayed gets its tail now; any other keeps the cursor
+        // the replay wrote.
+        let reattached = report
+            .restored_prefixes
+            .reattach(
+                entry.adapter,
+                &entry.runtime,
+                Path::new(&entry.runtime.data_root),
+                &mut store,
+                &IngestOptions {
+                    cancel: cancel.clone(),
+                    ..IngestOptions::default()
+                },
+                instrument,
+            )
+            .map_err(|error| format!("store {name:?}: {error}"))?;
+        rebuilt.reattached += reattached.bound;
     }
     instrument
         .flush_bulk_reconciliation(&mut store)

@@ -35,7 +35,7 @@ mod admission;
 use admission::{AdmissionScan, ReplayAdmission};
 mod resume_prefix;
 mod reused_generation;
-pub use resume_prefix::RestoredPrefixes;
+pub use resume_prefix::{Reattached, RestoredPrefixes};
 mod stopped;
 pub use stopped::{StoppedSource, activate_stopped_source};
 
@@ -74,6 +74,13 @@ pub struct RebuildOptions {
     /// target, before its cross-file reconciliation and finalization; each
     /// session it touches must stay Pending until those rows are final.
     pub withhold_session_health: bool,
+    /// A finite rebuild over a ledger whose sources may still be on disk:
+    /// keep each replayed JSONL source's ledger prefix in
+    /// [`RebuildReport::restored_prefixes`] (as a resume does), so the caller
+    /// can give the rebuilt cursors their native tails
+    /// ([`RestoredPrefixes::reattach`]) and the next start reads no source
+    /// it already holds again.
+    pub restore_prefixes: bool,
 }
 
 impl Default for RebuildOptions {
@@ -87,6 +94,7 @@ impl Default for RebuildOptions {
             allow_unsealed_sources: false,
             cancel: None,
             withhold_session_health: false,
+            restore_prefixes: false,
         }
     }
 }
@@ -925,7 +933,9 @@ pub fn rebuild_runtime_with_options(
                 ) {
                     return Ok(());
                 }
-                if options.allow_unsealed_sources && file.snapshot.is_none() {
+                if (options.allow_unsealed_sources || options.restore_prefixes)
+                    && file.snapshot.is_none()
+                {
                     report.restored_prefixes.record(
                         &source.relative_path,
                         file.generation,
