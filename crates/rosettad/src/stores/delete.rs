@@ -16,7 +16,8 @@
 //!    image cache takes no more work, and the delete waits (at most ten
 //!    seconds) for the renditions under way to end. One ends when its answer
 //!    has been written, and one still being made when the cache closes
-//!    answers 404, so past the wait no rendition of the store is answered;
+//!    answers 404: past the wait no rendition of the store is made, and an
+//!    answer its reader had not finished reading is still sent to it;
 //! 5. its folder is renamed `.deleting-<name>-<ms>` and the parent is synced:
 //!    from here nothing of it is listed or served;
 //! 6. the renamed folder is removed. The answer waits at most five seconds for
