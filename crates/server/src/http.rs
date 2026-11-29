@@ -745,12 +745,23 @@ async fn asset(
         let retry = query.retry.is_some_and(|v| v > 0);
         // A rendition is made by the store whose media folder holds the base,
         // in its own cache: it lives and dies with that store's folder.
-        let images = match members::member_at(&state, &name) {
+        let cache = || match members::member_at(&state, &name) {
             Some((_, Some(store))) => store.images.clone(),
             _ => state.current().images.clone(),
         };
-        let response = images::asset_rendition(images, name, variant, retry).await?;
-        return Ok(images::conditional(response, &headers));
+        let images = cache();
+        let mut answer =
+            images::asset_rendition(images.clone(), name.clone(), variant, retry).await;
+        // A store that closed while this was asked of it (it is being
+        // deleted) answers nothing of the picture: another store that holds
+        // the same picture does.
+        if answer.is_err() && images.is_closed() {
+            let other = cache();
+            if !other.is_closed() {
+                answer = images::asset_rendition(other, name, variant, retry).await;
+            }
+        }
+        return Ok(images::conditional(answer?, &headers));
     }
     // The member itself, whole or by one byte range (`http/members.rs`).
     members::serve(&state, &name, media_type, &method, &headers).await

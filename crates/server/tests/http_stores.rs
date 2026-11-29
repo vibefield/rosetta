@@ -514,6 +514,50 @@ async fn a_member_asked_of_a_closed_store_is_not_found() {
     }
 }
 
+/// A member two stores hold is answered by the other once one of them is
+/// closed, though the closed one is first in order and not yet out of the
+/// set: the member itself, and a rendition of it, made in the other's folder.
+#[tokio::test]
+async fn a_member_two_stores_hold_is_answered_by_the_other_once_one_is_closed() {
+    let asset = picture();
+    let name = asset.file_name().unwrap();
+    let holding = || {
+        db(
+            &["s1"],
+            vec![IngestOp::ProjectionAsset {
+                asset: asset.clone(),
+            }],
+        )
+    };
+    let t = two(holding(), holding(), None);
+    assert!(
+        t.stores
+            .get("alpha")
+            .unwrap()
+            .close_renditions(Duration::ZERO)
+    );
+    let whole = get(&t.app, &format!("/api/assets/{name}")).await;
+    assert_eq!(whole.status, StatusCode::OK);
+    assert_eq!(whole.bytes, asset.bytes);
+    let tile = get(&t.app, &format!("/api/assets/{name}?image=tile")).await;
+    assert_eq!(tile.status, StatusCode::OK);
+    let made = |db: &Path| {
+        files_under(&rosetta_store::assets::asset_root(db))
+            .into_iter()
+            .filter(|path| path.file_name().is_some_and(|file| file != name.as_str()))
+            .count()
+    };
+    assert!(
+        made(&t.beta.path) > 0,
+        "the rendition is made in beta's folder"
+    );
+    assert_eq!(
+        made(&t.alpha.path),
+        0,
+        "nothing is written in the closed store's"
+    );
+}
+
 /// An answer that sends nothing of the member (a HEAD, a 304, a 416) holds
 /// nothing of its store once it is made: the close does not wait for it.
 #[tokio::test]

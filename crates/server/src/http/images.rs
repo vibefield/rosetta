@@ -228,7 +228,8 @@ impl ImageCache {
         self.enter().map(|_| ())
     }
 
-    fn is_closed(&self) -> bool {
+    /// Whether the cache takes no more work: its store is being deleted.
+    pub(super) fn is_closed(&self) -> bool {
         self.work.lock().unwrap_or_else(|p| p.into_inner()).closed
     }
 

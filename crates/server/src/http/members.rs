@@ -60,7 +60,9 @@ pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 /// (a member is named by its content, so any store's copy is the right
 /// bytes), else where the first store would keep it. With it, the store whose
 /// folder holds the member (`None` when no store holds it, or the state
-/// serves no store). `name` is a member name the route admitted
+/// serves no store). A store that takes no more work (it is being deleted)
+/// is passed over, so a member it shares with another store is the other's
+/// to answer. `name` is a member name the route admitted
 /// (`<64 hex>.<ext>`). This is the asset route's one lookup of a member's
 /// file.
 pub(crate) fn member_at(
@@ -71,7 +73,8 @@ pub(crate) fn member_at(
         return None;
     }
     let at = |db: &Path| std::path::absolute(rosetta_store::assets::asset_root(db).join(name)).ok();
-    let stores = state.stores.all();
+    let mut stores = state.stores.all();
+    stores.retain(|store| !store.images.is_closed());
     for store in &stores {
         if let Some(path) = at(&store.db)
             && path.is_file()
@@ -97,15 +100,19 @@ pub(super) async fn serve(
     request: &HeaderMap,
 ) -> Result<Response, Failure> {
     let missing = || Failure::not_found("no such projection asset");
-    let (path, store) = member_at(state, name).ok_or_else(missing)?;
     let digest = name.get(..64).ok_or_else(missing)?.to_owned();
     // Opened and checked as work of the store that holds it: a store being
-    // deleted takes none, and waits for a check under way.
+    // deleted takes none, and waits for a check under way. One that closes
+    // between the lookup and the work is looked past once, for another store
+    // that holds the member.
+    let (mut path, mut store) = member_at(state, name).ok_or_else(missing)?;
+    let mut opening = store.as_ref().map(|store| store.images.enter());
+    if matches!(opening, Some(None)) {
+        (path, store) = member_at(state, name).ok_or_else(missing)?;
+        opening = store.as_ref().map(|store| store.images.enter());
+    }
+    let opening = opening.map(|begun| begun.ok_or_else(missing)).transpose()?;
     let store = store.map(|store| store.images.clone());
-    let opening = match &store {
-        Some(store) => Some(store.enter().ok_or_else(missing)?),
-        None => None,
-    };
     let members = state.members.clone();
     let expected = digest.clone();
     let (file, len) = tokio::task::spawn_blocking(move || {
