@@ -10,8 +10,8 @@ use std::path::Path;
 
 use serde_json::json;
 use support::stores::{
-    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, projection_native_sessions,
-    store_members, succeeded, transcript,
+    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, copy_tree,
+    projection_native_sessions, store_members, succeeded, transcript,
 };
 
 fn every_store_live(stores: &serde_json::Value) -> bool {
@@ -271,6 +271,78 @@ fn after_a_rebuild_a_grown_source_is_read_from_its_end_and_a_gone_one_stays() {
     let files = ledger_files(&folder);
     succeeded(&home.serve_once(&[]));
     assert_eq!(ledger_files(&folder), files);
+}
+
+/// Codex's `basic-chat` fixture: the folder its own root holds.
+fn codex_fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../groundtruth/codex/fixtures/0.149.1/basic-chat/codex-home")
+}
+
+/// The one rollout file under `dir`, at any depth.
+fn rollout(dir: &Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                rollout(&path)
+            } else {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("rollout-")
+                    .then_some(path)
+            }
+        })
+}
+
+/// A Codex rollout is opened where the adapter keeps it: the file of its
+/// logical path (`sessions/YYYY/MM/DD/rollout-….jsonl`) may sit under
+/// `archived_sessions/`. A rebuild gives its cursor the tail of the file
+/// the pass reads, wherever it sits, so the start after the rebuild reads
+/// no rollout again, archived or not.
+#[test]
+fn the_start_after_a_rebuild_reads_no_codex_rollout_again_where_it_is_kept() {
+    for archived in [false, true] {
+        let home = Home::new();
+        let root = home.path().join("roots/codex");
+        copy_tree(&codex_fixture(), &root);
+        if archived {
+            let file = rollout(&root.join("sessions")).unwrap();
+            let folder = root.join("archived_sessions");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::rename(&file, folder.join(file.file_name().unwrap())).unwrap();
+        }
+        home.write_record(json!([
+            { "name": "beta", "sources": [{ "kind": "codex", "root": root }] },
+        ]));
+        succeeded(&home.serve_once(&[]));
+        succeeded(&home.serve_once(&[]));
+        let folder = home.store("beta");
+        let files = ledger_files(&folder);
+        let totals = ledger_totals(&folder);
+        assert!(
+            totals["total"]["rawRecords"].as_u64().unwrap() > 0,
+            "archived {archived}: {totals}"
+        );
+
+        let db = folder.join("store.db");
+        let current = schema_version(&db);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .pragma_update(None, "user_version", current - 1)
+            .unwrap();
+        succeeded(&home.serve_once(&[]));
+        assert_eq!(schema_version(&db), current);
+        assert_eq!(
+            ledger_totals(&folder),
+            totals,
+            "archived {archived}: the start after the rebuild read the rollout again"
+        );
+        assert_eq!(ledger_files(&folder), files, "archived {archived}");
+    }
 }
 
 /// With the daemon down, `rosettad rebuild --store` rebuilds one store from
