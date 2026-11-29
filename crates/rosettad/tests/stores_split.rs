@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use support::stores::{
-    BASIC_SESSION, Home, TOOL_SESSION, copy_tree, fixture, projection_native_sessions, succeeded,
-    transcript,
+    BASIC_SESSION, CEILING, Home, TOOL_SESSION, copy_tree, fixture, projection_native_sessions,
+    succeeded, transcript,
 };
 
 /// Every file under `dir` with its bytes, by relative path.
@@ -631,5 +631,122 @@ fn a_store_the_split_cannot_write_fails_alone_and_the_split_keeps_running() {
     assert_eq!(
         projection_native_sessions(&home.store("alpha").join("store.db")),
         [BASIC_SESSION]
+    );
+}
+
+/// A reload while the split runs is accepted: it answers the split's
+/// progress, and a session it names in a store still splitting reads
+/// `pending`. The copy is held for the length of the reload by a segment of
+/// the old ledger that is a pipe, and let go after it; the split then ends.
+#[cfg(unix)]
+#[test]
+fn a_reload_during_the_split_is_accepted_and_answers_the_split() {
+    let home = Home::new();
+    let (one, two) = legacy_index(&home);
+    let unassigned = sessions_of_root(&home.db, &two);
+    let three = write_stores(&home, &one);
+    let ledger = home.db.with_extension("ledger");
+    let runtime = std::fs::read_dir(&ledger)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.path().is_dir())
+        .unwrap()
+        .path();
+    let pipe = runtime.join("999999.rledger");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    // Held open for reading and writing, the pipe opens at once for the
+    // copy, whose read then waits until it is closed.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .unwrap();
+
+    let mut daemon = home.spawn(&[]);
+    let deadline = std::time::Instant::now() + CEILING;
+    let copier = loop {
+        if let Some(line) = daemon
+            .stdout()
+            .into_iter()
+            .find(|line| line.starts_with("split: copying the old ledger"))
+        {
+            break line;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no store began the copy: {:?}",
+            daemon.stdout()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // The session is named in a store that waits for the copy, not in the
+    // one making it.
+    let (named, sources, native) = if copier.contains("\"beta\"") {
+        (
+            "gamma",
+            json!([{ "kind": "claude-code", "root": three, "include": { "sessions": [BASIC_SESSION] } }]),
+            BASIC_SESSION,
+        )
+    } else {
+        (
+            "beta",
+            json!([{ "kind": "claude-code", "root": one, "include": { "sessions": [TOOL_SESSION] } }]),
+            TOOL_SESSION,
+        )
+    };
+    let mut stores = json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": one }] },
+        { "name": "gamma", "sources": [{ "kind": "claude-code", "root": three }] },
+    ]);
+    for store in stores.as_array_mut().unwrap() {
+        if store["name"] == named {
+            store["sources"] = sources.clone();
+        }
+    }
+    home.write_record(stores);
+    let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=500", &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["split"]["state"], "running", "{answer}");
+    assert_eq!(answer["split"]["stores_total"], 3, "{answer}");
+    let selected: Vec<_> = answer["selected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["store"] == named && row["native_session_id"] == native)
+        .collect();
+    assert_eq!(selected.len(), 1, "{answer}");
+    assert_eq!(selected[0]["state"], "pending", "{answer}");
+    let (status, body) = daemon.post("/api/stores/_legacy/delete", &json!({}));
+    assert_eq!(status, 409, "{body}");
+
+    // Let the copy go on: the pipe leaves the segments, then its last
+    // writer closes it.
+    std::fs::rename(&pipe, runtime.join("pipe.aside")).unwrap();
+    drop(held);
+    let stores = daemon.wait_for("/api/stores", "the split done", |stores| {
+        stores["split"]["state"] == "done"
+            && stores["stores"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["state"] == "live")
+    });
+    assert_eq!(
+        stores["split"]["unassigned_sessions"], unassigned,
+        "{stores}"
+    );
+    let held_by_named = daemon.get(&format!("/api/stores/{named}/sessions"));
+    assert!(
+        held_by_named["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["native_session_id"] == native),
+        "{held_by_named}"
     );
 }

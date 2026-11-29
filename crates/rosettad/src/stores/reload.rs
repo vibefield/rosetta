@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use rosetta_pipeline::{EffectiveSelection, FilterSet, SourceFilters};
 use rosetta_protocol::{
-    ReloadResponse, ReloadedStore, SelectedSession, SelectionState, StoreChange,
+    ReloadResponse, ReloadedStore, SelectedSession, SelectionState, SplitState, StoreChange,
 };
 use rosetta_search::{Fts5SidecarSearch, SearchBackend};
 use rosetta_server::{ControlError, ProjectionReader, StoreHandle};
@@ -329,7 +329,12 @@ fn apply_locked(
         stores: changes,
         selected,
         removed_sessions,
-        split: None,
+        // A reload during the split answers its progress; a store still
+        // splitting applies the new record when its engine starts.
+        split: stores
+            .split()
+            .and_then(|split| split.progress())
+            .filter(|split| split.state == SplitState::Running),
     })
 }
 
