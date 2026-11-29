@@ -9,8 +9,10 @@
 //!
 //! A format-1 record is one store, `_home`, at today's paths
 //! ([`StorePaths::home`]): nothing moves. When an index kept at today's paths
-//! becomes stores, what it leaves is moved under `<db>.stores/.legacy/`
-//! ([`LegacyPaths`]), and is served as `_legacy` until it is deleted.
+//! becomes stores, its set ([`LegacyPaths`]) is served read-only as `_legacy`
+//! only WHILE the split runs, from today's paths; once every store is built
+//! it is moved under `<db>.stores/.legacy/`, and after the move it is kept,
+//! not served, until it is deleted.
 
 use std::path::{Path, PathBuf};
 
@@ -110,9 +112,9 @@ pub(crate) fn deleting_of(file_name: &str) -> Option<(String, u64)> {
 pub(crate) struct LegacyPaths {
     /// `<db>.stores/.legacy`
     pub folder: PathBuf,
-    /// `(from, to)`: the projection, its `-wal` and `-shm`, the ledger and
-    /// its `.staged`, the search sidecar, the media members and the cold
-    /// control, in that order.
+    /// `(from, to)`: the projection, its `-wal`, `-shm` and `-journal`, the
+    /// ledger and its `.staged`, the search sidecar, the media members and
+    /// the cold control, in that order.
     pub moves: Vec<(PathBuf, PathBuf)>,
 }
 
@@ -123,6 +125,7 @@ impl LegacyPaths {
             db.to_path_buf(),
             crate::sidecar(db, "-wal"),
             crate::sidecar(db, "-shm"),
+            crate::sidecar(db, "-journal"),
             ledger.to_path_buf(),
         ];
         parts.extend(crate::cold_stage::staged_path(ledger).ok());
@@ -306,6 +309,7 @@ mod tests {
                 "/data/index/rosetta.db",
                 "/data/index/rosetta.db-wal",
                 "/data/index/rosetta.db-shm",
+                "/data/index/rosetta.db-journal",
                 "/data/index/rosetta.ledger",
                 "/data/index/rosetta.ledger.staged",
                 "/data/index/rosetta.db.search",
