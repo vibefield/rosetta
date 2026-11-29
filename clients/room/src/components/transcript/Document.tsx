@@ -14,6 +14,7 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } fro
 import type { ReactNode } from "react";
 import type { SessionRow } from "@vibefield/rosetta-protocol";
 import type { AttachmentFact, PathFact } from "../../lib/transcript";
+import type { LedgerLine } from "../../lib/transcript/ledger";
 import {
   linkedChildSessionIds,
   standaloneWorkerSessions,
@@ -36,7 +37,7 @@ import { EmptyState, Meter } from "../ui";
 import { transcriptModel } from "./document-model";
 import type { TranscriptModel } from "./document-model";
 import { activityCuts, activityPlan, activityPlanMemo } from "./activity-plan";
-import type { ActivityPlanMemo, ReadingSitting } from "./activity-plan";
+import type { ActivityPlanMemo, ReadingBlock, ReadingSitting } from "./activity-plan";
 import { readingBlockRows, retainReadingIdentity, sameValue } from "./reading-identity";
 import { revealActivityTarget } from "./Activity";
 import { DisclosureState } from "./disclosure-state";
@@ -82,6 +83,7 @@ export interface TranscriptDocumentProps {
 }
 
 const NO_OTHER_SESSION: ReadonlyMap<string, string> = new Map();
+const NO_LINES: readonly LedgerLine[] = [];
 
 interface LegacyWorkflowChildIndex {
   readonly key: string;
@@ -346,12 +348,16 @@ export function TranscriptDocument({
   // ordinary Agent worker under its earliest line. Team members are consumed
   // above as roster + shared chronology and must never open duplicate threads.
   const workerChildren = directChildren.filter((child) => !teamIdSet.has(child.id));
+  // A line links a worker only when this document has children: with none,
+  // an arriving row gathers no line of the document (2026-11-29, the reader's
+  // arrival cost).
+  const childless = directChildren.length === 0;
   const ledgerLines = useMemo(
-    () =>
+    () => childless ? NO_LINES :
       model.turns.flatMap((turn) =>
         turn.segments.flatMap((segment) => (segment.kind === "ledger" ? segment.lines : [])),
       ),
-    [model],
+    [model, childless],
   );
   const workerLinks = useRetained(useMemo(
     () => workerThreadLinks(ledgerLines, session.id, index.byId, teamIdSet),
@@ -524,13 +530,32 @@ export function TranscriptDocument({
   }), [index, focus, revealedChildId, revealedRequest, duringBackfill, homeDirectory, workerLinks, workflowAttempts,
     teamMembers, participants, teamIdSet, responseRuntimesBySession]);
   // Whether a sitting holds a block that draws from the scope, kept per
-  // sitting entry for as long as the scope is the same object.
-  const [drawsScope] = useState(() => new WeakMap<ReadingSitting, { readonly scope: ReadingScope; readonly draws: boolean }>());
-  const sittingDrawsScope = (entry: ReadingSitting): boolean => {
+  // sitting entry and per block for as long as what `drawsFromScope` reads of
+  // the scope (its team members and worker links) is the same objects: a scope
+  // made again for a session list made again reads no block, and a sitting made
+  // again reads only its blocks made again (2026-11-29, the reader's arrival cost).
+  const [drawsScope] = useState(() => new WeakMap<ReadingSitting | ReadingBlock, {
+    readonly teamMembers: ReadingScope["teamMembers"];
+    readonly workerLinks: ReadingScope["workerLinks"];
+    readonly draws: boolean;
+  }>());
+  const drawnFrom = (entry: ReadingSitting | ReadingBlock): boolean | undefined => {
     const known = drawsScope.get(entry);
-    if (known !== undefined && known.scope === scope) return known.draws;
-    const draws = entry.blocks.some((block) => readingBlockRows(block).some((row) => drawsFromScope(row, scope)));
-    drawsScope.set(entry, { scope, draws });
+    return known !== undefined && known.teamMembers === scope.teamMembers && known.workerLinks === scope.workerLinks
+      ? known.draws : undefined;
+  };
+  const blockDrawsScope = (block: ReadingBlock): boolean => {
+    const known = drawnFrom(block);
+    if (known !== undefined) return known;
+    const draws = readingBlockRows(block).some((row) => drawsFromScope(row, scope));
+    drawsScope.set(block, { teamMembers: scope.teamMembers, workerLinks: scope.workerLinks, draws });
+    return draws;
+  };
+  const sittingDrawsScope = (entry: ReadingSitting): boolean => {
+    const known = drawnFrom(entry);
+    if (known !== undefined) return known;
+    const draws = entry.blocks.some(blockDrawsScope);
+    drawsScope.set(entry, { teamMembers: scope.teamMembers, workerLinks: scope.workerLinks, draws });
     return draws;
   };
   // A worker with no anchoring line is drawn before the first block that

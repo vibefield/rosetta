@@ -184,6 +184,9 @@ export function teamSessionIds(
       .filter((child) => child.parent_session_id === parentSessionId)
       .map((child) => [child.id, child]),
   );
+  // A row names a team member only among the direct children: with none, no
+  // row is read (2026-11-29, the reader's arrival cost).
+  if (direct.size === 0) return [];
   const ids = new Set(
     directChildren
       .filter(

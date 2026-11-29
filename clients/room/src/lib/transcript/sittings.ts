@@ -224,12 +224,18 @@ export function sittings(rows: readonly TimelineEntry[], now = Date.now()): Sitt
       .filter((value): value is number => value !== null);
     const startedAt = stamps.length === 0 ? null : Math.min(...stamps);
     const endedAt = stamps.length === 0 ? null : Math.max(...stamps);
+    // A sitting made again for a row it gained keeps its pill's words when the
+    // times they are read from are the same (2026-11-29, the reader's arrival cost).
+    const words = held !== undefined && held.now === now ? held.sitting : null;
     const made: Sitting = {
       key: first.timeline_id,
-      dayKey: startedAt === null ? null : calendarDayKey(startedAt),
-      dayLabel: startedAt === null ? null : sittingDayLabel(startedAt, now),
+      dayKey: startedAt === null ? null
+        : words !== null && words.startedAt === startedAt ? words.dayKey : calendarDayKey(startedAt),
+      dayLabel: startedAt === null ? null
+        : words !== null && words.startedAt === startedAt ? words.dayLabel : sittingDayLabel(startedAt, now),
       resumedAt: sitting.resumedAt,
-      clockLabel: sitting.resumedAt === null ? null : clockPillLead(sitting.resumedAt, now),
+      clockLabel: sitting.resumedAt === null ? null
+        : words !== null && words.resumedAt === sitting.resumedAt ? words.clockLabel : clockPillLead(sitting.resumedAt, now),
       pauseMs: sitting.pauseMs,
       dayChanged: sitting.dayChanged,
       isFirst: index === 0,
