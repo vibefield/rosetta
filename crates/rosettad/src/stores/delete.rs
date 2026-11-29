@@ -64,6 +64,14 @@ pub(crate) fn delete(stores: &Stores, name: &str) -> Result<DeleteStoreResponse,
     if !(is_store_name(name) || name == LEGACY) {
         return Err(ControlError::NotFound(format!("no store named {name:?}")));
     }
+    // The old index still serves every session while the stores are built
+    // from it, and knows no selection: it is kept until the split ends.
+    if name == LEGACY && stores.split().is_some_and(|split| split.running()) {
+        return Err(ControlError::Conflict(
+            "the split of the old index into stores is running; its remnant is deleted once it ends"
+                .to_string(),
+        ));
+    }
     let record = stores.reread().map_err(|error| {
         ControlError::Conflict(format!(
             "{error}; a store is deleted only once the record no longer names it"

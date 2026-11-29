@@ -34,8 +34,9 @@ use crate::engine::now_ms;
 use crate::enroll::RuntimeTarget;
 use crate::runtime_ledger::is_layout_root;
 use crate::stores::Record;
-use crate::stores::paths::stores_root;
+use crate::stores::paths::{LEGACY, stores_root};
 use crate::stores::spec::StoreSpec;
+use crate::stores::split::Split;
 
 /// The most sessions one page of [`StoreControl::sessions`] answers.
 pub(crate) const MAX_SESSIONS_PAGE: usize = 5_000;
@@ -273,6 +274,9 @@ pub(crate) struct Stores {
     /// Orders the inventories owed and the selections asked, so an answer
     /// settles only what was owed before it was asked.
     asks: AtomicU64,
+    /// The split of a single-store index into these stores, or the remnant
+    /// it left (`stores::split`).
+    split: Option<Arc<Split>>,
 }
 
 impl Stores {
@@ -317,7 +321,18 @@ impl Stores {
             stopping: AtomicBool::new(false),
             reading: None,
             asks: AtomicU64::new(0),
+            split: None,
         }
+    }
+
+    /// The split this start runs, or the remnant an earlier one left.
+    pub(crate) fn with_split(mut self, split: Option<Arc<Split>>) -> Self {
+        self.split = split;
+        self
+    }
+
+    pub(crate) fn split(&self) -> Option<&Arc<Split>> {
+        self.split.as_ref()
     }
 
     /// The home the record's roots resolve against when it is read again.
@@ -603,6 +618,15 @@ impl Stores {
             .map(|store| store.name.clone())
             .collect();
         names.extend(Self::retired(&self.root, &record));
+        // The old index while the split serves it: last, so every store
+        // that holds a session of it owns that session.
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|split| split.legacy_served())
+        {
+            names.push(LEGACY.to_string());
+        }
         names
     }
 
@@ -803,6 +827,13 @@ impl Stores {
                 Some(Life::Failed(_)) if served.is_none() => StoreState::Failed,
                 _ => StoreState::Retired,
             }
+        } else if self
+            .split
+            .as_ref()
+            .is_some_and(|split| split.splitting(name))
+            && !matches!(entry.map(|entry| &entry.life), Some(Life::Failed(_)))
+        {
+            StoreState::Splitting
         } else {
             match entry.map(|entry| &entry.life) {
                 None | Some(Life::Starting) => StoreState::Starting,
@@ -920,8 +951,8 @@ impl StoreControl for Stores {
                 .iter()
                 .map(|name| self.row(name, &record, &entries))
                 .collect(),
-            legacy: None,
-            split: None,
+            legacy: self.split.as_ref().and_then(|split| split.legacy()),
+            split: self.split.as_ref().and_then(|split| split.progress()),
         }
     }
 

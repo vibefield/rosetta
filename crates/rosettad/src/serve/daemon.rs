@@ -44,9 +44,10 @@ use crate::Flags;
 use crate::engine::now_ms;
 use crate::enroll::Enrollment;
 use crate::stores::engine::{self, EngineParts, EngineSpec, Transport};
-use crate::stores::paths::{StorePaths, stores_root};
+use crate::stores::paths::{LEGACY, StorePaths, stores_root};
 use crate::stores::set::{Life, Running, Served, StartRequest, Stores};
 use crate::stores::spec::StoreSpec;
+use crate::stores::split::Split;
 use crate::stores::{Record, delete, split};
 
 use super::turn::Turns;
@@ -171,7 +172,12 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
     std::fs::create_dir_all(&root)
         .map_err(|error| format!("creating {}: {error}", root.display()))?;
     delete::sweep_at_start(&root, &record)?;
-    split::run_if_needed(&db, &record)?;
+    let split = split::run_if_needed(&db, &record)?.map(Arc::new);
+    // A split with nothing left to build (each store was built by an earlier
+    // start) ends before anything is served.
+    if let Some(split) = split.as_ref().filter(|split| split.nothing_to_build()) {
+        split.finish()?;
+    }
 
     let hub = Arc::new(Hub::new(HubConfig::default(), now_ms() as u64));
     let retired = Stores::retired(&root, &record);
@@ -181,9 +187,34 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
         .map(|store| store.name.clone())
         .collect();
     served_names.extend(retired.iter().cloned());
+    let legacy = split.as_ref().filter(|split| split.running());
+    if legacy.is_some() {
+        served_names.push(LEGACY.to_string());
+    }
     hub.set_stores(served_names);
-    let stores = Arc::new(Stores::new(&db, record.clone(), hub.clone()).with_home(&flags.home));
+    let stores = Arc::new(
+        Stores::new(&db, record.clone(), hub.clone())
+            .with_home(&flags.home)
+            .with_split(split.clone()),
+    );
     let mut retired_handles = Vec::new();
+    if let Some(split) = legacy {
+        match serve_read_only(split.legacy_db(), LEGACY, &hub, &stores) {
+            Ok(Some(handle)) => {
+                split.set_legacy_served(true);
+                retired_handles.push(Arc::new(handle));
+            }
+            Ok(None) => {}
+            // The old projection could not be read: the split goes on, and
+            // its sessions answer once their stores join.
+            Err(error) => {
+                eprintln!("rosettad: the old index is not served during the split: {error}")
+            }
+        }
+        if !split.legacy_served() {
+            hub.set_stores(stores.served_order());
+        }
+    }
     for name in &retired {
         match serve_retired(&db, name, &hub, &stores) {
             Ok(Some(handle)) => retired_handles.push(Arc::new(handle)),
@@ -217,7 +248,10 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
                 std::fs::create_dir_all(folder)
                     .map_err(|error| format!("creating {}: {error}", folder.display()))?;
             }
-            let rebuild = crate::stores::rebuild::needed(&paths.db)?;
+            // A store the split builds is rebuilt from the copy of its part
+            // of the old ledger, in the same turn as a rebuild.
+            let splitting = split.as_ref().filter(|split| split.builds(&name)).cloned();
+            let rebuild = splitting.is_some() || crate::stores::rebuild::needed(&paths.db)?;
             stores.engine_started(&name);
             let started_as = name.clone();
             let (hub, turns, ended) = (hub.clone(), turns.clone(), daemon_tx.clone());
@@ -253,7 +287,14 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
                     // the daemon never waits for a word that will not come.
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _late = if rebuild {
-                            if !rebuild_alone(db, &record, &name, &turns, &ended)? {
+                            if !rebuild_alone(
+                                db,
+                                &record,
+                                &name,
+                                &turns,
+                                &ended,
+                                splitting.as_deref(),
+                            )? {
                                 return Ok(());
                             }
                             Some(super::named::join_late())
@@ -325,6 +366,7 @@ fn rebuild_alone(
     name: &str,
     turns: &Arc<Turns>,
     daemon: &mpsc::Sender<Word>,
+    split: Option<&Split>,
 ) -> Result<bool, String> {
     let _serving = super::named::serve_as(name);
     let stop = Arc::new(AtomicBool::new(false));
@@ -335,6 +377,19 @@ fn rebuild_alone(
         return Ok(false);
     };
     let started = Instant::now();
+    if let Some(split) = split {
+        // The first store of the split to get the turn copies every store's
+        // part of the old ledger; a store given nothing builds from its
+        // sources, as a new store does.
+        let copied = split.copy_once(record, &stop);
+        if stop.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if !copied?.contains(name) {
+            split.built(name)?;
+            return Ok(true);
+        }
+    }
     let paths = StorePaths::of(db, name);
     let lock = crate::projection_lock(&paths.db)?;
     let outcome = crate::stores::rebuild::rebuild_locked(
@@ -349,6 +404,9 @@ fn rebuild_alone(
         return Ok(false);
     }
     let rebuilt = outcome?;
+    if let Some(split) = split {
+        split.built(name)?;
+    }
     println!(
         "milestone: store-rebuilt elapsed_s={:.2} runtimes={} sessions={} given_up={}{}",
         started.elapsed().as_secs_f64(),
@@ -445,7 +503,34 @@ fn join(
         }
     }
     let _ = store.go.send(Ok(()));
+    if let Some(split) = stores.split()
+        && split.joined(&store.name)
+    {
+        end_split(split, stores, set, hub);
+    }
     Ok(())
+}
+
+/// Every store the split built has joined: the old index leaves the hub and
+/// the served set (its sessions that no store took leave every list), then
+/// it is moved aside and the split's end is recorded. A failure is said, and
+/// the next start ends it.
+fn end_split(split: &Split, stores: &Stores, set: &StoreSet, hub: &Hub) {
+    if split.legacy_served() {
+        split.set_legacy_served(false);
+        hub.remove_store(LEGACY, now_ms());
+        if let Some(handle) = set.remove(LEGACY) {
+            handle.close_renditions(std::time::Duration::from_secs(10));
+        }
+        stores.take_served(LEGACY);
+        stores.forget(LEGACY);
+        let order = stores.served_order();
+        hub.set_stores(order.clone());
+        set.set_order(&order);
+    }
+    if let Err(error) = split.finish() {
+        eprintln!("rosettad: the split did not end: {error}; the next start ends it");
+    }
 }
 
 /// Open a folder the record no longer names, read-only: its projection is
@@ -457,19 +542,29 @@ fn serve_retired(
     hub: &Hub,
     stores: &Stores,
 ) -> Result<Option<StoreHandle>, String> {
-    let paths = StorePaths::of(db, name);
-    if !paths.db.is_file() {
+    serve_read_only(&StorePaths::of(db, name).db, name, hub, stores)
+}
+
+/// The projection at `db` served read-only as store `name`: a retired
+/// folder, or the old index while the split builds the stores from it.
+fn serve_read_only(
+    db: &Path,
+    name: &str,
+    hub: &Hub,
+    stores: &Stores,
+) -> Result<Option<StoreHandle>, String> {
+    if !db.is_file() {
         return Ok(None);
     }
     let conn = rusqlite::Connection::open_with_flags(
-        &paths.db,
+        db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|error| format!("opening retired store {name:?}: {error}"))?;
     hub.warm_store(name, &conn)
         .map_err(|error| format!("reading retired store {name:?}: {error}"))?;
-    let projection = Arc::new(ProjectionReader::file(paths.db.clone()));
-    let search: Arc<dyn SearchBackend> = Arc::new(Fts5SidecarSearch::new(paths.db.clone()));
+    let projection = Arc::new(ProjectionReader::file(db.to_path_buf()));
+    let search: Arc<dyn SearchBackend> = Arc::new(Fts5SidecarSearch::new(db.to_path_buf()));
     stores.serve(
         name,
         Served {
@@ -479,7 +574,12 @@ fn serve_retired(
             footprint: None,
         },
     );
-    Ok(Some(StoreHandle::new(name, paths.db, projection, search)))
+    Ok(Some(StoreHandle::new(
+        name,
+        db.to_path_buf(),
+        projection,
+        search,
+    )))
 }
 
 /// Wait for every engine's parts, bind once, serve until every engine ends.

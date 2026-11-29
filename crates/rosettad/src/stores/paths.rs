@@ -69,6 +69,9 @@ impl StorePaths {
     }
 
     /// `_home`'s paths: today's projection and today's ledger, unmoved.
+    // A daemon of one store names these paths by its own flags today; the
+    // tests hold that they are today's.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn home(db: &Path, ledger: PathBuf) -> Self {
         Self {
             folder: None,

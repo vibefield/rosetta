@@ -1,23 +1,657 @@
-//! Today's index becomes stores: at the first start of a record
-//! of stores over a data root that holds a single-store index, each store is
-//! built from the old ledger while the old projection is served read-only, and
-//! the old set is then moved under `<db>.stores/.legacy/`.
+//! Today's index becomes stores (the split).
 //!
-//! Not built yet: a single-store index beside a record of stores is neither
-//! served, written nor moved, and one line says so.
+//! At the first start of a record of stores over a data root that holds a
+//! single-store index (a projection at `--db` and no `<db>.stores/split.json`),
+//! each store the record names is built from the OLD LEDGER, never from the
+//! agents' files alone: a session whose file the agent has since removed is
+//! still in the ledger, and only the ledger can give it to a store.
+//!
+//! 1. The old projection is served read-only as `_legacy`, last in order, so
+//!    every session it holds answers while the stores are built; ownership
+//!    prefers a store over it as soon as the store joins.
+//! 2. In the daemon's build turn, ONE pass plans and copies: per runtime
+//!    ledger it reads every metadata batch for the session facts (native id,
+//!    cwd, root, project), gives each top-level session to the first store
+//!    whose selection takes it (a child goes with its root), then copies each
+//!    raw record, document and generation seal into the ledger of the store
+//!    that owns its session, and each metadata batch filtered to that store:
+//!    an op that names a session goes with it; a project goes to the stores
+//!    that hold a session of it; the runtime row, an asset and a drift go to
+//!    every store that holds a session of the runtime. A session no store
+//!    takes is copied nowhere and counted (`unassigned_sessions`).
+//! 3. Each store's projection is then rebuilt from its own ledger
+//!    (`stores::rebuild`), its cursors written at this build's normalizer
+//!    versions with their files' tails, so its warm start reads no source
+//!    again; the store's folder gets `split-done`, and the store joins.
+//! 4. Once every store the split builds has joined, `_legacy` leaves the hub
+//!    and the served set, the old set is moved under `<db>.stores/.legacy/`
+//!    (never the lock, never `.stores`, never the parent), and
+//!    `<db>.stores/split.json` records the end. The remnant is kept until it
+//!    is deleted by name (`POST /api/stores/_legacy/delete`, refused while the
+//!    split runs); nothing ever writes to it.
+//!
+//! Interrupted, the next start finds no `split.json` and redoes every store
+//! that has no `split-done`: a folder the split began (`split-started`) is
+//! removed and built again, so a half-copied ledger is never kept. The old
+//! set is only read, so it is byte for byte what it was. The split is one
+//! way: no older daemon reads the data root afterwards.
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use rosetta_capture::{Ledger, LedgerEntry, SourceDef, visit_ledger};
+use rosetta_core::IngestOp;
+use rosetta_pipeline::{LEDGER_META_SCHEMA_VERSION, LedgerMetadata};
+use rosetta_protocol::{LegacyState, LegacyStore, SplitState, StoreSplit};
+use rosetta_server::StoreSelection;
+use serde_json::json;
+
+use crate::runtime_ledger::{ledger_runtimes, open_runtime_ledger};
 use crate::stores::Record;
+use crate::stores::paths::{LegacyPaths, StorePaths, stores_root};
+use crate::stores::selection_impl::RecordSelection;
 
-/// Called before any engine starts and before the transport binds.
-pub(crate) fn run_if_needed(db: &Path, record: &Record) -> Result<(), String> {
-    let _ = record;
-    if db.exists() {
-        eprintln!(
-            "{}: an index of one store is here; a record of stores leaves it as it is (not served, not moved)",
-            db.display()
-        );
-    }
-    Ok(())
+/// `<db>.stores/split.json`: the split's end.
+pub(crate) const SPLIT_FILE: &str = "split.json";
+/// In a store's folder: the split began building it here.
+const STARTED: &str = "split-started";
+/// In a store's folder: the split built it, and its projection is in place.
+const DONE: &str = "split-done";
+
+/// Where the split stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The stores are being built; `_legacy` is served.
+    Running,
+    /// This daemon finished it: the remnant is under `.legacy`.
+    Done,
+    /// An earlier daemon finished it.
+    Kept,
 }
+
+#[derive(Debug)]
+struct State {
+    phase: Phase,
+    /// Stores rebuilt from their copy.
+    built: BTreeSet<String>,
+    /// Stores rebuilt and joined.
+    joined: BTreeSet<String>,
+    unassigned: u64,
+    /// Whether `_legacy` is in the served set.
+    legacy_served: bool,
+    /// The remnant's size, once measured.
+    legacy_bytes: Option<u64>,
+}
+
+/// The split of this start, shared by the stores' engine threads, the list
+/// and the delete door.
+#[derive(Debug)]
+pub(crate) struct Split {
+    db: PathBuf,
+    legacy_ledger: PathBuf,
+    /// Every store the record names, in order: each is built now, or was by
+    /// an earlier start.
+    total: Vec<String>,
+    /// The stores this start builds.
+    builds: BTreeSet<String>,
+    state: Mutex<State>,
+    /// The copy, made once by the first store that gets the build turn.
+    copy: Mutex<Option<Result<BTreeSet<String>, String>>>,
+}
+
+/// The old index's ledger: today's function of `--db`.
+pub(crate) fn legacy_ledger(db: &Path) -> PathBuf {
+    db.with_extension("ledger")
+}
+
+/// Look at the data root before any engine starts: the split this start runs,
+/// a remnant an earlier start left, or nothing.
+pub(crate) fn run_if_needed(db: &Path, record: &Record) -> Result<Option<Split>, String> {
+    if record.format1.is_some() {
+        return Ok(None);
+    }
+    let root = stores_root(db);
+    if !db.is_file() || root.join(SPLIT_FILE).exists() {
+        let legacy = LegacyPaths::of(db, &legacy_ledger(db));
+        if !legacy.folder.is_dir() {
+            return Ok(None);
+        }
+        return Ok(Some(Split::new(db, record, BTreeSet::new(), Phase::Kept)));
+    }
+    let mut builds = BTreeSet::new();
+    for store in &record.stores {
+        let Some(folder) = StorePaths::of(db, &store.name).folder else {
+            continue;
+        };
+        if folder.join(DONE).is_file() {
+            continue;
+        }
+        if folder.join(STARTED).is_file() {
+            // Half built by a start that did not finish: built again whole.
+            std::fs::remove_dir_all(&folder).map_err(|error| {
+                format!(
+                    "removing the half-built store {}: {error}",
+                    folder.display()
+                )
+            })?;
+        } else if folder_holds_anything(&folder) {
+            println!(
+                "store {:?}: its folder was there before the split; it is kept as it is",
+                store.name
+            );
+            continue;
+        }
+        builds.insert(store.name.clone());
+    }
+    println!(
+        "split: the index at {} becomes {} stores ({} to build); it is served as _legacy meanwhile",
+        db.display(),
+        record.stores.len(),
+        builds.len()
+    );
+    Ok(Some(Split::new(db, record, builds, Phase::Running)))
+}
+
+fn folder_holds_anything(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+impl Split {
+    fn new(db: &Path, record: &Record, builds: BTreeSet<String>, phase: Phase) -> Self {
+        let legacy_bytes = (phase == Phase::Kept)
+            .then(|| folder_bytes(&LegacyPaths::of(db, &legacy_ledger(db)).folder));
+        Self {
+            db: db.to_path_buf(),
+            legacy_ledger: legacy_ledger(db),
+            total: record
+                .stores
+                .iter()
+                .map(|store| store.name.clone())
+                .collect(),
+            builds,
+            state: Mutex::new(State {
+                phase,
+                built: BTreeSet::new(),
+                joined: BTreeSet::new(),
+                unassigned: 0,
+                legacy_served: false,
+                legacy_bytes,
+            }),
+            copy: Mutex::new(None),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the stores are still being built.
+    pub(crate) fn running(&self) -> bool {
+        self.state().phase == Phase::Running
+    }
+
+    /// The old projection, served as `_legacy` while the split runs.
+    pub(crate) fn legacy_db(&self) -> &Path {
+        &self.db
+    }
+
+    /// Whether `_legacy` is in the served set (the hub's order ends with it).
+    pub(crate) fn legacy_served(&self) -> bool {
+        self.state().legacy_served
+    }
+
+    pub(crate) fn set_legacy_served(&self, served: bool) {
+        self.state().legacy_served = served;
+    }
+
+    /// Whether this start builds store `name` from the old ledger.
+    pub(crate) fn builds(&self, name: &str) -> bool {
+        self.builds.contains(name)
+    }
+
+    /// Whether `name` still waits for its copy and its rebuild: listed
+    /// `splitting`.
+    pub(crate) fn splitting(&self, name: &str) -> bool {
+        let state = self.state();
+        self.builds(name) && state.phase == Phase::Running && !state.built.contains(name)
+    }
+
+    /// The copy into every store this start builds, made by the first caller
+    /// (in the build turn); a later caller is given its outcome. Answers the
+    /// stores the copy gave a ledger.
+    pub(crate) fn copy_once(
+        &self,
+        record: &Record,
+        stop: &AtomicBool,
+    ) -> Result<BTreeSet<String>, String> {
+        let mut copy = self.copy.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(outcome) = copy.as_ref() {
+            return outcome.clone();
+        }
+        let outcome = self.copy(record, stop);
+        // A stopped copy is made again at the next start; nothing of it is kept.
+        if !stop.load(Ordering::SeqCst) {
+            *copy = Some(outcome.clone());
+        }
+        outcome
+    }
+
+    fn copy(&self, record: &Record, stop: &AtomicBool) -> Result<BTreeSet<String>, String> {
+        let selections: Vec<(String, RecordSelection)> = record
+            .stores
+            .iter()
+            .map(|store| (store.name.clone(), RecordSelection::of(record, &store.name)))
+            .collect();
+        if !self.legacy_ledger.is_dir() {
+            println!(
+                "split: no ledger at {}; every store is built from its sources",
+                self.legacy_ledger.display()
+            );
+            return Ok(BTreeSet::new());
+        }
+        let runtimes = ledger_runtimes(&self.legacy_ledger, &crate::registry(), None)
+            .map_err(|error| format!("split: {error}"))?;
+        let mut copied = BTreeSet::new();
+        let mut unassigned = 0;
+        for entry in runtimes {
+            let facts = session_facts(&entry.dir, stop)?;
+            let plan = Plan::of(&entry.runtime.id, &facts, &selections);
+            unassigned += plan.unassigned;
+            let mut ledgers: BTreeMap<usize, Ledger> = BTreeMap::new();
+            for &store in &plan.stores {
+                let name = &selections[store].0;
+                if !self.builds(name) {
+                    continue;
+                }
+                let paths = StorePaths::of(&self.db, name);
+                let folder = paths.folder.as_ref().expect("a named store has a folder");
+                std::fs::create_dir_all(folder)
+                    .map_err(|error| format!("creating {}: {error}", folder.display()))?;
+                std::fs::write(folder.join(STARTED), b"")
+                    .map_err(|error| format!("marking {}: {error}", folder.display()))?;
+                ledgers.insert(store, open_runtime_ledger(&paths.ledger, &entry.runtime)?);
+                copied.insert(name.clone());
+            }
+            visit_ledger::<Failed, _>(&entry.dir, |item| {
+                if stop.load(Ordering::SeqCst) {
+                    return Err(Failed("the split was stopped".to_string()));
+                }
+                plan.copy(item, &mut ledgers).map_err(Failed)
+            })
+            .map_err(|Failed(error)| format!("split: copying {}: {error}", entry.dir.display()))?;
+            for ledger in ledgers.values_mut() {
+                ledger
+                    .flush()
+                    .map_err(|error| format!("split: flushing a store's ledger: {error}"))?;
+            }
+        }
+        self.state().unassigned = unassigned;
+        Ok(copied)
+    }
+
+    /// Store `name` was rebuilt from its copy: marked, so a later start never
+    /// builds it again.
+    pub(crate) fn built(&self, name: &str) -> Result<(), String> {
+        let folder = StorePaths::of(&self.db, name)
+            .folder
+            .expect("a named store has a folder");
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(folder.join(DONE), b""))
+            .map_err(|error| format!("marking {}: {error}", folder.display()))?;
+        self.state().built.insert(name.to_string());
+        Ok(())
+    }
+
+    /// Store `name` joined. True once every store this start builds has
+    /// joined, the first time: the caller then ends the split.
+    pub(crate) fn joined(&self, name: &str) -> bool {
+        let mut state = self.state();
+        if state.phase != Phase::Running || !self.builds(name) {
+            return false;
+        }
+        state.joined.insert(name.to_string());
+        self.builds.iter().all(|name| state.joined.contains(name))
+    }
+
+    /// Whether the split has nothing to build (it ends at the bind).
+    pub(crate) fn nothing_to_build(&self) -> bool {
+        self.running() && self.builds.is_empty()
+    }
+
+    /// The end, once `_legacy` left the hub and the served set: the old set
+    /// moves under `.legacy`, then `split.json` records the end.
+    pub(crate) fn finish(&self) -> Result<(), String> {
+        let legacy = LegacyPaths::of(&self.db, &self.legacy_ledger);
+        std::fs::create_dir_all(&legacy.folder)
+            .map_err(|error| format!("creating {}: {error}", legacy.folder.display()))?;
+        for (from, to) in &legacy.moves {
+            if std::fs::symlink_metadata(from).is_err() {
+                continue;
+            }
+            std::fs::rename(from, to).map_err(|error| {
+                format!("moving {} to {}: {error}", from.display(), to.display())
+            })?;
+        }
+        sync_directory(&legacy.folder)?;
+        if let Some(parent) = self.db.parent() {
+            sync_directory(parent)?;
+        }
+        let unassigned = self.state().unassigned;
+        let root = stores_root(&self.db);
+        let end = json!({
+            "format": 1,
+            "unassigned_sessions": unassigned,
+            "stores": self.total,
+        });
+        let temp = root.join(format!(".{SPLIT_FILE}.tmp"));
+        std::fs::write(&temp, serde_json::to_vec_pretty(&end).unwrap_or_default())
+            .and_then(|()| std::fs::rename(&temp, root.join(SPLIT_FILE)))
+            .map_err(|error| format!("writing {}: {error}", root.join(SPLIT_FILE).display()))?;
+        sync_directory(&root)?;
+        let bytes = folder_bytes(&legacy.folder);
+        let mut state = self.state();
+        state.phase = Phase::Done;
+        state.legacy_bytes = Some(bytes);
+        println!(
+            "milestone: split-done stores={} unassigned_sessions={unassigned}",
+            self.total.len()
+        );
+        Ok(())
+    }
+
+    /// `legacy` of `GET /api/stores`.
+    pub(crate) fn legacy(&self) -> Option<LegacyStore> {
+        let state = self.state();
+        match state.phase {
+            Phase::Running => Some(LegacyStore {
+                state: LegacyState::Serving,
+                bytes: None,
+            }),
+            Phase::Done | Phase::Kept => LegacyPaths::of(&self.db, &self.legacy_ledger)
+                .folder
+                .is_dir()
+                .then_some(LegacyStore {
+                    state: LegacyState::Kept,
+                    bytes: state.legacy_bytes,
+                }),
+        }
+    }
+
+    /// `split` of `GET /api/stores`.
+    pub(crate) fn progress(&self) -> Option<StoreSplit> {
+        let state = self.state();
+        let split_state = match state.phase {
+            Phase::Running => SplitState::Running,
+            Phase::Done => SplitState::Done,
+            Phase::Kept => return None,
+        };
+        let built_before = self.total.len() - self.builds.len();
+        Some(StoreSplit {
+            state: split_state,
+            stores_done: u32::try_from(built_before + state.joined.len()).unwrap_or(u32::MAX),
+            stores_total: u32::try_from(self.total.len()).unwrap_or(u32::MAX),
+            unassigned_sessions: state.unassigned,
+        })
+    }
+}
+
+/// What a session's metadata says, for the split's choice of its store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub(crate) native: String,
+    pub(crate) cwd: Option<String>,
+    pub(crate) root: String,
+    pub(crate) project: Option<String>,
+}
+
+/// Every session's facts in one runtime ledger: the last metadata row of
+/// each session wins, as in the projection.
+fn session_facts(dir: &Path, stop: &AtomicBool) -> Result<BTreeMap<String, Facts>, String> {
+    let mut facts = BTreeMap::new();
+    visit_ledger::<Failed, _>(dir, |entry| {
+        if stop.load(Ordering::SeqCst) {
+            return Err(Failed("the split was stopped".to_string()));
+        }
+        if let LedgerEntry::Meta { payload, .. } = entry {
+            let meta =
+                LedgerMetadata::decode(&payload).map_err(|error| Failed(error.to_string()))?;
+            for op in meta.ops {
+                if let IngestOp::SessionMeta(row) = op {
+                    facts.insert(
+                        row.id,
+                        Facts {
+                            native: row.native_session_id,
+                            cwd: row.cwd,
+                            root: row.root_session_id,
+                            project: row.project_id,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+    .map_err(|Failed(error)| format!("split: reading {}: {error}", dir.display()))?;
+    Ok(facts)
+}
+
+/// A ledger walk's error: the ledger's own, or the split's.
+struct Failed(String);
+
+impl From<rosetta_capture::CaptureError> for Failed {
+    fn from(error: rosetta_capture::CaptureError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// One runtime's sessions given to the stores (by index into the record's
+/// stores), and how its ledger's entries follow them.
+#[derive(Debug, Default)]
+pub(crate) struct Plan {
+    /// Session id (roots and children) → store.
+    pub(crate) owner: BTreeMap<String, usize>,
+    /// Project id → the stores that hold a session of it.
+    pub(crate) projects: BTreeMap<String, BTreeSet<usize>>,
+    /// The stores that hold a session of this runtime.
+    pub(crate) stores: BTreeSet<usize>,
+    /// Top-level sessions no store takes.
+    pub(crate) unassigned: u64,
+}
+
+impl Plan {
+    /// Each top-level session goes to the first store whose selection takes
+    /// it (the record's selections already leave out what an earlier store
+    /// takes); a child goes with its root, never by its own facts.
+    pub(crate) fn of<S: StoreSelection>(
+        runtime: &str,
+        facts: &BTreeMap<String, Facts>,
+        selections: &[(String, S)],
+    ) -> Self {
+        let mut plan = Self::default();
+        for (id, fact) in facts.iter().filter(|(id, fact)| **id == fact.root) {
+            match selections.iter().position(|(_, selection)| {
+                selection.selects(runtime, &fact.native, fact.cwd.as_deref())
+            }) {
+                Some(store) => {
+                    plan.owner.insert(id.clone(), store);
+                }
+                None => plan.unassigned += 1,
+            }
+        }
+        for (id, fact) in facts.iter().filter(|(id, fact)| **id != fact.root) {
+            if let Some(&store) = plan.owner.get(&fact.root) {
+                plan.owner.insert(id.clone(), store);
+            }
+        }
+        for (id, &store) in &plan.owner {
+            plan.stores.insert(store);
+            if let Some(project) = facts.get(id).and_then(|fact| fact.project.clone()) {
+                plan.projects.entry(project).or_default().insert(store);
+            }
+        }
+        plan
+    }
+
+    fn owner_of(&self, source: &SourceDef) -> Option<usize> {
+        self.owner.get(&source.session_id).copied()
+    }
+
+    /// The stores an op goes to: a session's op with its session; a project
+    /// to the stores holding a session of it; the runtime row, an asset and a
+    /// drift to every store that holds a session of the runtime.
+    pub(crate) fn op_stores(&self, op: &IngestOp) -> BTreeSet<usize> {
+        if let Some(session) = op.named_session() {
+            return self.owner.get(session).copied().into_iter().collect();
+        }
+        match op {
+            IngestOp::Project(project) => {
+                self.projects.get(&project.id).cloned().unwrap_or_default()
+            }
+            _ => self.stores.clone(),
+        }
+    }
+
+    /// A metadata batch, filtered per store: `(store, schema version,
+    /// payload)`. A batch whose every op and requirement goes to one store
+    /// keeps its own bytes.
+    pub(crate) fn route_meta(
+        &self,
+        schema_version: u32,
+        payload: &str,
+    ) -> Result<Vec<(usize, u32, String)>, String> {
+        let meta = LedgerMetadata::decode(payload).map_err(|error| error.to_string())?;
+        let (count, requirements) = (meta.ops.len(), meta.required_sources.len());
+        let mut ops: BTreeMap<usize, Vec<IngestOp>> = BTreeMap::new();
+        let mut required: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+        for op in meta.ops {
+            for store in self.op_stores(&op) {
+                ops.entry(store).or_default().push(op.clone());
+            }
+        }
+        for requirement in meta.required_sources {
+            if let Some(&store) = self.owner.get(&requirement.session_id) {
+                required.entry(store).or_default().push(requirement);
+            }
+        }
+        let stores: BTreeSet<usize> = ops.keys().chain(required.keys()).copied().collect();
+        if let [store] = stores.iter().copied().collect::<Vec<_>>()[..]
+            && ops.get(&store).map_or(0, Vec::len) == count
+            && required.get(&store).map_or(0, Vec::len) == requirements
+        {
+            return Ok(vec![(store, schema_version, payload.to_string())]);
+        }
+        stores
+            .into_iter()
+            .map(|store| {
+                let batch = LedgerMetadata {
+                    ops: ops.remove(&store).unwrap_or_default(),
+                    required_sources: required.remove(&store).unwrap_or_default(),
+                };
+                serde_json::to_string(&batch)
+                    .map(|text| (store, LEDGER_META_SCHEMA_VERSION, text))
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    }
+
+    /// One ledger entry into the ledger of the store it belongs to, when this
+    /// start builds that store (`ledgers` holds only those).
+    fn copy(
+        &self,
+        entry: LedgerEntry,
+        ledgers: &mut BTreeMap<usize, Ledger>,
+    ) -> Result<(), String> {
+        let failed = |error: rosetta_capture::CaptureError| error.to_string();
+        match entry {
+            LedgerEntry::Raw {
+                source,
+                generation,
+                start_offset,
+                payload,
+            } => {
+                if let Some(ledger) = self.ledger_of(&source, ledgers) {
+                    ledger
+                        .append_raw(&source, generation, [(start_offset, payload)])
+                        .map_err(failed)?;
+                }
+            }
+            LedgerEntry::Document {
+                source,
+                generation,
+                start_offset,
+                document,
+            } => {
+                if let Some(ledger) = self.ledger_of(&source, ledgers) {
+                    ledger
+                        .append_document(&source, generation, start_offset, document)
+                        .map_err(failed)?;
+                }
+            }
+            LedgerEntry::GenerationComplete {
+                source,
+                generation,
+                normalizer_version,
+                normalized_clean,
+            } => {
+                if let Some(ledger) = self.ledger_of(&source, ledgers) {
+                    ledger
+                        .complete_generation(
+                            &source,
+                            generation,
+                            normalizer_version,
+                            normalized_clean,
+                        )
+                        .map_err(failed)?;
+                }
+            }
+            LedgerEntry::Meta {
+                schema_version,
+                payload,
+            } => {
+                for (store, version, text) in self.route_meta(schema_version, &payload)? {
+                    if let Some(ledger) = ledgers.get_mut(&store) {
+                        ledger.append_meta(version, &text).map_err(failed)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ledger_of<'a>(
+        &self,
+        source: &SourceDef,
+        ledgers: &'a mut BTreeMap<usize, Ledger>,
+    ) -> Option<&'a mut Ledger> {
+        self.owner_of(source)
+            .and_then(move |store| ledgers.get_mut(&store))
+    }
+}
+
+/// The bytes of every file under `folder`.
+fn folder_bytes(folder: &Path) -> u64 {
+    std::fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => folder_bytes(&entry.path()),
+                    Ok(_) => entry.metadata().map_or(0, |meta| meta.len()),
+                    Err(_) => 0,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+fn sync_directory(path: &Path) -> Result<(), String> {
+    std::fs::File::open(path)
+        .and_then(|folder| folder.sync_all())
+        .map_err(|error| format!("syncing {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+#[path = "split_tests.rs"]
+mod tests;
