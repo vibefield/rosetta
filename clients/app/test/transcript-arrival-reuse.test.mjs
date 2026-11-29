@@ -136,6 +136,65 @@ describe("one arriving row", () => {
     assert.ok(kept.model.sittings.length >= 3, "the arrivals opened a sitting");
   });
 
+  it("makes what a fresh derivation makes through thoughts, finished ends, missing stretches and a live line", () => {
+    // Each arrival is what the resumed folds must read again rather than keep: a thought with no stamp after it, a
+    // turn that ends with nothing after it, a stretch missing before a drawn row and before a finished end, and the
+    // live line landing on a finished end before a row arrives to carry it, and a thought that ends a turn with no
+    // stamp after it (the next prompt has none) until a row arrives in the next turn.
+    const group = (at) => ({ id: `m-${at}`, kind: "agent_cycle", derivation: "native" });
+    const thought = (ordinal, at) => entry({ type: "thinking", text: inline("Weighing the next step.") },
+      { timeline_id: `r${ordinal}`, ordinal, at, group: group(ordinal) });
+    const finished = (ordinal, at) => entry({ type: "notice", notice: { type: "turn_ended", outcome: "finished", reason: null } },
+      { timeline_id: `r${ordinal}`, ordinal, at, group: group(ordinal) });
+    const MIXED = [
+      (last) => thought(last.ordinal + 1, null),
+      (last) => command_(last.ordinal + 1, (last.at ?? NOW) + 1000, group(last.ordinal), "make after-the-thought"),
+      (last) => finished(last.ordinal + 1, last.at + 1000),
+      (last) => finished(last.ordinal + 1, last.at + 1000),
+      (last) => reply(last.ordinal + 1, last.at + 1000, group(last.ordinal), "Carried on."),
+      (last) => command_(last.ordinal + 3, last.at + 1000, group(last.ordinal), "make past-a-gap"),
+      (last) => finished(last.ordinal + 2, last.at + 1000),
+      (last) => thought(last.ordinal + 1, last.at + 1000),
+      (last) => prompt(last.ordinal + 1, last.at + 1000, last.ordinal),
+      (last) => thought(last.ordinal + 1, null),
+      (last) => finished(last.ordinal + 1, null),
+      (last) => prompt(last.ordinal + 1, last.at + 30 * MINUTE, last.ordinal),
+      (last) => reply(last.ordinal + 1, last.at + 1000, group(last.ordinal), "Back again."),
+      (last) => thought(last.ordinal + 1, last.at + 1000),
+      (last) => prompt(last.ordinal + 1, null, last.ordinal),
+      (last) => command_(last.ordinal + 1, last.at + 1000, group(last.ordinal), "make after-an-unstamped-prompt"),
+    ];
+    const withLast = (rows) => rows.findLast((row) => row.at !== null);
+    const cutsAt = (rows, watermark) => activityCuts(rows, watermark, rows);
+    const deriveAt = (rows, watermark, memo, previous = []) => {
+      const cuts = cutsAt(rows, watermark);
+      const model = transcriptModel(rows, SESSION, null, NOW, { cutBefore: cuts.cutBefore });
+      const options = { gaps: cuts.gaps, watermarkId: cuts.watermarkId, trailingGap: cuts.trailingGap, partial: false };
+      const planned = activityPlan(model.plan, options, memo);
+      return { cuts, model, planned, reading: retainReadingIdentity(previous, planned) };
+    };
+    let rows = conversation(430);
+    const watermark = rows.at(-1).ordinal + 6;
+    const memo = activityPlanMemo();
+    let kept = deriveAt(rows, watermark, memo);
+    for (let at = 0; at < MIXED.length * 2; at += 1) {
+      const next = MIXED[at % MIXED.length]({ ...rows.at(-1), at: withLast(rows).at });
+      rows = [...rows, next];
+      kept = deriveAt(rows, watermark, memo, kept.reading);
+      const fresh = deriveAt(structuredClone(rows), watermark, activityPlanMemo());
+      const label = `after arrival ${at + 1}`;
+      assert.deepStrictEqual(kept.cuts, fresh.cuts, `${label}: the cuts`);
+      assert.deepStrictEqual(kept.model.turns, fresh.model.turns, `${label}: the turns`);
+      assert.deepStrictEqual(kept.model.sittings, fresh.model.sittings, `${label}: the sittings`);
+      assert.deepStrictEqual(kept.model.plan, fresh.model.plan, `${label}: the plan`);
+      assert.deepStrictEqual(kept.planned, fresh.planned, `${label}: the blocks`);
+      assert.deepStrictEqual(kept.reading.map(({ blocks }) => blocks), fresh.reading.map(({ blocks }) => blocks),
+        `${label}: the reading`);
+    }
+    const last = deriveAt(rows, watermark, activityPlanMemo());
+    assert.ok(last.cuts.gaps.size >= 2 && last.cuts.watermarkId !== null, "the arrivals cut the rows and drew the live line");
+  });
+
   it("starts over when an earlier page lands above, and still makes what a fresh derivation makes", () => {
     const all = conversation(900);
     const memo = activityPlanMemo();
