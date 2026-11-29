@@ -7,7 +7,7 @@
 //   hold / release    the client's page and outline reads wait until `release`
 //   probe()           a feed of the SAME code over the same demo, told what the window shows, so `held()` can be read
 //                     (the view's own feed is private to it)
-//   scrollThrough()   the reader goes from the foot to the first turn, one window at a time
+//   scrollThrough()   the reader goes from the foot to the first turn, one window at a time, or says it stalled
 //   jumpToFirst()     a jump to the chain's first turn, in frames
 //
 // Every open the view makes is counted as it happens, so the most the view held open at once is read, not guessed.
@@ -154,18 +154,30 @@ window.bench = {
     probeFeed.setChain(demo.chain);
     return true;
   },
-  /** The reader goes from the foot to the first turn, a window at a time; every turn passes through the window. */
-  async scrollThrough({ limitMs }) {
+  /** The reader goes from the foot to the first turn, a window at a time; every turn passes through the window. The
+   * scroll has stalled when `stallSteps` steps in a row bring it no nearer the top than it has been: a bound counted
+   * in the reader's own steps, so a machine that draws its frames slowly takes no fewer of them. */
+  async scrollThrough({ stallSteps }) {
     const el = scroller();
     const started = performance.now();
     const most = { elements: 0, bodies: 0, replyBytes: 0, rows: 0, open: 0 };
     let steps = 0;
     let last = null;
+    let nearest = el.scrollTop;
+    let still = 0;
+    let longest = 0;
     while (el.scrollTop > 0) {
-      if (performance.now() - started > limitMs) return { timedOut: true, steps, most, scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
+      if (still >= stallSteps) return { stalled: true, steps, still: longest, most, scrollTop: el.scrollTop, scrollHeight: el.scrollHeight };
       el.scrollTop = Math.max(0, el.scrollTop - (el.clientHeight - 40));
       await frames(2);
       steps += 1;
+      if (el.scrollTop < nearest) {
+        nearest = el.scrollTop;
+        still = 0;
+      } else {
+        still += 1;
+        longest = Math.max(longest, still);
+      }
       const view = shown();
       if (view !== null) {
         probeFeed?.setViewport(view);
@@ -180,7 +192,7 @@ window.bench = {
       if (steps % 40 === 0) await pause(0);
     }
     await frames(10);
-    return { timedOut: false, steps, most, last, ms: performance.now() - started, scrollHeight: el.scrollHeight };
+    return { stalled: false, steps, still: longest, most, last, ms: performance.now() - started, scrollHeight: el.scrollHeight };
   },
   /** A jump to the chain's first turn: the frames until it answers, and where its row stands. */
   async jumpToFirst() {

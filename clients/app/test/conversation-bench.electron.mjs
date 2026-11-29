@@ -41,6 +41,8 @@ const ARRIVALS = 20;
 const ELEMENTS = 1500;
 const HELD_BODIES = 400;
 const HELD_REPLY_BYTES = 8 * 1024 * 1024;
+// The scroll through every turn fails when this many steps in a row bring it no nearer the top.
+const STALL_STEPS = 60;
 let win, server, failed = false;
 const errors = [];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -146,12 +148,14 @@ async function run() {
     // 3. A scroll through every turn: what is held, and what is open.
     await mount(LONG);
     await check(() => window.bench.probe());
-    const scroll = await check((limitMs) => window.bench.scrollThrough({ limitMs }), 300000);
-    assert.equal(scroll.timedOut, false, `the scroll through ${LONG} turns timed out after ${scroll.steps} steps: ${JSON.stringify(scroll)}`);
+    const scroll = await check((stallSteps) => window.bench.scrollThrough({ stallSteps }), STALL_STEPS);
+    assert.equal(scroll.stalled, false, `the scroll through ${LONG} turns stalled after ${scroll.steps} steps ` +
+      `(${STALL_STEPS} in a row came no nearer the top): ${JSON.stringify(scroll)}`);
     const leases = await check(() => ({ ...window.bench.leases }));
     console.log(`bench: scrolled through ${LONG} turns in ${scroll.steps} windows (${Math.round(scroll.ms / 1000)} s, ${scroll.scrollHeight} px): ` +
       `at most ${scroll.most.elements} elements, ${scroll.most.rows} rows, ${scroll.most.bodies} held bodies ` +
-      `(${(scroll.most.replyBytes / 1024).toFixed(0)} KiB of reply text), ${leases.most} sessions open by the view`);
+      `(${(scroll.most.replyBytes / 1024).toFixed(0)} KiB of reply text), ${leases.most} sessions open by the view; ` +
+      `at most ${scroll.still} steps in a row no nearer the top`);
     budget(scroll.most.elements <= ELEMENTS, `${scroll.most.elements} elements at a step of the scroll (at most ${ELEMENTS})`);
     budget(scroll.most.bodies <= HELD_BODIES, `${scroll.most.bodies} held bodies (at most ${HELD_BODIES})`);
     budget(scroll.most.replyBytes <= HELD_REPLY_BYTES, `${scroll.most.replyBytes} bytes of reply text held`);
