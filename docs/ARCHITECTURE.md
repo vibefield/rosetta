@@ -4852,7 +4852,7 @@ staged ledger, recovery) is today's function of that projection, so deleting the
 the store whole (`crates/rosettad/src/stores/paths.rs`). A folder being removed is first renamed
 `.deleting-N-<ms>`. A format-1 record is one store, `_home`, at today's paths: nothing moves.
 
-`rosettad serve` is two halves (`serve::serve` and `serve::engine::run`). The daemon's half reads
+`rosettad serve` is two halves (`serve::serve` and `stores::engine::run`). The daemon's half reads
 the flags and the record, admits the access policy and the export root, makes the one
 subscription hub, and owns the transport: the async runtime, the listener, the ctrl-c handler,
 the router, the announcement file and the ready line. A store's half, one engine, owns everything
