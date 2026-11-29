@@ -623,6 +623,31 @@ const ReadingSittingView = memo(function ReadingSittingView({ entry, showPills, 
   readonly actions: ReadingActions;
 }) {
   const { sitting, blocks } = entry;
+  // A block drawn from the same view, scope and actions, with no worker placed
+  // before it, is handed the element it was drawn as before: React passes over
+  // it unread, so a sitting drawn again for one arriving row makes the
+  // elements of the blocks that row changed and not of every block in it
+  // (2026-11-29, the reader's arrival cost).
+  const [drawn] = useState(() => new WeakMap<ReadingBlock, {
+    readonly view: ReadingView;
+    readonly scope: ReadingScope | null;
+    readonly actions: ReadingActions;
+    readonly element: ReactNode;
+  }>());
+  const drawBlock = (block: ReadingBlock): ReactNode => {
+    const placed = floating?.get(block.key);
+    if (placed !== undefined) {
+      return <Fragment key={block.key}>
+        {placed.map((child) => drawChild(scope ?? EMPTY_SCOPE, actions, child, false))}
+        {readingBlock(block, view, scope, actions)}
+      </Fragment>;
+    }
+    const held = drawn.get(block);
+    if (held !== undefined && held.view === view && held.scope === scope && held.actions === actions) return held.element;
+    const element = <Fragment key={block.key}>{readingBlock(block, view, scope, actions)}</Fragment>;
+    drawn.set(block, { view, scope, actions, element });
+    return element;
+  };
   return (
     <Sitting sitting={sitting}>
       {showPills && (
@@ -631,10 +656,7 @@ const ReadingSittingView = memo(function ReadingSittingView({ entry, showPills, 
           onPress={(event) => actions.onPillPress(event.currentTarget, sitting.dayKey)}
         />
       )}
-      {blocks.map(block => <Fragment key={block.key}>
-        {floating?.get(block.key)?.map((child) => drawChild(scope ?? EMPTY_SCOPE, actions, child, false))}
-        {readingBlock(block, view, scope, actions)}
-      </Fragment>)}
+      {blocks.map(drawBlock)}
     </Sitting>
   );
 });
