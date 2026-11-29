@@ -5085,9 +5085,18 @@ a copy taken before the first start of the record of stores.
 ### Notes for this release
 
 - `ingest_cursor_session` (an index over the cursors by session, below under the exact
-  watermark) was added to the base DDL with no `SCHEMA_VERSION` change: a projection of an earlier
-  build gains it at its next writer open, and a projection opened by both builds carries the index
-  either way. No round trip from 0.1.11 to 0.1.12 and back has been run.
+  watermark) was added to the base DDL with no `SCHEMA_VERSION` change, and 0.1.12 keeps schema 30
+  for it: a bump fails every installed projection closed until a rebuild, which an index that is
+  only added does not need. A projection of an earlier build gains it at its next writer open
+  (every writer's open runs the base DDL), a build without it reads a projection that holds it, and
+  a projection opened by both builds carries the index either way. No round trip from 0.1.11 to
+  0.1.12 and back has been run.
+- A runtime ledger's `.meta-head` keeps, after its first line, the keys of its last metadata
+  snapshot's parts. An older daemon reads such a head as a different one and journals its snapshot
+  once more.
+- The first warm start on 0.1.12 over a format 1 record reads every Claude Code and Codex source
+  again, once (their normalizers moved): a line appended to a long session meanwhile is readable
+  when that session's re-read ends (above, under the turn-end notice).
 - A reader of a WAL database rewrites its `-shm`, the daemon's own read-only opens included: a
   digest of an agent's folder taken to show that rosetta wrote nothing leaves `-shm` files out.
   The daemon never takes a `-shm` change as a hint.
@@ -5128,8 +5137,15 @@ turn records several ends, the last one stands.
   server's name as `provider` (`NativeToolRef`). Claude Code's `mcp__<server>__<tool>` is the first
   adapter to fill them. The turn read counts a run's MCP calls by server from those two fields.
 
-Claude Code's normalizer is at 40 and Codex's at 23: the first start of a 0.1.12 daemon reads every
-Claude Code source and every Codex rollout again, once.
+Claude Code's normalizer is at 40 and Codex's at 23, so 0.1.12 reads every Claude Code source and
+every Codex rollout again, once. Over a record of stores that happens inside the split's per-store
+rebuild, which writes the cursors at the new versions, so the warm start after it reads nothing
+again. Over a format 1 record it is a background re-read at the first warm start on 0.1.12. Each
+source's re-read is a replacement generation: its earlier content stays readable until the whole
+source has been read again and swapped in, so a line appended to that source meanwhile is readable
+when that source's re-read ends (measured 2026-11-29: a small session's line in 0.5 to 0.9 s, a
+5,000-turn session's in 2.8 to 3.8 s). Reading a known source's growth before its re-read is not in
+this release.
 
 ### The read by turns, in the store
 
