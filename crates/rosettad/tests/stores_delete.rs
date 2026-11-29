@@ -4,8 +4,8 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -499,13 +499,132 @@ fn append_big_picture(path: &std::path::Path) {
     std::fs::write(path, lines).unwrap();
 }
 
+/// How long a reader's connection is silent, the daemon stopped, before the
+/// reader has read all the daemon had written: several times the longest
+/// the kernel holds a written byte back on a loopback connection.
+#[cfg(unix)]
+const SILENCE: Duration = Duration::from_secs(1);
+
+/// Eight readers asking for `path`, a fresh rendition of a picture of store
+/// beta, across the delete of beta (the record is left naming `alpha`
+/// alone): the bytes of answers 200 the daemon sent after the delete had
+/// answered.
+///
+/// A reader cannot tell when a byte it reads was sent, only that it was sent
+/// before it was read: what the daemon wrote before the delete answered
+/// waits in the kernel until the reader's thread runs, so no reader's clock
+/// says which came first. Instead the daemon is stopped as soon as the
+/// delete's answer is in hand, and every reader reads on until its
+/// connection has been silent for [`SILENCE`]: all the daemon had written by
+/// then. The daemon then runs again, and whatever a reader gets of a 200 from
+/// there on was sent after the delete had answered, the whole of an answer to
+/// a request made after it among that.
+#[cfg(unix)]
+fn late_bytes_across_the_delete(
+    home: &Home,
+    daemon: &support::stores::Daemon,
+    alpha: serde_json::Value,
+    path: &str,
+) -> usize {
+    use std::io::{ErrorKind, Read, Write};
+    let address = daemon.origin.strip_prefix("http://").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let silent = Arc::new(AtomicUsize::new(0));
+    let late = Arc::new(AtomicUsize::new(0));
+    let readers: Vec<_> = (0..8)
+        .map(|_| {
+            let (stop, stopped, silent, late) =
+                (stop.clone(), stopped.clone(), silent.clone(), late.clone());
+            let (address, path) = (address.to_string(), path.to_string());
+            std::thread::spawn(move || {
+                // Whether this reader has read all the stopped daemon wrote.
+                let mut drained = false;
+                let mut chunk = vec![0; 64 * 1024];
+                while !stop.load(Ordering::SeqCst) {
+                    let Ok(mut stream) = std::net::TcpStream::connect(&address) else {
+                        continue;
+                    };
+                    stream.set_read_timeout(Some(SILENCE)).unwrap();
+                    let asked = write!(
+                        stream,
+                        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+                    );
+                    if asked.is_err() {
+                        continue;
+                    }
+                    // `HTTP/1.1 200`, and the bytes of this answer read once
+                    // the daemon ran again.
+                    let mut head = Vec::new();
+                    let mut after = 0;
+                    loop {
+                        let was_stopped = stopped.load(Ordering::SeqCst);
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(read) => {
+                                let more = read.min(12 - head.len());
+                                head.extend_from_slice(&chunk[..more]);
+                                if drained {
+                                    after += read;
+                                }
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                ) =>
+                            {
+                                if was_stopped && !drained {
+                                    drained = true;
+                                    silent.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if stop.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if head.len() == 12 && head.ends_with(b"200") {
+                        late.fetch_add(after, Ordering::SeqCst);
+                    }
+                }
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(1500));
+    home.write_record(json!([alpha]));
+    let (status, answer) = daemon.post("/api/stores/beta/delete", &json!({}));
+    daemon.signal("STOP");
+    stopped.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + support::stores::CEILING;
+    while silent.load(Ordering::SeqCst) < readers.len() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let drained = silent.load(Ordering::SeqCst);
+    daemon.signal("CONT");
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        drained,
+        readers.len(),
+        "a reader never read all the stopped daemon had written"
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    stop.store(true, Ordering::SeqCst);
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    late.load(Ordering::SeqCst)
+}
+
 /// Renditions of a store's picture still being made when the store is
 /// deleted never bring its folder back: after the delete only the other
-/// store's folder is there, the deleted store is listed no more, and no
-/// rendition is answered 200 once the delete has answered (the store's image
-/// cache takes no more work and the renditions under way end before its
-/// folder goes). Three rounds, eight readers asking for a fresh rendition
-/// across each delete.
+/// store's folder is there, the deleted store is listed no more, and nothing
+/// of a rendition answered 200 is sent once the delete has answered (the
+/// store's image cache takes no more work, and the renditions under way end,
+/// their answers written, before its folder goes). Three rounds, eight
+/// readers asking for a fresh rendition across each delete.
+#[cfg(unix)]
 #[test]
 fn a_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
     for round in 0..3 {
@@ -536,40 +655,7 @@ fn a_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
         let path = format!("/api/assets/{picture}?image=full&retry=1");
         assert_eq!(status_of(&daemon.origin, &path), 200);
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let deleted_at = Arc::new(Mutex::new(None::<Instant>));
-        let late = Arc::new(AtomicUsize::new(0));
-        let readers: Vec<_> = (0..8)
-            .map(|_| {
-                let (stop, origin, path) = (stop.clone(), daemon.origin.clone(), path.clone());
-                let (deleted_at, late) = (deleted_at.clone(), late.clone());
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::SeqCst) {
-                        let code = status_of(&origin, &path);
-                        let answered = Instant::now();
-                        // Answered after the delete had answered, by more
-                        // than the scheduling of the two threads.
-                        let after = deleted_at
-                            .lock()
-                            .unwrap()
-                            .is_some_and(|at| answered > at + Duration::from_millis(5));
-                        if code == 200 && after {
-                            late.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                })
-            })
-            .collect();
-        std::thread::sleep(Duration::from_millis(1500));
-        home.write_record(json!([alpha]));
-        let (status, answer) = daemon.post("/api/stores/beta/delete", &json!({}));
-        *deleted_at.lock().unwrap() = Some(Instant::now());
-        assert_eq!(status, 200, "{answer}");
-        std::thread::sleep(Duration::from_millis(1500));
-        stop.store(true, Ordering::SeqCst);
-        for reader in readers {
-            let _ = reader.join();
-        }
+        let late = late_bytes_across_the_delete(&home, &daemon, alpha, &path);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(
             folders(&home),
@@ -580,9 +666,8 @@ fn a_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
         let stores = daemon.get("/api/stores");
         assert_eq!(names(&stores), ["alpha"], "round {round}: {stores}");
         assert_eq!(
-            late.load(Ordering::SeqCst),
-            0,
-            "round {round}: a rendition answered 200 after the delete had answered"
+            late, 0,
+            "round {round}: bytes of a rendition answered 200 were sent after the delete had answered"
         );
         drop(daemon);
     }
@@ -647,7 +732,9 @@ fn append_read(path: &std::path::Path, picture: &std::path::Path) {
 /// Renditions of a file a session's tool read (`/read/{n}?image=`), still
 /// being made when the session's store is deleted, bring nothing of the store
 /// back: its folder stays gone and unlisted, with no rendition of the picture
-/// in it, and no rendition is answered 200 once the delete has answered.
+/// in it, and nothing of a rendition answered 200 is sent once the delete has
+/// answered.
+#[cfg(unix)]
 #[test]
 fn a_live_file_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
     for round in 0..3 {
@@ -690,40 +777,7 @@ fn a_live_file_rendition_being_made_when_its_store_is_deleted_brings_nothing_bac
         let path = format!("/api/sessions/{sid}/timeline/{tid}/read/0?image=full&retry=1");
         assert_eq!(status_of(&daemon.origin, &path), 200, "{path}");
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let deleted_at = Arc::new(Mutex::new(None::<Instant>));
-        let late = Arc::new(AtomicUsize::new(0));
-        let readers: Vec<_> = (0..8)
-            .map(|_| {
-                let (stop, origin, path) = (stop.clone(), daemon.origin.clone(), path.clone());
-                let (deleted_at, late) = (deleted_at.clone(), late.clone());
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::SeqCst) {
-                        let code = status_of(&origin, &path);
-                        let answered = Instant::now();
-                        // Answered after the delete had answered, by more
-                        // than the scheduling of the two threads.
-                        let after = deleted_at
-                            .lock()
-                            .unwrap()
-                            .is_some_and(|at| answered > at + Duration::from_millis(5));
-                        if code == 200 && after {
-                            late.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                })
-            })
-            .collect();
-        std::thread::sleep(Duration::from_millis(1500));
-        home.write_record(json!([alpha]));
-        let (status, answer) = daemon.post("/api/stores/beta/delete", &json!({}));
-        *deleted_at.lock().unwrap() = Some(Instant::now());
-        assert_eq!(status, 200, "{answer}");
-        std::thread::sleep(Duration::from_millis(1500));
-        stop.store(true, Ordering::SeqCst);
-        for reader in readers {
-            let _ = reader.join();
-        }
+        let late = late_bytes_across_the_delete(&home, &daemon, alpha, &path);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(
             folders(&home),
@@ -734,9 +788,8 @@ fn a_live_file_rendition_being_made_when_its_store_is_deleted_brings_nothing_bac
         let stores = daemon.get("/api/stores");
         assert_eq!(names(&stores), ["alpha"], "round {round}: {stores}");
         assert_eq!(
-            late.load(Ordering::SeqCst),
-            0,
-            "round {round}: a rendition answered 200 after the delete had answered"
+            late, 0,
+            "round {round}: bytes of a rendition answered 200 were sent after the delete had answered"
         );
         drop(daemon);
     }

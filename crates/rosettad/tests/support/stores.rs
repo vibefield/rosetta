@@ -221,6 +221,19 @@ impl Daemon {
         request(&self.origin, "POST", path, Some(body))
     }
 
+    /// Stop the daemon where it stands (`STOP`), or let it run again
+    /// (`CONT`). A stopped daemon writes nothing more, and what it had
+    /// written still reaches its readers.
+    #[cfg(unix)]
+    pub fn signal(&self, name: &str) {
+        let sent = Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .unwrap();
+        assert!(sent.success(), "kill -{name}: {sent}");
+    }
+
     /// What the daemon has written to stderr so far.
     pub fn stderr(&self) -> String {
         std::fs::read_to_string(&self.stderr).unwrap_or_default()
