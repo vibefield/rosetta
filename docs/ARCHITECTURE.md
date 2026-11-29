@@ -5018,8 +5018,10 @@ projection (`<db>.restart.json`) is finished, and the split is decided on what i
 per runtime ledger reads the session facts from the metadata batches, gives every top-level
 session to the first store whose sources and filters take it (a child follows its root), and
 copies each raw record, document and generation seal into that store's ledger, with each metadata
-batch filtered to what the store holds. Before it copies, the split measures the stores' volume:
-one with less room than the old set's size copies nothing that start. Each store's projection is
+batch filtered to what the store holds. Before it copies, the split measures the stores' volume
+(on macOS; on another host the figure is not read and the copy is not measured): a volume with less
+room than the old set's size copies nothing that start, each store it would build fails alone with
+one line naming the bytes needed and free, and `_legacy` stays served. Each store's projection is
 then rebuilt from its own ledger, with its cursors given their files' tails (above), so the warm
 start that follows reads no source again. Stores join as they finish, and each takes precedence
 over `_legacy` for what it holds.
