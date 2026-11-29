@@ -1,7 +1,7 @@
 // The conversation view's bench, in a real window (conversation-bench.fixture.jsx), over the room's synthetic
-// conversation: one session of 5,000 turns, as a reader's chain can be. Hidden window, 960 × 940; no input
-// event is sent (the reader's scrolling is the scroller's own `scrollTop`). It prints every figure and holds
-// the view to these budgets:
+// conversation: one session of 5,000 turns, as a reader's chain can be. Hidden window (shown on Linux CI's virtual
+// display), 960 × 940; no input event is sent (the reader's scrolling is the scroller's own `scrollTop`). It prints
+// every figure and holds the view to these budgets:
 //
 //   elements        the view mounts no more than 1,500 elements under `.tr-conv`, at the foot and at every step of a
 //                   scroll through the whole chain (and never the 2,741 a 200-row transcript mounted)
@@ -26,6 +26,10 @@ import { app, BrowserWindow } from "electron";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const temporary = mkdtempSync(path.join(os.tmpdir(), "rosetta-conversation-bench-"));
+// On Linux CI the window is shown on the virtual display, software-rendered, as the room host's check does: a
+// hidden window there runs its animation frames about once a second, and this check steps by frames.
+const headlessCi = process.platform === "linux" && Boolean(process.env.CI);
+if (headlessCi) app.disableHardwareAcceleration();
 app.setPath("userData", path.join(temporary, "user-data"));
 app.on("window-all-closed", () => {});
 const pulse = setInterval(() => {}, 50);
@@ -111,7 +115,7 @@ async function run() {
     server = await createServer({ configFile: path.join(root, "vite.config.ts"), root, logLevel: "error",
       server: { host: "127.0.0.1", port: 0, strictPort: false, open: false, hmr: false, watch: null } });
     await server.listen();
-    win = new BrowserWindow({ width: 960, height: 940, show: false,
+    win = new BrowserWindow({ width: 960, height: 940, show: headlessCi,
       webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false } });
     win.webContents.on("console-message", (event) => { if (event.level === "error") errors.push(event.message); });
     await win.loadURL(`http://127.0.0.1:${server.httpServer.address().port}/test/conversation-bench.html`);

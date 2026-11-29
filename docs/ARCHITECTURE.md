@@ -5295,7 +5295,8 @@ conversation.
   `RosettaClient` port with both sheets. Host tokens read: `--tr-conv-pad`, `--tr-conv-gap`,
   `--tr-conv-column`, `--tr-conv-quiet` and the turn sheet's `--tr-conv-*`, each with a default.
 - **Its bench** (`clients/app/test/conversation-bench.electron.mjs`, `npm run test:conversation-bench`;
-  a hidden window, 960 × 940, no input event) holds: at most 1,500 elements under `.tr-conv` at the
+  a hidden window, 960 × 940, shown on Linux CI's virtual display; no input event) holds: at most
+  1,500 elements under `.tr-conv` at the
   foot and through a scroll of all 5,000 turns (208 at the foot, at most 413 over the scroll); one
   arriving turn renders at most 2 turn components in its commit; older bodies landing above the first
   row move it at most 1 px (−0.06 px); a scroll through every turn holds at most 400 bodies, 8 MiB of

@@ -16,7 +16,8 @@
 //   6. Every state draws its slot: reading, unavailable (unsupported, refused with the port's words), catching up
 //      (the chain's last session is not held), empty. Every open the view made is closed when it unmounts.
 //
-// Hidden window; no input event is sent: the reader's scrolling is the scroller's own `scrollTop`.
+// Hidden window (shown on Linux CI's virtual display); no input event is sent: the reader's scrolling is the
+// scroller's own `scrollTop`.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import os from "node:os";
@@ -26,6 +27,10 @@ import { app, BrowserWindow } from "electron";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const temporary = mkdtempSync(path.join(os.tmpdir(), "rosetta-conversation-window-"));
+// On Linux CI the window is shown on the virtual display, software-rendered, as the room host's check does: a
+// hidden window there runs its animation frames about once a second, and this check steps by frames.
+const headlessCi = process.platform === "linux" && Boolean(process.env.CI);
+if (headlessCi) app.disableHardwareAcceleration();
 app.setPath("userData", path.join(temporary, "user-data"));
 app.on("window-all-closed", () => {});
 const pulse = setInterval(() => {}, 50);
@@ -89,7 +94,7 @@ async function run() {
     server = await createServer({ configFile: path.join(root, "vite.config.ts"), root, logLevel: "error",
       server: { host: "127.0.0.1", port: 0, strictPort: false, open: false, hmr: false, watch: null } });
     await server.listen();
-    win = new BrowserWindow({ width: 900, height: 900, show: false,
+    win = new BrowserWindow({ width: 900, height: 900, show: headlessCi,
       webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false } });
     win.webContents.on("console-message", (event) => { if (event.level === "error") errors.push(event.message); });
     await win.loadURL(`http://127.0.0.1:${server.httpServer.address().port}/test/conversation-window.html`);
