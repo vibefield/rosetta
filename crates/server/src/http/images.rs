@@ -361,22 +361,30 @@ impl ImageCache {
             };
             let _disk = self.disk.lock().unwrap_or_else(|p| p.into_inner());
             // Within the store's own folder, which this never makes again: a
-            // rendition still being made when its store is deleted fails here.
+            // rendition still being made when its store's folder goes fails
+            // here, and answers as any other that outlived its cache does.
+            let failed = |failure: Failure| {
+                if self.is_closed() {
+                    deleted()
+                } else {
+                    failure
+                }
+            };
             renditions::write_cache_within(
                 &self.base,
                 &directory.join("full.webp"),
                 &prepared.asset.bytes,
             )
-            .map_err(io_error)?;
+            .map_err(|error| failed(io_error(error)))?;
             for member in &prepared.asset.image_variants {
                 renditions::write_cache_within(
                     &self.base,
                     &directory.join(format!("{}.webp", member.variant.name())),
                     &member.bytes,
                 )
-                .map_err(io_error)?;
+                .map_err(|error| failed(io_error(error)))?;
             }
-            self.prune_live(&directory)?;
+            self.prune_live(&directory).map_err(failed)?;
             selected(&prepared, variant)
         };
         let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());

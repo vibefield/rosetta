@@ -130,6 +130,23 @@ fn a_rendition_that_outlives_the_close_answers_not_found() {
     assert_eq!(status(made.join().unwrap()), StatusCode::NOT_FOUND);
 }
 
+/// A rendition of a file a tool read, still being made when the close has
+/// waited its time and the store's folder has gone, answers 404 as well: its
+/// cache write fails there, and that is no fault of the daemon's.
+#[test]
+fn a_live_file_rendition_that_ends_after_its_folder_went_answers_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, _, read) = store(dir.path());
+    let lock = cache.lock(&read);
+    let held = lock.lock().unwrap();
+    let made = under_way(&cache, &read);
+    assert!(!cache.close(Duration::from_millis(50)));
+    let stores = dir.path().join("stores");
+    fs::rename(stores.join("alpha"), stores.join(".deleting-alpha-1")).unwrap();
+    drop(held);
+    assert_eq!(status(made.join().unwrap()), StatusCode::NOT_FOUND);
+}
+
 /// A rendition that ends while the close waits answers 404 too, and the
 /// close ends with it.
 #[test]
