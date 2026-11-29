@@ -17,8 +17,8 @@ let win, server, failed = false;
 const errors = [];
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const check = (fn, ...args) => win.webContents.executeJavaScript(`(${fn.toString()})(...${JSON.stringify(args)})`);
-async function until(fn, message) {
-  for (let i = 0; i < 160; i++) { if (await check(fn)) return; await pause(25); }
+async function until(fn, message, ...args) {
+  for (let i = 0; i < 160; i++) { if (await check(fn, ...args)) return; await pause(25); }
   throw new Error(message);
 }
 const fitted = () => [...document.querySelectorAll('.tr-message__viewport')].every(view =>
@@ -110,9 +110,10 @@ async function run() {
       return document.querySelector('.tr-activity').getBoundingClientRect().top;
     });
     // A closed group mounts none of its rows: the page is seen joining it by its line.
+    // The line before is the test's own value, so the page is handed it to compare.
     const lineBefore = await check(() => document.querySelector('.tr-activity__head').getAttribute('aria-label'));
     await check(() => window.activityFixture.prepend());
-    await until(() => document.querySelector('.tr-activity__head').getAttribute('aria-label') !== lineBefore, 'second page should join the closed group');
+    await until(before => document.querySelector('.tr-activity__head').getAttribute('aria-label') !== before, 'second page should join the closed group', lineBefore);
     assert.match(await check(() => document.querySelector('.tr-activity__head').getAttribute('aria-label')), /\b4 peer messages\b/);
     assert.equal(await check(() => document.querySelector('.tr-activity__head').getAttribute('aria-expanded')), 'false');
     assert.equal(await check(() => Boolean(document.querySelector('[data-timeline-id="older-peer"]'))), false, 'a closed group mounts none of its rows');
