@@ -259,11 +259,20 @@ button.tr-anchor { border: 0; background: none; font-weight: 400; }
   z-index: 4; opacity: 0; transition: opacity 160ms ease;
 }
 .tr-seg:hover > .tr-acts, .tr-seg:focus-within > .tr-acts { opacity: 1; }
+/* The act is sticky only while it is drawn (2026-11-29, the reader's arrival
+   cost): the browser holds every sticky box to its scroller after each layout,
+   and a long document's hidden acts, one a reply, made one arriving row pay for
+   all of them. Hidden, it is invisible wherever it sits; on leaving it stays
+   pinned until its fade has run. */
 .tr-acts button {
-  position: sticky; top: 12px; flex: none; white-space: nowrap;
+  position: static; top: 12px; flex: none; white-space: nowrap;
   height: 24px; padding: 0 9px; border: 1px solid var(--vf-hairline); border-radius: 999px;
   background: var(--vf-chrome-solid); color: var(--vf-text-secondary); font-size: 10.5px;
-  cursor: pointer; transition: transform 140ms ease, background-color 160ms ease;
+  cursor: pointer; transition: transform 140ms ease, background-color 160ms ease, position 0s linear 160ms;
+  transition-behavior: allow-discrete;
+}
+.tr-seg:hover > .tr-acts button, .tr-seg:focus-within > .tr-acts button {
+  position: sticky; transition: transform 140ms ease, background-color 160ms ease, position 0s;
 }
 .tr-acts button:hover { background: var(--vf-fill); color: var(--vf-text-primary); }
 .tr-acts button:active { transform: scale(0.94); }
