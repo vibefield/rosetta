@@ -781,6 +781,42 @@ fn a_named_session_no_file_carries_is_absent_and_the_reload_answers_at_once() {
     assert!(status.success(), "{status:?}");
 }
 
+/// The other half of the case above: a store that starts again under the new
+/// record (here its source's label changed, so its engine cannot take the
+/// selection in while it runs) has no engine to say what it found when the
+/// reload answers, so a newly named id that no file carries is answered
+/// `pending`, never `absent`. The session it does carry is listed once the
+/// store has read under the new record.
+#[test]
+fn a_named_session_no_file_carries_is_pending_when_its_store_starts_again() {
+    const NO_FILE: &str = "00000000-0000-4000-8000-00000000dead";
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    home.write_record(json!([{ "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] }]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live", |stores| {
+        live(stores, &["alpha"])
+    });
+    let mut relabelled = taking(&root, &[BASIC_SESSION, TOOL_SESSION, NO_FILE]);
+    relabelled["label"] = json!("work");
+    home.write_record(json!([{ "name": "alpha", "sources": [relabelled] }]));
+    let (status, answer) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(change(&answer, "alpha"), "updated", "{answer}");
+    let no_file = answer["selected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["native_session_id"] == NO_FILE)
+        .unwrap_or_else(|| panic!("{NO_FILE} not answered: {answer}"));
+    assert_eq!(no_file["state"], "pending", "{answer}");
+    daemon.wait_for("/api/sessions", "both listed", |listed| {
+        natives(listed) == sorted(vec![BASIC_SESSION, TOOL_SESSION])
+    });
+    let status = daemon.interrupt();
+    assert!(status.success(), "{status:?}");
+}
+
 /// A reload that narrows a store and one that widens it back to what it
 /// already holds read nothing new: the store's ledger keeps its byte count
 /// across both, and across the start after them. Red: each reselect's
