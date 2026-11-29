@@ -4935,9 +4935,14 @@ statistics are per index, so the order across stores is approximate.
 phase, `canonical_ready`, `metadata_ready_at`); runtime and backfill rows carry `store` and are
 keyed by (store, runtime id); the top-level phase is live only when every named store is, else the
 first store's that is not; `metadata_ready_at` is the latest, `null` until every named store has
-one; storage is summed when every store has measured; memory is the process's own. A retired or
-deleting store is listed and holds nothing back. A daemon of one store answers exactly as before,
-with no `daemon.stores` and no `store` on any row, so a reader takes their absence for one store.
+one; the top-level `canonical_ready` is true only when every named store's is, and a store's is
+false while a reload that added or widened one of its sources waits for that source's first
+inventory (as `GET /api/stores` says); storage is summed when every store has measured; memory is
+the process's own. A retired or deleting store is listed and holds nothing back. A daemon of one
+store answers as before, with no `daemon.stores` and no `store` on any row, so a reader takes their
+absence for one store; a daemon of stores that serves one store still follows its row's
+`canonical_ready` after a widening reload (`crates/server/src/http.rs`), and format 1's `_home`
+never owes one.
 `HubStatus.meta_events` counts diffs made, a store's warm among them, not diffs delivered.
 
 The four store routes need the bearer (no grant opens them): `GET /api/stores` lists the store
