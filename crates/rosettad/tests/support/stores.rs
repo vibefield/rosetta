@@ -372,6 +372,35 @@ pub fn request(
     (status, json)
 }
 
+/// `POST path` with the body `{}`, its head and its body written apart, the
+/// body `gap` after the head, as a client whose request crosses in two
+/// writes sends it. The status, or the error reading the answer met: a
+/// server that closes the connection with the body still unread resets it,
+/// and on macOS the reset takes the answer with it.
+pub fn post_with_late_body(origin: &str, path: &str, gap: Duration) -> std::io::Result<u16> {
+    let address = origin.strip_prefix("http://").unwrap();
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(CEILING))?;
+    stream.write_all(
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+             Content-Length: 2\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )?;
+    std::thread::sleep(gap);
+    // A server that has already answered and closed may refuse the body;
+    // what counts is whether its answer can be read.
+    let _ = stream.write_all(b"{}");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    Ok(String::from_utf8_lossy(&response)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("POST {path}: no status")))
+}
+
 /// The session ids a projection holds, sorted.
 pub fn projection_sessions(db: &Path) -> Vec<String> {
     let conn =

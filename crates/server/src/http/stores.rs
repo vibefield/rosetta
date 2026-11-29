@@ -14,6 +14,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::Json;
@@ -218,10 +219,15 @@ pub(super) struct ReloadQuery {
     wait_ms: Option<u64>,
 }
 
-/// `POST /api/enrollment/reload`.
+/// `POST /api/enrollment/reload`. The route takes nothing from the request's
+/// body, yet reads it whole (`_body`) before it starts: unread, a body that
+/// crosses after the head is still in the socket when the answer closes the
+/// connection, the connection is then reset instead of closed, and a client
+/// can lose the answer to the reset (macOS does).
 pub(super) async fn reload(
     State(state): State<AppState>,
     Query(query): Query<ReloadQuery>,
+    _body: Bytes,
 ) -> Result<Json<ReloadResponse>, Failure> {
     let wait = query.wait_ms.unwrap_or(DEFAULT_RELOAD_WAIT_MS);
     if wait > MAX_RELOAD_WAIT_MS {
@@ -241,10 +247,12 @@ pub(super) async fn reload(
     .map(Json)
 }
 
-/// `POST /api/stores/{name}/delete`.
+/// `POST /api/stores/{name}/delete`. Its body is read whole and unused, as
+/// the reload's is.
 pub(super) async fn delete(
     State(state): State<AppState>,
     UrlPath(name): UrlPath<String>,
+    _body: Bytes,
 ) -> Result<Json<DeleteStoreResponse>, Failure> {
     let Some(daemon) = state.control.clone() else {
         return Err(if name == HOME_STORE {

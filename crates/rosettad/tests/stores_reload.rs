@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use support::stores::{
-    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, projection_native_sessions,
-    request, status_of, store_members, succeeded, transcript,
+    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, post_with_late_body,
+    projection_native_sessions, request, status_of, store_members, succeeded, transcript,
 };
 
 const RELOAD: &str = "/api/enrollment/reload?wait_ms=2000";
@@ -287,6 +287,44 @@ fn a_session_that_moves_is_copied_then_purged_and_every_read_answers_throughout(
         projection_native_sessions(&home.store("alpha").join("store.db")),
         [BASIC_SESSION]
     );
+    drop(daemon);
+}
+
+/// A reload answers its client however its request crosses: a body that
+/// comes after the request's head (the route takes nothing from it) is read
+/// before the answer, so the daemon never closes the connection with part of
+/// the request unread, which resets it and can lose the answer. Each round
+/// moves a session, there and back, the body a moment behind the head.
+#[test]
+fn a_reload_whose_body_comes_after_its_head_is_answered_not_reset() {
+    let home = Home::new();
+    let root = home.root("both", &["basic-chat", "tool-use"]);
+    let record = |alpha: &[&str], beta: &[&str]| {
+        json!([
+            { "name": "alpha", "sources": [taking(&root, alpha)] },
+            { "name": "beta", "sources": [taking(&root, beta)] },
+        ])
+    };
+    home.write_record(record(&[BASIC_SESSION, TOOL_SESSION], &[]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "both live", |stores| {
+        live(stores, &["alpha", "beta"])
+    });
+    for round in 0..4 {
+        let (alpha, beta) = if round % 2 == 0 {
+            (&[BASIC_SESSION][..], &[TOOL_SESSION][..])
+        } else {
+            (&[BASIC_SESSION, TOOL_SESSION][..], &[][..])
+        };
+        home.write_record(record(alpha, beta));
+        let answered = post_with_late_body(&daemon.origin, RELOAD_LONG, Duration::from_millis(20));
+        assert!(matches!(answered, Ok(200)), "round {round}: {answered:?}");
+        let owner = if round % 2 == 0 { "beta" } else { "alpha" };
+        assert!(
+            store_natives(&daemon, owner).contains(&TOOL_SESSION.to_string()),
+            "round {round}: {owner} does not hold the session"
+        );
+    }
     drop(daemon);
 }
 

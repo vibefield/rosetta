@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use support::stores::{
-    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, request, status_of,
-    store_members, succeeded, transcript,
+    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, post_with_late_body, request,
+    status_of, store_members, succeeded, transcript,
 };
 
 fn row<'a>(stores: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
@@ -360,6 +360,28 @@ fn the_door_refuses_a_store_the_record_names_the_home_store_and_an_unknown_name(
     assert_eq!(status, 404, "{body}");
     assert_eq!(folders(&home), ["alpha", "beta"]);
     assert_eq!(names(&daemon.get("/api/stores")), ["alpha", "beta"]);
+    drop(daemon);
+}
+
+/// The door answers its client however its request crosses: a body that
+/// comes after the request's head (the door takes nothing from it) is read
+/// before the answer, so neither a refusal nor a delete closes the connection
+/// with part of the request unread, which resets it and can lose the answer.
+#[test]
+fn the_door_answers_a_body_that_comes_after_its_head_not_a_reset() {
+    let home = Home::new();
+    let (alpha, _) = two_stores(&home);
+    let daemon = home.spawn(&[]);
+    let gap = Duration::from_millis(100);
+    let answered = post_with_late_body(&daemon.origin, "/api/stores/gamma/delete", gap);
+    assert!(matches!(answered, Ok(404)), "a refusal: {answered:?}");
+    daemon.wait_for("/api/stores", "beta live", |stores| {
+        row(stores, "beta").is_some_and(|row| row["state"] == "live")
+    });
+    home.write_record(json!([alpha]));
+    let answered = post_with_late_body(&daemon.origin, "/api/stores/beta/delete", gap);
+    assert!(matches!(answered, Ok(200)), "the delete: {answered:?}");
+    assert_eq!(names(&daemon.get("/api/stores")), ["alpha"]);
     drop(daemon);
 }
 
