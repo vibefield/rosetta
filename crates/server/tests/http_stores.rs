@@ -1,8 +1,9 @@
 //! The transport across stores: the four store routes over the daemon's
 //! control (and over a state that has none), the grant they refuse, every
 //! per-session read answered by the store that owns the session, a member
-//! found in the store that holds it with its rendition made there, and search
-//! that keeps a hit only from the owner.
+//! found in the store that holds it with its rendition made there, a member
+//! being sent when its store closes, and search that keeps a hit only from the
+//! owner.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -400,6 +401,188 @@ async fn a_picture_of_a_store_that_left_the_set_is_no_longer_served() {
     assert!(
         files_under(&alpha_media).is_empty(),
         "nothing of beta's picture is in alpha's folder"
+    );
+}
+
+/// A video member of `len` bytes (an `ftyp` box, then padding): several of
+/// the reads its body is sent in.
+fn clip(len: usize) -> ProjectionAsset {
+    let mut bytes = Vec::with_capacity(len);
+    bytes.extend_from_slice(&24_u32.to_be_bytes());
+    bytes.extend_from_slice(b"ftypisom");
+    bytes.extend_from_slice(&[0, 0, 2, 0]);
+    bytes.extend_from_slice(b"isomiso2");
+    bytes.extend((bytes.len()..len).map(|index| (index % 251) as u8));
+    ProjectionAsset::new("video/mp4", bytes).unwrap()
+}
+
+/// Alpha with nothing, beta holding `asset`.
+fn beta_holding(asset: &ProjectionAsset) -> Two {
+    two(
+        db(&["a1"], Vec::new()),
+        db(
+            &["b1"],
+            vec![IngestOp::ProjectionAsset {
+                asset: asset.clone(),
+            }],
+        ),
+        None,
+    )
+}
+
+/// The answer to one request with the daemon's bearer, its body not yet read.
+async fn asked(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> axum::response::Response {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", bearer());
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    app.clone()
+        .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// A member being sent when its store closes (the transport's half of a
+/// delete) is read no further: its body ends with an error, so its
+/// connection ends short. The close waits for the read already handed to the
+/// connection until that is written, here dropped. Whole, and by an open
+/// range as a player asks.
+#[tokio::test]
+async fn a_member_being_sent_when_its_store_closes_is_read_no_further() {
+    use http_body_util::BodyExt;
+    let asset = clip(1024 * 1024);
+    let uri = format!("/api/assets/{}", asset.file_name().unwrap());
+    for (range, status) in [
+        (None, StatusCode::OK),
+        (Some("bytes=300000-"), StatusCode::PARTIAL_CONTENT),
+    ] {
+        let t = beta_holding(&asset);
+        let headers: Vec<(&str, &str)> = range.map(|range| ("range", range)).into_iter().collect();
+        let answer = asked(&t.app, "GET", &uri, &headers).await;
+        assert_eq!(answer.status(), status);
+        let mut body = answer.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.len(), 256 * 1024);
+
+        let beta = t.stores.remove("beta").unwrap();
+        assert!(
+            !beta.close_renditions(Duration::from_millis(50)),
+            "{range:?}: the close ended while a read of the member was still to be written"
+        );
+        drop(first);
+        assert!(
+            body.frame().await.unwrap().is_err(),
+            "{range:?}: the member was read on after its store closed"
+        );
+        assert!(body.frame().await.is_none());
+        assert!(
+            beta.close_renditions(Duration::ZERO),
+            "{range:?}: the close still waits after the member's body ended"
+        );
+    }
+}
+
+/// A member asked of a store that is closed and not yet out of the set is
+/// not found, by GET and by HEAD.
+#[tokio::test]
+async fn a_member_asked_of_a_closed_store_is_not_found() {
+    let asset = clip(4096);
+    let uri = format!("/api/assets/{}", asset.file_name().unwrap());
+    let t = beta_holding(&asset);
+    assert_eq!(get(&t.app, &uri).await.status, StatusCode::OK);
+    assert!(
+        t.stores
+            .get("beta")
+            .unwrap()
+            .close_renditions(Duration::ZERO)
+    );
+    for method in ["GET", "HEAD"] {
+        assert_eq!(
+            asked(&t.app, method, &uri, &[]).await.status(),
+            StatusCode::NOT_FOUND,
+            "{method}"
+        );
+    }
+}
+
+/// An answer that sends nothing of the member (a HEAD, a 304, a 416) holds
+/// nothing of its store once it is made: the close does not wait for it.
+#[tokio::test]
+async fn an_answer_with_no_byte_of_the_member_holds_nothing_of_its_store() {
+    let asset = clip(4096);
+    let name = asset.file_name().unwrap();
+    let uri = format!("/api/assets/{name}");
+    let etag = format!("\"{}\"", &name[..64]);
+    let t = beta_holding(&asset);
+    let head = asked(&t.app, "HEAD", &uri, &[]).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-length"], "4096");
+    let unchanged = asked(&t.app, "GET", &uri, &[("if-none-match", &etag)]).await;
+    assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+    let outside = asked(&t.app, "GET", &uri, &[("range", "bytes=9000-")]).await;
+    assert_eq!(outside.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert!(
+        t.stores
+            .remove("beta")
+            .unwrap()
+            .close_renditions(Duration::ZERO),
+        "the close waited for an answer that sends nothing of the member"
+    );
+    drop((head, unchanged, outside));
+}
+
+/// On a real connection, a reader that stops reading a member (a paused
+/// player holding its range open) is sent no more than its connection had
+/// when the store closed: the member is larger than a loopback connection
+/// buffers, and it never arrives whole. The close waits, at most its time,
+/// for the reads the connection holds unwritten, and ends once the
+/// connection has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_stops_reading_a_member_is_sent_no_more_once_its_store_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let asset = clip(32 << 20);
+    let t = beta_holding(&asset);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = t.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut reader = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "GET /api/assets/{} HTTP/1.1\r\nHost: rosetta\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
+        asset.file_name().unwrap(),
+        bearer()
+    );
+    reader.write_all(request.as_bytes()).await.unwrap();
+    let mut head = [0; 12];
+    reader.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200");
+
+    let beta = t.stores.remove("beta").unwrap();
+    let closing = beta.clone();
+    tokio::task::spawn_blocking(move || closing.close_renditions(Duration::from_millis(300)))
+        .await
+        .unwrap();
+    let mut rest = Vec::new();
+    // The connection ends short of the member's length, with or without a reset.
+    let _ = reader.read_to_end(&mut rest).await;
+    assert!(
+        rest.len() < asset.bytes.len(),
+        "the whole member arrived after its store closed"
+    );
+    let closed =
+        tokio::task::spawn_blocking(move || beta.close_renditions(Duration::from_secs(30)));
+    assert!(
+        closed.await.unwrap(),
+        "the close still waits after the connection ended"
     );
 }
 

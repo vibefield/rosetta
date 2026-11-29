@@ -2,7 +2,7 @@
 //! the open file, whole or by one byte range (RFC 9110 §14), and checked
 //! against its name once rather than at every request.
 //!
-//! - [`member_path`] is the one place a member's file is looked up. Every read
+//! - [`member_at`] is the one place a member's file is looked up. Every read
 //!   here goes through it.
 //! - [`VerifiedMembers`] remembers, by absolute path, the file stamp (device,
 //!   inode, length, mtime, ctime) a member had when its content last hashed to
@@ -13,6 +13,13 @@
 //!   answers 404 whatever was remembered.
 //! - The server decodes nothing. A video's first frame is the client's to draw
 //!   from small ranged reads; no duration is read here.
+//! - A member is opened and sent as work of the store whose folder holds it
+//!   (`images::ImageCache`, the store's one count of what it is answering).
+//!   A store being deleted takes no more: a member asked of it is 404, a
+//!   member being sent is cut short at its next read, and the delete waits,
+//!   within its bound, for the reads already handed to a connection to be
+//!   written. A HEAD, a 304 and a 416 send nothing of the member and hold
+//!   nothing once they are answered.
 //!
 //! The `?image=` renditions are not served here and ignore `Range`.
 
@@ -51,15 +58,11 @@ pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 /// Where the member `name` lives on disk, as an absolute path: the media
 /// folder of the first store, in store order, that holds a file of that name
 /// (a member is named by its content, so any store's copy is the right
-/// bytes), else where the first store would keep it. `name` is a member name
-/// the route admitted (`<64 hex>.<ext>`). This is the asset route's one lookup
-/// of a member's file.
-pub(crate) fn member_path(state: &AppState, name: &str) -> Option<PathBuf> {
-    member_at(state, name).map(|(path, _)| path)
-}
-
-/// [`member_path`], with the store whose folder holds the member (`None` when
-/// no store holds it, or the state serves no store).
+/// bytes), else where the first store would keep it. With it, the store whose
+/// folder holds the member (`None` when no store holds it, or the state
+/// serves no store). `name` is a member name the route admitted
+/// (`<64 hex>.<ext>`). This is the asset route's one lookup of a member's
+/// file.
 pub(crate) fn member_at(
     state: &AppState,
     name: &str,
@@ -93,17 +96,24 @@ pub(super) async fn serve(
     method: &Method,
     request: &HeaderMap,
 ) -> Result<Response, Failure> {
-    let path =
-        member_path(state, name).ok_or_else(|| Failure::not_found("no such projection asset"))?;
-    let digest = name
-        .get(..64)
-        .ok_or_else(|| Failure::not_found("no such projection asset"))?
-        .to_owned();
+    let missing = || Failure::not_found("no such projection asset");
+    let (path, store) = member_at(state, name).ok_or_else(missing)?;
+    let digest = name.get(..64).ok_or_else(missing)?.to_owned();
+    // Opened and checked as work of the store that holds it: a store being
+    // deleted takes none, and waits for a check under way.
+    let store = store.map(|store| store.images.clone());
+    let opening = match &store {
+        Some(store) => Some(store.enter().ok_or_else(missing)?),
+        None => None,
+    };
     let members = state.members.clone();
     let expected = digest.clone();
-    let (file, len) = tokio::task::spawn_blocking(move || members.open_verified(&path, &expected))
-        .await
-        .map_err(|error| Failure::internal(format!("asset read task failed: {error}")))??;
+    let (file, len) = tokio::task::spawn_blocking(move || {
+        let _opening = opening;
+        members.open_verified(&path, &expected)
+    })
+    .await
+    .map_err(|error| Failure::internal(format!("asset read task failed: {error}")))??;
 
     let etag = format!("\"{digest}\"");
     let mut response = Response::new(Body::empty());
@@ -142,7 +152,7 @@ pub(super) async fn serve(
         .headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(count));
     if method != Method::HEAD {
-        *response.body_mut() = stream(file, first, count);
+        *response.body_mut() = stream(file, first, count, store);
     }
     Ok(response)
 }
@@ -277,11 +287,15 @@ fn trim_ows(bytes: &[u8]) -> &[u8] {
 
 /// The body: `count` bytes from `first`, read from the verified descriptor
 /// as the client takes them. A dropped client drops the stream and the file.
-fn stream(file: File, first: u64, count: u64) -> Body {
+/// Each read is work of `store`, the cache of the store that holds the
+/// member: once it is closed the body ends with an error, so the connection
+/// ends short of the length it announced.
+fn stream(file: File, first: u64, count: u64, store: Option<Arc<images::ImageCache>>) -> Body {
     let reader = Reader {
         file: tokio::fs::File::from_std(file),
         seek: Some(first),
         left: count,
+        store,
     };
     Body::from_stream(futures_util::stream::unfold(
         reader,
@@ -303,10 +317,19 @@ struct Reader {
     file: tokio::fs::File,
     seek: Option<u64>,
     left: u64,
+    store: Option<Arc<images::ImageCache>>,
 }
 
 impl Reader {
     async fn read_chunk(&mut self) -> io::Result<Bytes> {
+        // Under way from here until the connection has written these bytes.
+        // The open descriptor would read on after its store's folder is
+        // gone, so a closed store's member is read no further.
+        let closed = || io::Error::other("the store of this member was deleted");
+        let reading = match &self.store {
+            Some(store) => Some(store.enter().ok_or_else(closed)?),
+            None => None,
+        };
         if let Some(first) = self.seek.take() {
             self.file.seek(SeekFrom::Start(first)).await?;
         }
@@ -316,7 +339,10 @@ impl Reader {
         // than a short body.
         self.file.read_exact(&mut chunk).await?;
         self.left -= size as u64;
-        Ok(Bytes::from(chunk))
+        match reading {
+            Some(reading) => reading.bytes(chunk).ok_or_else(closed),
+            None => Ok(Bytes::from(chunk)),
+        }
     }
 }
 

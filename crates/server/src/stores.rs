@@ -142,11 +142,12 @@ impl StoreHandle {
         }
     }
 
-    /// Take no more renditions of this store's pictures (it is being
-    /// deleted), and wait at most `wait` for the renditions under way to end,
-    /// each when its answer has been written. `false` when some were still
-    /// under way at the end of the wait; one that ends after this was called
-    /// answers 404.
+    /// Take no more renditions of this store's pictures and send no more of
+    /// its members (it is being deleted), and wait at most `wait` for what is
+    /// under way to end, each piece when its bytes have been written. `false`
+    /// when some was still under way at the end of the wait. A rendition that
+    /// ends after this was called answers 404, and a member being sent is cut
+    /// short.
     pub fn close_renditions(&self, wait: std::time::Duration) -> bool {
         self.images.close(wait)
     }

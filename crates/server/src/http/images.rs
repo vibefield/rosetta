@@ -10,7 +10,9 @@
 //! piece of work that ends after its cache closed answers 404, and a piece of
 //! work lasts until its answer has been written to its connection: the bytes
 //! of the answer hold it. So when the delete's wait ends with no work under
-//! way, the daemon has no rendition of the store left to send.
+//! way, the daemon has no rendition of the store left to send. A member of
+//! the store's media folder is sent as work of the same cache, one read of
+//! its file at a time (`members`), so the same holds for a member being sent.
 use super::Failure;
 use axum::{
     body::{Body, Bytes},
@@ -114,9 +116,9 @@ pub(crate) struct ImageCache {
     locks: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>,
     disk: Mutex<()>,
     files: Mutex<BTreeMap<PathBuf, (Stamp, String)>>,
-    /// The renditions under way, each until its answer is written, and
-    /// whether the cache still takes work: a store being deleted closes its
-    /// cache and waits for what is under way.
+    /// The renditions under way and the reads of members being sent, each
+    /// until its bytes are written, and whether the cache still takes work: a
+    /// store being deleted closes its cache and waits for what is under way.
     work: Mutex<Work>,
     idle: Condvar,
 }
@@ -127,10 +129,11 @@ struct Work {
     busy: usize,
 }
 
-/// One rendition (or cached read) under way; it ends when this is dropped.
-/// The bytes of its answer take it with them ([`Busy::answer`]), so it ends
-/// once the connection has written them, or dropped them unsent.
-struct Busy(Arc<ImageCache>);
+/// One rendition (or cached read, or read of a member being sent) under way;
+/// it ends when this is dropped. The bytes it answers with take it with them
+/// ([`Busy::bytes`]), so it ends once the connection has written them, or
+/// dropped them unsent.
+pub(super) struct Busy(Arc<ImageCache>);
 
 impl Drop for Busy {
     fn drop(&mut self) {
@@ -149,13 +152,18 @@ impl Busy {
     /// until the answer's bytes are dropped, so a cache that closes now waits
     /// for this answer to be written.
     fn answer(self, bytes: Vec<u8>, immutable: bool) -> Result<Response, Failure> {
+        let bytes = self.bytes(bytes).ok_or_else(deleted)?;
+        Ok(response(bytes, immutable))
+    }
+
+    /// `bytes` for a connection to write, this piece of work with them until
+    /// they are written or dropped; `None` when its cache closed while it was
+    /// under way.
+    pub(super) fn bytes(self, bytes: Vec<u8>) -> Option<Bytes> {
         if self.0.is_closed() {
-            return Err(deleted());
+            return None;
         }
-        Ok(response(
-            Bytes::from_owner(Answer { bytes, _busy: self }),
-            immutable,
-        ))
+        Some(Bytes::from_owner(Answer { bytes, _busy: self }))
     }
 }
 
@@ -203,8 +211,9 @@ impl ImageCache {
         }
     }
 
-    /// A rendition begins, unless the cache is closed.
-    fn enter(self: &Arc<Self>) -> Option<Busy> {
+    /// A rendition, or a read of a member being sent, begins, unless the
+    /// cache is closed.
+    pub(super) fn enter(self: &Arc<Self>) -> Option<Busy> {
         let mut work = self.work.lock().unwrap_or_else(|p| p.into_inner());
         if work.closed {
             return None;
@@ -224,10 +233,11 @@ impl ImageCache {
     }
 
     /// The cache takes no more work (its store is being deleted), and waits at
-    /// most `wait` for the renditions under way to end, each when its answer
-    /// has been written. `false` when some were still under way at the end of
-    /// the wait: one still being made answers 404 when it ends, and an answer
-    /// its reader had not finished reading is still sent to it.
+    /// most `wait` for the work under way to end, each piece when its bytes
+    /// have been written. `false` when some was still under way at the end of
+    /// the wait: a rendition still being made answers 404 when it ends, a
+    /// member being sent is read no further, and bytes a connection already
+    /// had, which its reader had not finished reading, are still sent to it.
     pub(crate) fn close(&self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         let mut work = self.work.lock().unwrap_or_else(|p| p.into_inner());
@@ -364,11 +374,7 @@ impl ImageCache {
             // rendition still being made when its store's folder goes fails
             // here, and answers as any other that outlived its cache does.
             let failed = |failure: Failure| {
-                if self.is_closed() {
-                    deleted()
-                } else {
-                    failure
-                }
+                if self.is_closed() { deleted() } else { failure }
             };
             renditions::write_cache_within(
                 &self.base,

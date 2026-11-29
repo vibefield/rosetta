@@ -527,10 +527,11 @@ fn append_big_picture(path: &std::path::Path) {
 #[cfg(unix)]
 const SILENCE: Duration = Duration::from_secs(1);
 
-/// Eight readers asking for `path`, a fresh rendition of a picture of store
-/// beta, across the delete of beta (the record is left naming `alpha`
-/// alone): the bytes of answers 200 the daemon sent after the delete had
-/// answered.
+/// Eight readers asking for `path`, something store beta answers 200 for,
+/// across the delete of beta (the record is left naming `alpha` alone): the
+/// bytes of answers 200 the daemon sent after the delete had answered. A
+/// reader rests `pace` after each read, so that an answer larger than its
+/// connection buffers is still being sent when the delete comes.
 ///
 /// A reader cannot tell when a byte it reads was sent, only that it was sent
 /// before it was read: what the daemon wrote before the delete answered
@@ -547,6 +548,7 @@ fn late_bytes_across_the_delete(
     daemon: &support::stores::Daemon,
     alpha: serde_json::Value,
     path: &str,
+    pace: Duration,
 ) -> usize {
     use std::io::{ErrorKind, Read, Write};
     let address = daemon.origin.strip_prefix("http://").unwrap();
@@ -589,6 +591,7 @@ fn late_bytes_across_the_delete(
                                 if drained {
                                     after += read;
                                 }
+                                std::thread::sleep(pace);
                             }
                             Err(error)
                                 if matches!(
@@ -677,7 +680,7 @@ fn a_rendition_being_made_when_its_store_is_deleted_brings_nothing_back() {
         let path = format!("/api/assets/{picture}?image=full&retry=1");
         assert_eq!(status_of(&daemon.origin, &path), 200);
 
-        let late = late_bytes_across_the_delete(&home, &daemon, alpha, &path);
+        let late = late_bytes_across_the_delete(&home, &daemon, alpha, &path, Duration::ZERO);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(
             folders(&home),
@@ -799,7 +802,7 @@ fn a_live_file_rendition_being_made_when_its_store_is_deleted_brings_nothing_bac
         let path = format!("/api/sessions/{sid}/timeline/{tid}/read/0?image=full&retry=1");
         assert_eq!(status_of(&daemon.origin, &path), 200, "{path}");
 
-        let late = late_bytes_across_the_delete(&home, &daemon, alpha, &path);
+        let late = late_bytes_across_the_delete(&home, &daemon, alpha, &path, Duration::ZERO);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(
             folders(&home),
@@ -813,6 +816,121 @@ fn a_live_file_rendition_being_made_when_its_store_is_deleted_brings_nothing_bac
             late, 0,
             "round {round}: bytes of a rendition answered 200 were sent after the delete had answered"
         );
+        drop(daemon);
+    }
+}
+
+/// A video of `len` bytes at `clip`, and the tool-use session sending it to
+/// the user by path: a tool call and its result, as the agent records them.
+/// The store copies the file in as a member.
+fn append_sent_video(transcript: &std::path::Path, clip: &std::path::Path, len: usize) {
+    let mut video = 20_u32.to_be_bytes().to_vec();
+    video.extend_from_slice(b"ftypisom");
+    video.extend_from_slice(&[0, 0, 2, 0]);
+    video.extend_from_slice(b"mp41");
+    video.extend_from_slice(&u32::try_from(len - 20).unwrap().to_be_bytes());
+    video.extend_from_slice(b"free");
+    video.extend((video.len()..len).map(|index| (index % 251) as u8));
+    std::fs::create_dir_all(clip.parent().unwrap()).unwrap();
+    std::fs::write(clip, &video).unwrap();
+    let record = |kind: &str, uuid: &str, parent: &str, message: serde_json::Value| {
+        json!({
+            "type": kind,
+            "parentUuid": parent,
+            "isSidechain": false,
+            "message": message,
+            "uuid": uuid,
+            "timestamp": "2026-08-25T02:35:20.000Z",
+            "sessionId": TOOL_SESSION,
+            "version": "2.1.241",
+            "cwd": "/private/tmp/rosetta-farm/tool-use/project",
+            "gitBranch": "HEAD",
+            "userType": "external",
+        })
+    };
+    let sent = record(
+        "assistant",
+        "55555555-5555-5555-5555-555555555555",
+        "85acd8c4-dd52-415f-b562-fc3de3418ed7",
+        json!({"id": "response-send", "type": "message", "role": "assistant",
+            "model": "claude-opus-5", "stop_reason": "tool_use",
+            "content": [{"type": "tool_use", "id": "send-1", "name": "SendUserFile",
+                "input": {"files": [clip], "caption": "The recording"}}]}),
+    );
+    let mut result = record(
+        "user",
+        "66666666-6666-6666-6666-666666666666",
+        "55555555-5555-5555-5555-555555555555",
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "send-1",
+            "content": "sent", "is_error": false}]}),
+    );
+    result["toolUseResult"] = json!({"caption": "The recording", "display": "inline",
+        "attachments": [{"path": clip, "size": len, "media_type": "video/mp4",
+            "isImage": false, "pathValidated": true,
+            "file_uuid": "00000000-0000-4000-8000-000000000000"}]});
+    let mut lines = std::fs::read_to_string(transcript).unwrap();
+    for line in [sent, result] {
+        lines.push_str(&line.to_string());
+        lines.push('\n');
+    }
+    std::fs::write(transcript, lines).unwrap();
+}
+
+/// A member of a store being sent when the store is deleted is sent no
+/// further: nothing of an answer 200 for it leaves the daemon once the delete
+/// has answered, and nothing of the store comes back. The member is a video
+/// larger than a loopback connection buffers, read by eight readers at a
+/// player's pace, so each of them is in the middle of it when the delete
+/// comes.
+#[cfg(unix)]
+#[test]
+fn a_member_being_sent_when_its_store_is_deleted_is_sent_no_further() {
+    for round in 0..3 {
+        let home = Home::new();
+        let a = home.root("a", &["basic-chat"]);
+        let b = home.root("b", &["tool-use"]);
+        let clip = home.path().join("work").join("recording.mp4");
+        append_sent_video(&transcript(&b, TOOL_SESSION), &clip, 32 << 20);
+        let alpha = json!({ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] });
+        let beta = json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": b }] });
+        home.write_record(json!([alpha.clone(), beta]));
+        let daemon = home.spawn(&[]);
+        daemon.wait_for("/api/stores", "both live", |stores| {
+            ["alpha", "beta"]
+                .iter()
+                .all(|name| row(stores, name).is_some_and(|row| row["state"] == "live"))
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let video = loop {
+            if let Some(name) = store_members(&home.store("beta"))
+                .into_iter()
+                .find(|name| name.ends_with(".mp4"))
+            {
+                break name;
+            }
+            assert!(Instant::now() < deadline, "beta never held the video");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let path = format!("/api/assets/{video}");
+        assert_eq!(status_of(&daemon.origin, &path), 200, "{path}");
+
+        // Each reader takes the video in over a few seconds, as a player does.
+        let pace = Duration::from_millis(5);
+        let late = late_bytes_across_the_delete(&home, &daemon, alpha, &path, pace);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            folders(&home),
+            ["alpha"],
+            "round {round}: beta's folder came back: {:?}",
+            store_members(&home.store("beta"))
+        );
+        let stores = daemon.get("/api/stores");
+        assert_eq!(names(&stores), ["alpha"], "round {round}: {stores}");
+        assert_eq!(
+            late, 0,
+            "round {round}: bytes of a member answered 200 were sent after the delete had answered"
+        );
+        assert_eq!(status_of(&daemon.origin, &path), 404, "round {round}");
         drop(daemon);
     }
 }

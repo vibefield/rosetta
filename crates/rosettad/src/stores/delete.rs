@@ -17,7 +17,11 @@
 //!    seconds) for the renditions under way to end. One ends when its answer
 //!    has been written, and one still being made when the cache closes
 //!    answers 404: past the wait no rendition of the store is made, and an
-//!    answer its reader had not finished reading is still sent to it;
+//!    answer its reader had not finished reading is still sent to it. A
+//!    member of the store being sent is work of the same cache: it is read
+//!    no further, so its connection ends short, and the wait covers the
+//!    reads a connection already had. A reader that has stopped reading a
+//!    large member therefore holds the delete for the ten seconds;
 //! 5. its folder is renamed `.deleting-<name>-<ms>` and the parent is synced:
 //!    from here nothing of it is listed or served;
 //! 6. the renamed folder is removed. The answer waits at most five seconds for
@@ -49,7 +53,8 @@ use crate::stores::set::{Life, Stores};
 const STOP_WAIT: Duration = Duration::from_secs(60);
 /// How long the answer waits for the renamed folder to be removed.
 const REMOVE_WAIT: Duration = Duration::from_secs(5);
-/// How long a delete waits for the store's renditions under way to end.
+/// How long a delete waits for the store's renditions under way, and for
+/// what it was sending of its members, to end.
 const RENDITION_WAIT: Duration = Duration::from_secs(10);
 
 /// The door: delete the store `name`, refused while the record on disk still
@@ -126,14 +131,15 @@ pub(crate) fn delete_locked(
     // its handle goes.
     stores.hub().remove_store(name, now_ms());
     // 4. Its handle, its readers and its image cache: the cache takes no
-    // more work, and the renditions under way end, their answers written,
-    // before its folder goes.
+    // more work, and the renditions under way and the reads of members
+    // already handed to a connection end, their bytes written, before its
+    // folder goes.
     if let Some(set) = stores.served_set()
         && let Some(handle) = set.remove(name)
         && !handle.close_renditions(RENDITION_WAIT)
     {
         eprintln!(
-            "store {name:?}: renditions were still under way after {} s; its folder goes",
+            "store {name:?}: renditions or members were still being sent after {} s; its folder goes",
             RENDITION_WAIT.as_secs()
         );
     }
