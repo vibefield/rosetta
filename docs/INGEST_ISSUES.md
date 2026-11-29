@@ -517,7 +517,7 @@ all transcript sessions.
 2. `AntigravityAdapter::stream_driver` drives `transcript` as `JsonLines` and
    `conversation-summaries` as `SqliteSnapshot`.
 3. The summary index's statement (then the constant `SUMMARIES_SQL`; since
-   2026-11-28 built by `summaries_sql` in
+   2026-11-26 built by `summaries_sql` in
    `crates/adapters/antigravity/src/adapter.rs`, whole or bound to chosen ids)
    maps non-empty `conversation_summaries.title` to canonical `title` and
    non-empty `preview` to canonical `summary`.
