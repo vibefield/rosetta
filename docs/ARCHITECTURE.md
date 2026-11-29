@@ -3707,6 +3707,19 @@ still require a driver-specific frozen pair or a declared production-weighted ag
   passes with only the existing `large_enum_variant` category excluded.
   Initial exploratory runs that exhausted disk headroom were discarded and both sides rerun;
   retained repeat databases are losslessly archived with verified per-file hashes.
+- *Amended (2026-11-29):* a stop ends the detached build within one part's commit, whatever the
+  generation's size. The private build commits after every 4,096 documents, and each commit pushes
+  its part to the disk with a plain sync (`synchronous = NORMAL`), so no commit writes more than a
+  few megabytes and the pager cache still holds every page for the index and the check. It keeps no
+  rollback journal (`journal_mode = OFF`): a stopped or failed build is discarded whole, and closing
+  it writes nothing. The stop is looked at every 1,024 documents, after the last one and before the
+  `quick_check`, and a watcher interrupts the build connection within 10 ms of a stop, so a statement
+  under way ends with `SQLITE_INTERRUPT`; the generation's own full sync runs on a helper thread that
+  a stop does not wait for. Before, the build's one commit wrote the whole generation, and a stop
+  waited for it and for the check: 5.3 s on a USB disk for 122,153 documents (about 200 MB), which
+  held a store's delete (it joins the store's search worker) and the daemon's stop. A first build
+  now spends about 30 plain syncs on 122,000 documents; the search-ready figure of a large snapshot
+  has not been measured again.
 - A first cold projection now requires both the projection and ledger destination to be
   absent. It buffer-flushes into a same-filesystem named `<ledger>.staged` tree whose durable
   manifest preserves enrollment/root binding across process exits, syncs every staged segment
@@ -5261,11 +5274,21 @@ conversation.
   foot and through a scroll of all 5,000 turns (208 at the foot, at most 413 over the scroll); one
   arriving turn renders at most 2 turn components in its commit; older bodies landing above the first
   row move it at most 1 px (−0.06 px); a scroll through every turn holds at most 400 bodies, 8 MiB of
-  reply text and 3 open sessions. It MISSES one budget: the median commit time of 20 arrivals at 5,000
-  turns is to be at most 1.5 times that at 200, and measured 3.04 (2.55 and 7.75 ms; earlier runs 2.34
-  to 3.07, 2026-11-27). The cause is read: per arrival the view rebuilds `conversationRowsOf` over
-  every mark (0.06 ms at 200 marks, 1.15 ms at 5,000) and the map of placed marks, because the arrival
-  grows the outline; an incremental rows list is the fix, not in this release.
+  reply text and 3 open sessions; and the median commit time of 20 arrivals at 5,000 turns is at most
+  1.5 times that at 200. That last budget missed at first (3.04 on 2026-11-27, with 2.55 and 7.75 ms;
+  3.84 before its fix) and holds now: 1.11 and 1.33 on two runs alone (2026-11-29; one run that day
+  measured 1.94 and did not repeat). An arrival grew with the length for four reasons, each mended:
+  the virtualizer placed every row again on every render, because its key function was a new one each
+  render (it is now the same while the rows are); the view made its rows (`conversationRowsOf`) and its
+  map of placed marks over every mark (the rows now grow by `conversationRowsAfter`, which a seeded test
+  holds equal to `conversationRowsOf` at every step, and each session's turn places grow when its
+  outline only grew at its end); each placement asked the estimate of every unmeasured row (an
+  estimate is kept by its place for the rows that are the same objects); and the feed made its index
+  again over every turn (a turn that lands at the end is added to it). The turn count is kept with the
+  rows and the rows in view are found by halving. What is left grows only in the virtualizer, which
+  places every row again when the row count changes (about 0.3 ms at 5,000 turns). A counted check
+  holds the same arrival without a clock (`conversation-model.test.mjs`: an arrival reads the day of
+  the new turn alone, at 5,000 turns as at 200).
 - **The fixture.** `@vibefield/rosetta-room/fixtures` exports `createConversationDemo`: a
   deterministic synthetic chain (by seed and `now`) whose port answers as the daemon's turn reads do,
   covering paging under a watermark, a run's rows by range, a live subscription with `append` and
@@ -5292,19 +5315,36 @@ conversation.
   held inside a component of a closed run (a subthread's, a workflow's or a thought's own open state;
   a compaction's loaded text) starts again when the run reopens; state in the disclosure store
   (lines, events, team messages) survives.
-- **Cost of an arrival.** The document is derived from all loaded rows on each change (O(n)); a block
-  whose rows are the same objects and whose fields are equal keeps its identity (`sameValue` compares
-  arrays, maps, sets and plain objects by value, anything else by identity); each block and each
-  sitting is memoised (`ReadingBlocks.tsx`), and the facts of team traffic, workers and workflows
-  reach only the blocks that draw them. Counted on a synthetic conversation: one arriving command
-  renders 2 reading blocks at 200 and at 5,188 rows; with every run closed the document mounts 902
-  elements at 200 rows and 23,410 at 5,188; one press renders one run group. The window test
-  `clients/app/test/transcript-arrival.electron.mjs` (`npm run test:transcript-arrival` in
-  `clients/app`; a hidden window, no input event) first ran on 2026-11-27: its counts hold (no
-  element inside a closed run, at most 2 reading blocks per arrival, 1,159 elements under the
-  scroller at 200 rows and 29,904 at 5,188), and its timing gate MISSES: the median arrival commit at
-  5,188 rows is to be at most twice that at 200, and two runs measured 5.73 and 5.89 times. The
-  document's O(n) derivation is the suspect; an arrival does not yet cost what it costs at 200 rows.
+- **Cost of an arrival.** An arriving row derives what it changes, not the document. Rows are
+  replaced and never changed in place, so each step keeps what it made, keyed by the objects it was
+  made from, and hands it back when its inputs are the same objects; anything else (a page landing
+  above, a cut or an id that moves a row before the last fold's end, an id seen twice) derives as
+  before. The turns, the activity cuts and the sittings fold on from where the last fold ended; the
+  plan keeps the groups, the cluster parts and the row-to-sitting entries of the sittings an arrival
+  did not change; the activity plan hands back the leading sittings that are the same objects, and
+  the identity pass hands them back unread; a sitting drawn again hands back the elements of the
+  blocks the row did not change. A block whose rows are the same objects and whose fields are equal
+  keeps its identity (`sameValue` compares arrays, maps, sets and plain objects by value, anything else
+  by identity); each block and each sitting is memoised (`ReadingBlocks.tsx`), and the facts of team
+  traffic, workers and workflows reach only the blocks that draw them. The reads of each commit no
+  longer walk the document: the prompt jump stops at the first own message above the view, the
+  landing anchor is not measured while the conversation's start is loaded (no page can land then),
+  the tail's counter reads only the rows past those it read, the day pills are stamped when the
+  sittings drawn change (and as a scroll moves), and a reply's copy act is sticky only while it is
+  drawn (a sticky box on every reply cost a pass over each after every layout). Counted on a synthetic
+  conversation: one arriving command renders 2 reading blocks at 200 and at 5,188 rows; with every run
+  closed the document mounts 902 elements at 200 rows and 23,410 at 5,188; one press renders one run
+  group. The window test `clients/app/test/transcript-arrival.electron.mjs`
+  (`npm run test:transcript-arrival` in `clients/app`; a hidden window, no input event) holds no
+  element inside a closed run, at most 3 reading blocks per arrival (2 measured), and the median
+  arrival commit at 5,188 rows at most twice that at 200: measured 1.63, 1.16 and 1.38 (2026-11-29),
+  where it missed at 5.73 and 5.89 on 2026-11-27, before the folds. Its 20 timed arrivals per length
+  are taken in four rounds that alternate the two lengths, each on a fresh column, and the page's
+  commit hook takes its own time out, so a change of core speed during the run moves both medians
+  alike. What still grows with the length is small (each part well under a millisecond at 5,188
+  rows): a few scans per arrival over the conversation's sessions and rows, the layout of a column
+  that mounts every row (the reader does not window: 29,904 elements under the scroller at 5,188 rows,
+  1,159 at 200), and React's development build, which the check runs.
 - **A turn's end.** The reader draws nothing for a turn that finished (a missing stretch before it is
   still said, before the next drawn row or, when none follows, after the last turn), a failed-tone
   hairline "turn failed" (with " · reason") for a failed turn, a plain "stopped" for a stopped turn,
