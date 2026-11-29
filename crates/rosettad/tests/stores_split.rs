@@ -235,3 +235,46 @@ fn a_split_left_half_done_is_redone_and_the_old_set_is_kept_as_it_was() {
     );
     assert!(home.stores_root().join("split.json").is_file());
 }
+
+/// A split that cannot copy (a runtime ledger of the old index it cannot
+/// name) fails its stores alone and never ends: the old projection goes on
+/// answering every session it holds, and its delete is refused while the
+/// split runs.
+#[test]
+fn a_split_that_cannot_copy_keeps_the_old_index_served_and_its_delete_refused() {
+    let home = Home::new();
+    let (one, _two) = legacy_index(&home);
+    // A runtime ledger with no stamp and no name the registry knows: the
+    // split refuses to guess whose it is.
+    std::fs::create_dir_all(
+        home.db
+            .with_extension("ledger")
+            .join("claude-code~000000000000"),
+    )
+    .unwrap();
+    write_stores(&home, &one);
+
+    let daemon = home.spawn(&[]);
+    let stores = daemon.wait_for("/api/stores", "every store of the split failed", |stores| {
+        stores["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["state"] == "failed")
+    });
+    assert_eq!(stores["split"]["state"], "running", "{stores}");
+    assert_eq!(stores["legacy"]["state"], "serving", "{stores}");
+    let listed = daemon.get("/api/sessions");
+    let natives: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["native_session_id"].as_str().unwrap())
+        .collect();
+    assert!(natives.contains(&TOOL_SESSION), "{listed}");
+    let (status, body) = daemon.post("/api/stores/_legacy/delete", &json!({}));
+    assert_eq!(status, 409, "{body}");
+    drop(daemon);
+    assert!(home.db.is_file());
+    assert!(!home.stores_root().join("split.json").exists());
+}
