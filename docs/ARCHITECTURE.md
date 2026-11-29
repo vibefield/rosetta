@@ -4925,10 +4925,13 @@ are answered by the store whose run it is.
 
 Search across stores asks every store's backend with the caller's own limit and merges the hits
 best first (bm25 rank ascending, then timeline id), dropping any hit the owner rule refuses, then
-cuts to the limit. A store that is building is still searched for what it can serve; while any
-store builds (or failed while another did not) search says `catching-up`, never `building`, so a
-reader keeps full text on, and a failed store's own state is said by `GET /api/stores`. bm25
-statistics are per index, so the order across stores is approximate.
+cuts to the limit. A store that is building is still searched for what it can serve. While some
+store serves hits (it is `ready` or `catching-up`) and another does not (it builds, is stale or
+failed), search says `catching-up`, so a reader keeps full text on. When no store serves hits,
+search says the least ready state of the stores that have not failed: `building` while every
+store builds, or builds beside a failed one, and `failed` only when every store failed
+(`crates/search/src/composite.rs`, `fold`). A failed store's own state is said by
+`GET /api/stores`. bm25 statistics are per index, so the order across stores is approximate.
 
 `/api/status` over several stores folds each store's health in record order
 (`crates/server/src/health/across.rs`): `daemon.stores` lists each named store (name, state,
