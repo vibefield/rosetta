@@ -5,7 +5,11 @@
 // Gates: with every run closed, no element inside a closed run's list; each
 // arrival renders at most 3 reading blocks; the median commit time of 20
 // arrivals at 5,188 rows is at most twice the same at 200 rows. The absolute
-// medians are printed, not gated: they belong to the machine.
+// medians are printed, not gated: they belong to the machine. The 20 are taken
+// in four rounds that alternate the two lengths, each on a fresh column: a
+// machine whose speed moves during the run (a laptop that moves a low-priority
+// process between its fast and its slow cores) then moves both medians alike,
+// and the ratio stays the reader's.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import os from "node:os";
@@ -21,6 +25,7 @@ const pulse = setInterval(() => {}, 50);
 const deadline = setTimeout(() => { console.error("Arrival check timed out"); process.exit(1); }, 240000);
 const WARMUP = 3;
 const ARRIVALS = 20;
+const ROUNDS = 4;
 const SIZES = [200, 5188];
 let win, server, failed = false;
 const errors = [];
@@ -46,26 +51,34 @@ const runs = () => {
   };
 };
 
-async function measure(count) {
+/** One round at one length: a fresh column, its shape held, then its arrivals timed. */
+async function round(count, result) {
   await check(n => window.arrivalFixture.load(n), count);
   const turns = Math.ceil(count / 8);
   await until(n => document.querySelectorAll(".tr-activity__head").length >= n, `${count} rows should draw their runs`, turns);
   const shape = await check(runs);
   assert.equal(shape.closed, shape.heads, `${count} rows: every run opens closed`);
   assert.equal(shape.inside, 0, `${count} rows: no element inside a closed run's list`);
-  const times = [];
-  let most = 0;
-  for (let i = 0; i < WARMUP + ARRIVALS; i++) {
+  result.runs = shape.heads;
+  result.elements = shape.elements;
+  for (let i = 0; i < WARMUP + ARRIVALS / ROUNDS; i++) {
     const arrival = await check(() => window.arrivalFixture.arrive());
     assert.ok(arrival.blocks <= 3, `${count} rows: one arriving row rendered ${arrival.blocks} reading blocks`);
     assert.ok(arrival.blocks > 0, `${count} rows: an arrival renders its own block`);
-    most = Math.max(most, arrival.blocks);
-    if (i >= WARMUP) times.push(arrival.ms);
+    result.most = Math.max(result.most, arrival.blocks);
+    if (i >= WARMUP) result.times.push(arrival.ms);
   }
-  const result = { count, runs: shape.heads, elements: shape.elements, most, median: median(times) };
-  console.log(`arrival: rows=${count} runs=${result.runs} elements under the scroller=${result.elements} ` +
-    `· reading blocks per arrival at most ${most} · commit time median of ${ARRIVALS}=${result.median.toFixed(2)} ms`);
-  return result;
+}
+
+async function measure() {
+  const results = SIZES.map(count => ({ count, runs: 0, elements: 0, most: 0, times: [] }));
+  for (let at = 0; at < ROUNDS; at++) for (const result of results) await round(result.count, result);
+  for (const result of results) {
+    result.median = median(result.times);
+    console.log(`arrival: rows=${result.count} runs=${result.runs} elements under the scroller=${result.elements} ` +
+      `· reading blocks per arrival at most ${result.most} · commit time median of ${result.times.length}=${result.median.toFixed(2)} ms`);
+  }
+  return results;
 }
 
 async function run() {
@@ -81,8 +94,7 @@ async function run() {
     await win.loadURL(`http://127.0.0.1:${server.httpServer.address().port}/test/transcript-arrival.html`);
     await until(() => typeof window.arrivalFixture === "object" && typeof window.readingRenders === "object",
       "the fixture should mount");
-    const results = [];
-    for (const count of SIZES) results.push(await measure(count));
+    const results = await measure();
     const ratio = results[1].median / results[0].median;
     console.log(`arrival: commit time ratio ${SIZES[1]} ÷ ${SIZES[0]} rows = ${ratio.toFixed(2)} (gate: at most 2)`);
     assert.ok(ratio <= 2, `one arrival at ${SIZES[1]} rows costs ${ratio.toFixed(2)} times one at ${SIZES[0]}`);

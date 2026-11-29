@@ -73,13 +73,14 @@ function Fixture() {
       flushSync(() => setDoc(old => ({ key: old.key + 1, rows: conversation(count) })));
       return count;
     },
-    /** One more row: the arrival's commit time and the reading blocks it rendered, effects included. */
+    /** One more row: the arrival's commit time and the reading blocks it rendered, effects included. The commit
+     * time leaves out the page's own commit hook, which walks every fiber (transcript-arrival.html). */
     async arrive() {
       await settle();
       window.readingRenders.reset();
       const started = performance.now();
       flushSync(() => setDoc(old => ({ ...old, rows: arriving(old.rows) })));
-      const ms = performance.now() - started;
+      const ms = performance.now() - started - window.readingRenders.read().hookMs;
       await settle();
       return { ms, ...window.readingRenders.read() };
     },

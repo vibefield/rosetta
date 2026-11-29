@@ -6,12 +6,15 @@
       // React's commit hook, installed before React loads: it counts the reading
       // blocks each commit renders. A fiber that is the same object as at the last
       // commit was not visited; one visited and flagged with performed work ran.
+      // React calls the hook inside the commit, and its walk visits every fiber of
+      // the tree, so it times itself: the fixture takes that time out of the
+      // commit it measures, which is the reader's and not this page's.
       (() => {
         const PERFORMED_WORK = 1;
         const previousByRoot = new WeakMap();
-        const counts = { blocks: 0, commits: 0 };
+        const counts = { blocks: 0, commits: 0, hookMs: 0 };
         window.readingRenders = {
-          reset() { counts.blocks = 0; counts.commits = 0; },
+          reset() { counts.blocks = 0; counts.commits = 0; counts.hookMs = 0; },
           read() { return { ...counts }; },
         };
         window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
@@ -23,6 +26,7 @@
           onCommitFiberUnmount() {},
           onPostCommitFiberRoot() {},
           onCommitFiberRoot(_renderer, root) {
+            const started = performance.now();
             const previous = previousByRoot.get(root) ?? new Set();
             const current = new Set();
             const stack = [root.current];
@@ -37,6 +41,7 @@
               if (fiber.child !== null) stack.push(fiber.child);
             }
             previousByRoot.set(root, current);
+            counts.hookMs += performance.now() - started;
           },
         };
       })();
