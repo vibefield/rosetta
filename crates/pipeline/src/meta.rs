@@ -368,27 +368,37 @@ pub fn meta_ingest_inventory_into(
     if let Some(ledger) = ledger {
         let mut semantic_ops = ops.clone();
         for op in &mut semantic_ops {
-            if let IngestOp::Runtime(runtime) = op {
+            match op {
                 // Discovery wall time is intentionally insert-only in the
                 // projection and must not turn an otherwise identical bounded
                 // skim into a new durable metadata generation every boot.
-                runtime.discovered_at = 0;
+                IngestOp::Runtime(runtime) => runtime.discovered_at = 0,
+                // A session's stream state here is the projection's own
+                // progress read back (a re-skim never regresses it), and the
+                // ledger's records and seals carry that progress already: a
+                // skim that differs only in it, as the first one after a
+                // build does, is the same snapshot.
+                IngestOp::SessionMeta(session) => session.stream_state = StreamState::Pending,
+                _ => {}
             }
         }
-        let semantic = serde_json::to_vec(&crate::LedgerMetadata::new(semantic_ops, &files))
-            .map_err(|error| {
-                PipelineError::Config(format!("serializing semantic meta key: {error}"))
-            })?;
-        let semantic_key = blake3::hash(&semantic).to_hex().to_string();
+        let semantic = crate::LedgerMetadata::new(semantic_ops, &files);
+        let semantic_key = blake3::hash(&serde_json::to_vec(&semantic).map_err(|error| {
+            PipelineError::Config(format!("serializing semantic meta key: {error}"))
+        })?)
+        .to_hex()
+        .to_string();
+        let entries = semantic_entries(&semantic)?;
         instrument.ledger_write(ledger, |ledger| -> Result<(), PipelineError> {
             let json = serde_json::to_string(&crate::LedgerMetadata::new(ops.clone(), &files))
                 .map_err(|error| {
                     PipelineError::Config(format!("serializing meta ops for the ledger: {error}"))
                 })?;
-            ledger.append_meta_checkpoint_if_changed(
+            ledger.append_meta_checkpoint_unless_held(
                 crate::LEDGER_META_SCHEMA_VERSION,
                 &json,
                 &semantic_key,
+                &entries,
             )?;
             Ok(())
         })?;
@@ -415,6 +425,28 @@ pub fn meta_ingest_inventory_into(
         &report.excluded_sessions,
     )?;
     Ok((report, files))
+}
+
+/// The keys of what a replay of `semantic` applies one by one: each op (an
+/// upsert, so one the last journaled batch already applied changes nothing
+/// replayed after it), and the source requirements as one (a replay keeps
+/// only the last batch's, so they are held only when they are the same).
+/// A batch whose every key the last journaled batch holds is not journaled
+/// again: a reselect that narrows a store's selection skims a part of what
+/// the store holds.
+fn semantic_entries(semantic: &crate::LedgerMetadata) -> Result<Vec<String>, PipelineError> {
+    fn key(kind: &str, value: &impl serde::Serialize) -> Result<String, PipelineError> {
+        let bytes = serde_json::to_vec(value).map_err(|error| {
+            PipelineError::Config(format!("serializing semantic meta entry: {error}"))
+        })?;
+        Ok(format!("{kind}{}", &blake3::hash(&bytes).to_hex()[..32]))
+    }
+    let mut entries = Vec::with_capacity(semantic.ops.len() + 1);
+    for op in &semantic.ops {
+        entries.push(key("o", op)?);
+    }
+    entries.push(key("r", &semantic.required_sources)?);
+    Ok(entries)
 }
 
 /// The bounded skim of one inventory, up to the batch it journals and

@@ -95,7 +95,7 @@ fn taking(root: &Path, sessions: &[&str]) -> serde_json::Value {
 /// A session added to a source while the daemon serves is listed
 /// within the wait, with no restart of the daemon, and a restart afterwards
 /// lists the same sessions. (That the restart reads nothing again is the
-/// ignored case below.)
+/// case below.)
 #[test]
 fn a_session_added_while_running_is_listed_at_once_and_a_restart_lists_the_same() {
     let home = Home::new();
@@ -139,11 +139,8 @@ fn a_session_added_while_running_is_listed_at_once_and_a_restart_lists_the_same(
 }
 
 /// The second half of the case above: the restart after a reload reads nothing again (the
-/// store's ledger keeps its byte count). Red: the first warm start of a store
-/// that takes chosen sessions writes to its ledger whether or not a reload
-/// came first (`a_store_of_chosen_sessions_reads_nothing_again_at_a_warm_start`).
+/// store's ledger keeps its byte count).
 #[test]
-#[ignore = "the first warm start of a store that takes chosen sessions writes to its ledger again"]
 fn a_restart_after_a_reload_reads_nothing_again() {
     let home = Home::new();
     let root = home.root("both", &["basic-chat", "tool-use"]);
@@ -170,9 +167,10 @@ fn a_restart_after_a_reload_reads_nothing_again() {
 }
 
 /// The control of the case above: a store that takes chosen sessions from
-/// its first start reads nothing again at a warm start.
+/// its first start reads nothing again at a warm start, the first one
+/// included (its build leaves the head of the metadata it journaled, and the
+/// warm skim differs from the build's only in the sessions' progress).
 #[test]
-#[ignore = "the first warm start of a store that takes chosen sessions writes to its ledger again"]
 fn a_store_of_chosen_sessions_reads_nothing_again_at_a_warm_start() {
     let home = Home::new();
     let root = home.root("both", &["basic-chat", "tool-use"]);
@@ -819,11 +817,10 @@ fn a_named_session_no_file_carries_is_pending_when_its_store_starts_again() {
 
 /// A reload that narrows a store and one that widens it back to what it
 /// already holds read nothing new: the store's ledger keeps its byte count
-/// across both, and across the start after them. Red: each reselect's
-/// admission journals its metadata batch again (about 800 bytes a reload,
-/// no raw record), as the first warm start of the case above does.
+/// across both, and across the start after them: the narrowed admission's
+/// metadata is a part of what the ledger last journaled, and the widened
+/// one is that again.
 #[test]
-#[ignore = "a reselect's admission journals its metadata batch again"]
 fn a_reload_that_reads_nothing_new_writes_nothing_to_the_ledger() {
     let home = Home::new();
     let root = home.root("both", &["basic-chat", "tool-use"]);
@@ -831,9 +828,6 @@ fn a_reload_that_reads_nothing_new_writes_nothing_to_the_ledger() {
         json!([{ "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION, TOOL_SESSION])] }]);
     home.write_record(both.clone());
     let ledger = home.store("alpha").join("store.ledger");
-    // Two starts first: the first warm start writes once more
-    // (`a_store_of_chosen_sessions_reads_nothing_again_at_a_warm_start`).
-    succeeded(&home.serve_once(&[]));
     succeeded(&home.serve_once(&[]));
     let settled = bytes_under(&ledger);
 
