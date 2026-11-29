@@ -208,6 +208,126 @@ fn semantic_meta_head_skips_identical_warm_snapshots() {
     assert_eq!(meta, ["[{\"run\":1}]", "[{\"run\":3}]"]);
 }
 
+fn meta_payloads(dir: &Path) -> Vec<String> {
+    scan(dir)
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            LedgerEntry::Meta { payload, .. } => Some(payload),
+            _ => None,
+        })
+        .collect()
+}
+
+fn keys(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+/// A private ledger journals every snapshot, and its final flush installs the
+/// head of the last one, so the first ordinary writer after it does not
+/// journal that snapshot again.
+#[test]
+fn a_private_ledger_installs_its_last_meta_head_at_its_final_flush() {
+    for asynchronous in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let mut ledger = Ledger::open(dir.path()).unwrap().defer_sync_until_flush();
+        if asynchronous {
+            ledger = ledger.into_async_bounded(1024);
+        }
+        let entries = keys(&["oa", "ob", "r"]);
+        assert!(
+            ledger
+                .append_meta_checkpoint_unless_held(2, "[{\"run\":1}]", "built", &entries)
+                .unwrap()
+        );
+        assert!(
+            !dir.path().join(META_HEAD).exists(),
+            "a head before the barrier"
+        );
+        ledger.flush().unwrap();
+        assert!(dir.path().join(META_HEAD).exists(), "async={asynchronous}");
+        drop(ledger);
+
+        let mut warm = Ledger::open(dir.path()).unwrap();
+        assert!(
+            !warm
+                .append_meta_checkpoint_unless_held(2, "[{\"run\":2}]", "built", &entries)
+                .unwrap(),
+            "async={asynchronous}"
+        );
+        assert_eq!(meta_payloads(dir.path()), ["[{\"run\":1}]"]);
+    }
+}
+
+/// A plain metadata frame after a private checkpoint leaves no head behind:
+/// the head would name a snapshot that is not the last one journaled.
+#[test]
+fn a_plain_meta_frame_after_a_private_checkpoint_installs_no_head() {
+    let dir = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(dir.path()).unwrap().defer_sync_until_flush();
+    ledger
+        .append_meta_checkpoint_unless_held(2, "[{\"run\":1}]", "built", &keys(&["r"]))
+        .unwrap();
+    ledger.append_meta(2, "[]").unwrap();
+    ledger.flush().unwrap();
+    assert!(!dir.path().join(META_HEAD).exists());
+}
+
+/// A snapshot every one of whose entries the last journaled one holds is not
+/// journaled, and the head keeps naming the last one; one with an entry the
+/// last one lacks is.
+#[test]
+fn a_snapshot_the_last_one_holds_is_not_journaled_again() {
+    let dir = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    let write = |ledger: &mut Ledger, run: u32, key: &str, entries: &[&str]| {
+        ledger
+            .append_meta_checkpoint_unless_held(
+                2,
+                &format!("[{{\"run\":{run}}}]"),
+                key,
+                &keys(entries),
+            )
+            .unwrap()
+    };
+    assert!(write(&mut ledger, 1, "ab", &["oa", "ob", "r"]));
+    // A part of it: held.
+    assert!(!write(&mut ledger, 2, "a", &["oa", "r"]));
+    // It again: held by its key, which the head still names.
+    assert!(!write(&mut ledger, 3, "ab", &["ob", "oa", "r"]));
+    // Another schema holds nothing of it.
+    assert!(
+        ledger
+            .append_meta_checkpoint_unless_held(3, "[{\"run\":4}]", "a", &keys(&["oa", "r"]))
+            .unwrap()
+    );
+    assert!(write(&mut ledger, 5, "ac", &["oa", "oc", "r"]));
+    // The head now names that one, which lacks `ob`.
+    assert!(write(&mut ledger, 6, "ab", &["oa", "ob", "r"]));
+    // Without entries only the key holds it.
+    assert!(
+        !ledger
+            .append_meta_checkpoint_if_changed(2, "[{\"run\":7}]", "ab")
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .append_meta_checkpoint_if_changed(2, "[{\"run\":8}]", "a")
+            .unwrap()
+    );
+    assert_eq!(
+        meta_payloads(dir.path()),
+        [
+            "[{\"run\":1}]",
+            "[{\"run\":4}]",
+            "[{\"run\":5}]",
+            "[{\"run\":6}]",
+            "[{\"run\":8}]"
+        ]
+    );
+}
+
 #[test]
 fn write_stats_split_frames_flush_and_sync_without_changing_the_ledger() {
     let dir = TempDir::new().unwrap();

@@ -191,6 +191,11 @@ pub struct Ledger {
     unsynced_directories: Vec<PathBuf>,
     write_stats: LedgerWriteStats,
     async_backend: Option<AsyncBackend>,
+    /// The meta head of the last metadata checkpoint a private ledger
+    /// journaled, installed once [`Ledger::flush`] has made it durable. A
+    /// plain [`Ledger::append_meta`] after it drops it: the head would then
+    /// name a snapshot that is not the last one journaled.
+    pending_meta_head: Option<String>,
 }
 
 impl Ledger {
@@ -221,6 +226,7 @@ impl Ledger {
             unsynced_directories,
             write_stats: LedgerWriteStats::default(),
             async_backend: None,
+            pending_meta_head: None,
         })
     }
 
@@ -424,6 +430,7 @@ impl Ledger {
 
     /// Append a version-routed serialized meta-ops batch.
     pub fn append_meta(&mut self, schema_version: u32, ops_json: &str) -> Result<(), CaptureError> {
+        self.pending_meta_head = None;
         if self.async_backend.is_some() {
             return self.send_async(AsyncCommand::Meta {
                 schema_version,
@@ -442,31 +449,64 @@ impl Ledger {
     }
 
     /// Journal a metadata snapshot only when its caller-supplied semantic key
-    /// changed. The sidecar is merely an optimization: the ledger checkpoint
-    /// becomes durable first, then the key is atomically installed. A crash in
-    /// between can cause one duplicate meta frame on restart, never missing
-    /// recovery evidence. Private/deferred and async ledgers conservatively
-    /// append because their one final durability barrier has not happened yet.
+    /// changed: [`Ledger::append_meta_checkpoint_unless_held`] with no
+    /// entries.
     pub fn append_meta_checkpoint_if_changed(
         &mut self,
         schema_version: u32,
         ops_json: &str,
         semantic_key: &str,
     ) -> Result<bool, CaptureError> {
+        self.append_meta_checkpoint_unless_held(schema_version, ops_json, semantic_key, &[])
+    }
+
+    /// Journal a metadata snapshot unless the last one journaled already
+    /// holds it: its caller-supplied semantic key is the last one's, or every
+    /// one of its `entries` (caller-supplied keys of the parts a replay
+    /// applies one by one, which only the caller can name) is among the last
+    /// one's. A snapshot held either way would change nothing replayed after
+    /// the last one, so it is not written and the head keeps naming the last
+    /// one. Answers whether it was written.
+    ///
+    /// The head is a sidecar and merely an optimization: the ledger checkpoint
+    /// becomes durable first, then the head is atomically installed. A crash
+    /// in between can cause one duplicate meta frame on restart, never missing
+    /// recovery evidence. Private/deferred and async ledgers conservatively
+    /// append, because their one final durability barrier has not happened
+    /// yet; that barrier ([`Ledger::flush`]) then installs the head of the
+    /// last snapshot they journaled, so the first warm start after a private
+    /// build does not journal the same snapshot again.
+    pub fn append_meta_checkpoint_unless_held(
+        &mut self,
+        schema_version: u32,
+        ops_json: &str,
+        semantic_key: &str,
+        entries: &[String],
+    ) -> Result<bool, CaptureError> {
+        let head = meta_head(schema_version, semantic_key, entries);
         if self.async_backend.is_some() || self.defer_checkpoint_sync {
             self.append_meta(schema_version, ops_json)?;
             self.checkpoint()?;
+            self.pending_meta_head = Some(head);
             return Ok(true);
         }
 
-        let head = format!("{schema_version}:{semantic_key}\n");
         let path = self.dir.join(META_HEAD);
-        if std::fs::read(&path).is_ok_and(|current| current == head.as_bytes()) {
+        if std::fs::read(&path)
+            .is_ok_and(|current| meta_head_holds(&current, schema_version, &head, entries))
+        {
             return Ok(false);
         }
 
         self.append_meta(schema_version, ops_json)?;
         self.checkpoint()?;
+        self.install_meta_head(&head)?;
+        Ok(true)
+    }
+
+    /// Install `head` as this ledger's meta head, atomically.
+    fn install_meta_head(&self, head: &str) -> Result<(), CaptureError> {
+        let path = self.dir.join(META_HEAD);
         let temporary = self
             .dir
             .join(format!("{META_HEAD}.tmp-{}", std::process::id()));
@@ -487,8 +527,16 @@ impl Ledger {
         std::fs::rename(&temporary, &path)
             .map_err(|error| io_error("installing meta head", &path, error))?;
         sync_directory(&self.dir)
-            .map_err(|error| io_error("syncing meta head directory", &self.dir, error))?;
-        Ok(true)
+            .map_err(|error| io_error("syncing meta head directory", &self.dir, error))
+    }
+
+    /// Install the head a private ledger's last metadata checkpoint left,
+    /// once a durability barrier has covered it.
+    fn install_pending_meta_head(&mut self) -> Result<(), CaptureError> {
+        match self.pending_meta_head.take() {
+            Some(head) => self.install_meta_head(&head),
+            None => Ok(()),
+        }
     }
 
     /// Cross one projection checkpoint. Live/default synchronous ledgers make
@@ -511,7 +559,8 @@ impl Ledger {
     /// sync barrier, including for private ledgers with deferred checkpoints.
     pub fn flush(&mut self) -> Result<(), CaptureError> {
         if self.async_backend.is_some() {
-            return self.finish_async();
+            self.finish_async()?;
+            return self.install_pending_meta_head();
         }
         self.flush_buffer()?;
 
@@ -549,7 +598,8 @@ impl Ledger {
             synced.map_err(|error| io_error("syncing directory", path, error))?;
         }
         self.unsynced_directories.clear();
-        self.rotate_if_needed(true)
+        self.rotate_if_needed(true)?;
+        self.install_pending_meta_head()
     }
 
     fn flush_buffer(&mut self) -> Result<(), CaptureError> {
@@ -829,6 +879,41 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn sync_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// A meta head: its first line names the snapshot's schema and semantic key
+/// (the whole head of a ledger written before entries were kept), and each
+/// further line one of its entries, sorted and once each.
+fn meta_head(schema_version: u32, semantic_key: &str, entries: &[String]) -> String {
+    let mut head = format!("{schema_version}:{semantic_key}\n");
+    for entry in entries.iter().collect::<std::collections::BTreeSet<_>>() {
+        head.push_str(entry);
+        head.push('\n');
+    }
+    head
+}
+
+/// Whether the installed head `current` holds the snapshot whose head is
+/// `head`: the same first line, or the same schema and every one of
+/// `entries` among the installed head's entries.
+fn meta_head_holds(current: &[u8], schema_version: u32, head: &str, entries: &[String]) -> bool {
+    let Ok(current) = std::str::from_utf8(current) else {
+        return false;
+    };
+    let first = |text: &str| text.split_inclusive('\n').next().map(str::to_owned);
+    if first(current).is_some_and(|line| first(head) == Some(line)) {
+        return true;
+    }
+    let mut lines = current.lines();
+    if entries.is_empty()
+        || !lines
+            .next()
+            .is_some_and(|line| line.starts_with(&format!("{schema_version}:")))
+    {
+        return false;
+    }
+    let held: std::collections::HashSet<&str> = lines.collect();
+    entries.iter().all(|entry| held.contains(entry.as_str()))
 }
 
 fn segment_name(seq: u64) -> String {
