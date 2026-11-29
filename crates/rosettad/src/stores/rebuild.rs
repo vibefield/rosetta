@@ -197,13 +197,26 @@ pub(crate) fn rebuild_locked(
         // from its first byte at the next start, and its records written to
         // the ledger a second time. Each file that still holds exactly what
         // the ledger replayed gets its tail now; any other keeps the cursor
-        // the replay wrote.
+        // the replay wrote. The file is read where the store's source walks
+        // it: a kind's own root (`~/.claude`) is the home's.
+        let walked = record
+            .store(name)
+            .and_then(|store| {
+                store
+                    .sources
+                    .iter()
+                    .find(|source| source.runtime_id == entry.runtime.id)
+            })
+            .map_or_else(
+                || std::path::PathBuf::from(&entry.runtime.data_root),
+                |source| source.walk_root.clone(),
+            );
         let reattached = report
             .restored_prefixes
             .reattach(
                 entry.adapter,
                 &entry.runtime,
-                Path::new(&entry.runtime.data_root),
+                &walked,
                 &mut store,
                 &IngestOptions {
                     cancel: cancel.clone(),

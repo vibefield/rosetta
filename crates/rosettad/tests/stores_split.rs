@@ -236,6 +236,71 @@ fn a_split_left_half_done_is_redone_and_the_old_set_is_kept_as_it_was() {
     assert!(home.stores_root().join("split.json").is_file());
 }
 
+/// `rosettad ledger verify --json` over a ledger root: each runtime's raw
+/// record count and source-set digest, by its directory name.
+fn ledger_runtimes(ledger: &Path) -> BTreeMap<String, (u64, String)> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rosettad"))
+        .args(["ledger", "verify", "--json", "--ledger"])
+        .arg(ledger)
+        .output()
+        .unwrap();
+    let stdout = succeeded(&output);
+    let report: serde_json::Value = stdout
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    report["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|runtime| {
+            (
+                runtime["runtime"].as_str().unwrap().to_string(),
+                (
+                    runtime["rawRecords"].as_u64().unwrap(),
+                    runtime["sourceSetDigest"].as_str().unwrap().to_string(),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// The start that splits reads no source again in a store built from the
+/// old ledger: right after its rebuild, the store's warm start finds every
+/// cursor at its file's tail, so each runtime's ledger holds exactly the raw
+/// records the old one held for it. A further start writes nothing.
+#[test]
+fn the_start_that_splits_reads_no_source_again() {
+    let home = Home::new();
+    let (one, _two) = legacy_index(&home);
+    let old = ledger_runtimes(&home.db.with_extension("ledger"));
+    write_stores(&home, &one);
+    succeeded(&home.serve_once(&[]));
+    for name in ["alpha", "beta"] {
+        let runtimes = ledger_runtimes(&home.store(name).join("store.ledger"));
+        assert_eq!(runtimes.len(), 1, "{name}: {runtimes:?}");
+        for (runtime, counted) in &runtimes {
+            assert!(counted.0 > 0, "{name}: {runtimes:?}");
+            assert_eq!(
+                Some(counted),
+                old.get(runtime),
+                "{name}: the start that split read {runtime} again; old {old:?}"
+            );
+        }
+    }
+    let ledgers: Vec<_> = ["alpha", "beta"]
+        .iter()
+        .map(|name| files(&home.store(name).join("store.ledger")))
+        .collect();
+    succeeded(&home.serve_once(&[]));
+    for (name, before) in ["alpha", "beta"].iter().zip(&ledgers) {
+        assert!(
+            &files(&home.store(name).join("store.ledger")) == before,
+            "{name}: the start after the split wrote to its ledger"
+        );
+    }
+}
+
 /// A split that cannot copy (a runtime ledger of the old index it cannot
 /// name) fails its stores alone and never ends: the old projection goes on
 /// answering every session it holds, and its delete is refused while the
