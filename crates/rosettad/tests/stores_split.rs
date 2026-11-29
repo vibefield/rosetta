@@ -301,14 +301,15 @@ fn the_start_that_splits_reads_no_source_again() {
     }
 }
 
-/// A split that cannot copy (a runtime ledger of the old index it cannot
-/// name) fails its stores alone and never ends: the old projection goes on
-/// answering every session it holds, and its delete is refused while the
-/// split runs.
+/// A runtime ledger of the old index the split cannot name is passed over,
+/// with a line that says so, and the stores are built from every other one:
+/// one directory never holds the others back. What it holds stays in the
+/// remnant, which is counted and kept.
 #[test]
-fn a_split_that_cannot_copy_keeps_the_old_index_served_and_its_delete_refused() {
+fn a_runtime_ledger_the_split_cannot_name_is_left_in_the_remnant_and_the_others_are_built() {
     let home = Home::new();
-    let (one, _two) = legacy_index(&home);
+    let (one, two) = legacy_index(&home);
+    let unassigned = sessions_of_root(&home.db, &two);
     // A runtime ledger with no stamp and no name the registry knows: the
     // split refuses to guess whose it is.
     std::fs::create_dir_all(
@@ -319,13 +320,298 @@ fn a_split_that_cannot_copy_keeps_the_old_index_served_and_its_delete_refused() 
     .unwrap();
     write_stores(&home, &one);
 
-    let daemon = home.spawn(&[]);
-    let stores = daemon.wait_for("/api/stores", "every store of the split failed", |stores| {
-        stores["stores"]
-            .as_array()
-            .unwrap()
+    let mut daemon = home.spawn(&[]);
+    let stores = daemon.wait_for("/api/stores", "the split done", |stores| {
+        stores["split"]["state"] == "done"
+            && stores["stores"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["state"] == "live")
+    });
+    assert_eq!(
+        stores["split"]["unassigned_sessions"], unassigned,
+        "{stores}"
+    );
+    assert_eq!(stores["legacy"]["state"], "kept", "{stores}");
+    assert!(
+        daemon
+            .stdout()
             .iter()
-            .all(|row| row["state"] == "failed")
+            .any(|line| line.starts_with("split: ") && line.contains("claude-code~000000000000")),
+        "{:?}",
+        daemon.stdout()
+    );
+    drop(daemon);
+    assert_eq!(
+        projection_native_sessions(&home.store("beta").join("store.db")),
+        [TOOL_SESSION]
+    );
+}
+
+/// The old set put back at today's paths and `split.json` set aside: what a
+/// start stopped after its last store was built (every `split-done`
+/// written) and before the end leaves on disk.
+fn undo_the_end(home: &Home) {
+    let legacy = home.stores_root().join(".legacy");
+    let parent = home.db.parent().unwrap().to_path_buf();
+    for entry in std::fs::read_dir(&legacy).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::rename(entry.path(), parent.join(entry.file_name())).unwrap();
+    }
+    std::fs::remove_dir(&legacy).unwrap();
+    std::fs::rename(
+        home.stores_root().join("split.json"),
+        home.path().join("split.json.aside"),
+    )
+    .unwrap();
+    assert!(home.db.is_file());
+}
+
+fn split_end(home: &Home) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(home.stores_root().join("split.json")).unwrap()).unwrap()
+}
+
+/// The native ids of the old index's top-level sessions read from `root`.
+fn natives_of_root(db: &Path, root: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT s.native_session_id FROM session s JOIN agent_runtime r ON r.id = s.runtime_id
+             WHERE s.id = s.root_session_id AND r.data_root = ?1",
+        )
+        .unwrap();
+    statement
+        .query_map([root.to_str().unwrap()], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Every store built and the end not written: the start that writes it
+/// counts what no store took from the disk, as the first start would have.
+/// Without that it wrote 0, and a host that clears a remnant of nothing
+/// would clear the only copy of those sessions.
+#[test]
+fn a_split_ended_by_a_later_start_counts_what_no_store_took() {
+    let home = Home::new();
+    let (one, two) = legacy_index(&home);
+    let unassigned = sessions_of_root(&home.db, &two);
+    assert!(unassigned > 0);
+    write_stores(&home, &one);
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(split_end(&home)["unassigned_sessions"], unassigned);
+    for name in ["alpha", "beta", "gamma"] {
+        assert!(home.store(name).join("split-done").is_file(), "{name}");
+    }
+    undo_the_end(&home);
+
+    let daemon = home.spawn(&[]);
+    let stores = daemon.wait_for("/api/stores", "the split done", |stores| {
+        stores["split"]["state"] == "done"
+    });
+    drop(daemon);
+    assert_eq!(
+        stores["split"]["unassigned_sessions"], unassigned,
+        "{stores}"
+    );
+    assert_eq!(split_end(&home)["unassigned_sessions"], unassigned);
+}
+
+/// A start stopped inside the end, after the projection moved and before the
+/// rest of the old set did: the next start finishes the move and records the
+/// end, so nothing of the old set is left at today's paths.
+#[test]
+fn an_end_stopped_after_its_first_move_is_finished_by_the_next_start() {
+    let home = Home::new();
+    let (one, two) = legacy_index(&home);
+    let unassigned = sessions_of_root(&home.db, &two);
+    write_stores(&home, &one);
+    succeeded(&home.serve_once(&[]));
+    undo_the_end(&home);
+    let legacy = home.stores_root().join(".legacy");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::rename(&home.db, legacy.join("rosetta.db")).unwrap();
+
+    succeeded(&home.serve_once(&[]));
+    let mut left: Vec<String> = std::fs::read_dir(home.db.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["rosetta.db.lock", "rosetta.db.stores"], "{left:?}");
+    assert!(legacy.join("rosetta.ledger").is_dir());
+    assert_eq!(split_end(&home)["unassigned_sessions"], unassigned);
+}
+
+/// A split stopped with alpha built and beta begun, then a record changed
+/// before the next start: a session beta was to get now goes first to
+/// alpha, which is built and does not hold it, and its agent file is gone.
+/// It is held by no store, so it is counted.
+#[test]
+fn a_changed_record_never_leaves_a_session_no_store_holds_uncounted() {
+    let home = Home::new();
+    let (one, two) = legacy_index(&home);
+    let natives_two = natives_of_root(&home.db, &two);
+    assert!(!natives_two.is_empty());
+    let three = home.root("three", &["basic-chat"]);
+    // Beta takes roots one and two; alpha the home's root.
+    home.write_record(json!([
+        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
+        { "name": "beta", "sources": [
+            { "kind": "claude-code", "root": one },
+            { "kind": "claude-code", "root": two },
+        ] },
+        { "name": "gamma", "sources": [{ "kind": "claude-code", "root": three }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(split_end(&home)["unassigned_sessions"], 0);
+    undo_the_end(&home);
+    // Beta was not finished: its folder is as the copy began it.
+    std::fs::rename(
+        home.store("beta").join("split-done"),
+        home.path().join("beta-split-done.aside"),
+    )
+    .unwrap();
+    assert!(home.store("beta").join("split-started").is_file());
+    // Root two moves to alpha, and the agent's files of root two are gone.
+    home.write_record(json!([
+        { "name": "alpha", "sources": [
+            { "kind": "claude-code" },
+            { "kind": "claude-code", "root": two },
+        ] },
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": one }] },
+        { "name": "gamma", "sources": [{ "kind": "claude-code", "root": three }] },
+    ]));
+    std::fs::rename(&two, home.path().join("two-gone")).unwrap();
+
+    let daemon = home.spawn(&[]);
+    let stores = daemon.wait_for("/api/stores", "the split done", |stores| {
+        stores["split"]["state"] == "done"
+            && stores["stores"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["state"] == "live")
+    });
+    let listed = daemon.get("/api/sessions");
+    drop(daemon);
+    let natives: Vec<&str> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["native_session_id"].as_str().unwrap())
+        .collect();
+    let missing = natives_two
+        .iter()
+        .filter(|native| !natives.contains(&native.as_str()))
+        .count();
+    assert!(missing > 0, "{listed}");
+    assert_eq!(stores["split"]["unassigned_sessions"], missing, "{stores}");
+}
+
+/// An old ledger whose projection is gone (a first projection that was
+/// never published, or an interrupted recovery's left half) is split all the
+/// same: each store is built from it, nothing is served as `_legacy`
+/// meanwhile, and the end moves it aside and counts what no store took.
+#[test]
+fn an_old_ledger_without_its_projection_is_split_from_and_counted() {
+    let home = Home::new();
+    let (one, two) = legacy_index(&home);
+    let unassigned = sessions_of_root(&home.db, &two);
+    let aside = home.path().join("projection-aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    for entry in std::fs::read_dir(home.db.parent().unwrap()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("rosetta.db") && name != "rosetta.db.lock" {
+            std::fs::rename(entry.path(), aside.join(&name)).unwrap();
+        }
+    }
+    write_stores(&home, &one);
+    // Only the ledger has the tool-use session now.
+    std::fs::rename(
+        transcript(&one, TOOL_SESSION),
+        home.path().join("moved-away.jsonl"),
+    )
+    .unwrap();
+
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(
+        projection_native_sessions(&home.store("beta").join("store.db")),
+        [TOOL_SESSION]
+    );
+    assert!(!home.db.with_extension("ledger").exists());
+    assert!(home.stores_root().join(".legacy/rosetta.ledger").is_dir());
+    assert_eq!(split_end(&home)["unassigned_sessions"], unassigned);
+}
+
+/// `<db>.restart.json`: the marker of a recovery of an incomplete first
+/// projection that a start interrupted. It is finished before the split
+/// decides anything: the set it names is retired whole, and the split is
+/// decided on what is left (here nothing, so no split runs).
+#[test]
+fn an_interrupted_recovery_of_the_old_index_is_finished_before_the_split() {
+    let home = Home::new();
+    let (one, _two) = legacy_index(&home);
+    let data = home.db.parent().unwrap().to_path_buf();
+    let recovery = data.join("recovery/interrupted");
+    std::fs::create_dir_all(&recovery).unwrap();
+    std::fs::write(
+        data.join("rosetta.db.restart.json"),
+        serde_json::to_vec(&json!({
+            "format": 1,
+            "projection": "rosetta.db",
+            "reason": "canonical_ready=false",
+            "recovery": "interrupted",
+            "artifacts": ["rosetta.db", "rosetta.ledger"],
+            "enabled_agents": [],
+            "enrolled_runtimes": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // The recovery moved the projection, then stopped before the ledger.
+    std::fs::rename(&home.db, recovery.join("rosetta.db")).unwrap();
+    write_stores(&home, &one);
+
+    let output = home.serve_once(&[]);
+    succeeded(&output);
+    assert!(!data.join("rosetta.db.restart.json").exists());
+    assert!(recovery.join("rosetta.ledger").is_dir());
+    assert!(!home.db.with_extension("ledger").exists());
+    assert!(!home.stores_root().join("split.json").exists());
+    assert!(!home.stores_root().join(".legacy").exists());
+    assert_eq!(
+        projection_native_sessions(&home.store("beta").join("store.db")),
+        [TOOL_SESSION]
+    );
+}
+
+/// A store whose folder the split cannot write is failed alone: every other
+/// store is built from the old ledger and goes live, the split keeps
+/// running with the old projection served, and the remnant's delete is
+/// refused while it runs.
+#[cfg(unix)]
+#[test]
+fn a_store_the_split_cannot_write_fails_alone_and_the_split_keeps_running() {
+    let home = Home::new();
+    let (one, _two) = legacy_index(&home);
+    write_stores(&home, &one);
+    // Beta's folder is a link to nowhere: it can be neither read nor made.
+    std::fs::create_dir_all(home.stores_root()).unwrap();
+    std::os::unix::fs::symlink(home.path().join("nowhere"), home.store("beta")).unwrap();
+
+    let daemon = home.spawn(&[]);
+    let stores = daemon.wait_for("/api/stores", "alpha and gamma live", |stores| {
+        ["alpha", "gamma"].iter().all(|name| {
+            stores["stores"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == *name && row["state"] == "live")
+        })
     });
     assert_eq!(stores["split"]["state"], "running", "{stores}");
     assert_eq!(stores["legacy"]["state"], "serving", "{stores}");
@@ -342,4 +628,8 @@ fn a_split_that_cannot_copy_keeps_the_old_index_served_and_its_delete_refused() 
     drop(daemon);
     assert!(home.db.is_file());
     assert!(!home.stores_root().join("split.json").exists());
+    assert_eq!(
+        projection_native_sessions(&home.store("alpha").join("store.db")),
+        [BASIC_SESSION]
+    );
 }

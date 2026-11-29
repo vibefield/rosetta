@@ -199,7 +199,7 @@ pub(crate) fn serve_stores(daemon: Daemon) -> Result<(), String> {
     );
     let mut retired_handles = Vec::new();
     if let Some(split) = legacy {
-        match serve_read_only(split.legacy_db(), LEGACY, &hub, &stores) {
+        match serve_read_only(&split.legacy_db(), LEGACY, &hub, &stores) {
             Ok(Some(handle)) => {
                 split.set_legacy_served(true);
                 retired_handles.push(Arc::new(handle));
@@ -380,12 +380,16 @@ fn rebuild_alone(
     if let Some(split) = split {
         // The first store of the split to get the turn copies every store's
         // part of the old ledger; a store given nothing builds from its
-        // sources, as a new store does.
-        let copied = split.copy_once(record, &stop);
+        // sources, as a new store does, and one the copy could not write
+        // fails alone.
+        let copied = split.copy_once(record, &stop, name);
         if stop.load(Ordering::SeqCst) {
             return Ok(false);
         }
-        if !copied?.contains(name) {
+        if let Some(error) = copied.failed.get(name) {
+            return Err(error.clone());
+        }
+        if !copied.stores.contains(name) {
             split.built(name)?;
             return Ok(true);
         }

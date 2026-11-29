@@ -33,8 +33,23 @@
 //! Interrupted, the next start finds no `split.json` and redoes every store
 //! that has no `split-done`: a folder the split began (`split-started`) is
 //! removed and built again, so a half-copied ledger is never kept. The old
-//! set is only read, so it is byte for byte what it was. The split is one
-//! way: no older daemon reads the data root afterwards.
+//! set is only read, so it is byte for byte what it was. Whatever of the old
+//! set is still at today's paths, or under `.legacy` with no `split.json`
+//! (an end stopped part way), the split is running: the end moves what is
+//! left. The split is one way: no older daemon reads the data root
+//! afterwards.
+//!
+//! The end counts `unassigned_sessions` from the disk, never from the copy
+//! alone: every top-level session of the old projection or the old ledger
+//! that no store's projection holds. A start that only ends the split, a
+//! store kept as it was, a record changed between two starts of one split:
+//! each is counted the same. When part of the old set cannot be read and the
+//! count found nothing, it says one, so the remnant is never taken for empty.
+//!
+//! A runtime ledger the copy cannot name or read is passed over with a line:
+//! its sessions stay in the remnant and are counted. A store the copy cannot
+//! write fails alone (it keeps `split-started`, so the next start builds it
+//! again); the others are built and join.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -48,10 +63,11 @@ use rosetta_protocol::{LegacyState, LegacyStore, SplitState, StoreSplit};
 use rosetta_server::StoreSelection;
 use serde_json::json;
 
-use crate::runtime_ledger::{ledger_runtimes, open_runtime_ledger};
+use crate::runtime_ledger::{ledger_runtimes_each, open_runtime_ledger};
 use crate::stores::Record;
 use crate::stores::paths::{LegacyPaths, StorePaths, stores_root};
 use crate::stores::selection_impl::RecordSelection;
+use crate::stores::set::Stores;
 
 /// `<db>.stores/split.json`: the split's end.
 pub(crate) const SPLIT_FILE: &str = "split.json";
@@ -78,11 +94,32 @@ struct State {
     built: BTreeSet<String>,
     /// Stores rebuilt and joined.
     joined: BTreeSet<String>,
+    /// While running, what the copy's plan gave no store; at the end, the
+    /// count from the disk.
     unassigned: u64,
     /// Whether `_legacy` is in the served set.
     legacy_served: bool,
     /// The remnant's size, once measured.
     legacy_bytes: Option<u64>,
+    /// What the copy of this start read of the old ledger.
+    ledgered: Option<Ledgered>,
+}
+
+/// The old ledger's top-level sessions, as a walk of it found them.
+#[derive(Debug, Clone, Default)]
+struct Ledgered {
+    roots: BTreeSet<String>,
+    /// A runtime ledger the walk could not name or read.
+    unread: bool,
+}
+
+/// What the copy gave the stores this start builds.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Copied {
+    /// The stores the copy gave a ledger.
+    pub(crate) stores: BTreeSet<String>,
+    /// The stores the copy could not write, with the error: each fails alone.
+    pub(crate) failed: BTreeMap<String, String>,
 }
 
 /// The split of this start, shared by the stores' engine threads, the list
@@ -98,7 +135,7 @@ pub(crate) struct Split {
     builds: BTreeSet<String>,
     state: Mutex<State>,
     /// The copy, made once by the first store that gets the build turn.
-    copy: Mutex<Option<Result<BTreeSet<String>, String>>>,
+    copy: Mutex<Option<Copied>>,
 }
 
 /// The old index's ledger: today's function of `--db`.
@@ -107,18 +144,41 @@ pub(crate) fn legacy_ledger(db: &Path) -> PathBuf {
 }
 
 /// Look at the data root before any engine starts: the split this start runs,
-/// a remnant an earlier start left, or nothing.
+/// a remnant an earlier start left, or nothing. The caller holds the home's
+/// projection lock.
 pub(crate) fn run_if_needed(db: &Path, record: &Record) -> Result<Option<Split>, String> {
     if record.format1.is_some() {
         return Ok(None);
     }
+    // A recovery of an incomplete first projection that a start interrupted
+    // is finished before the split decides anything: the set it names is
+    // retired whole, and the split is decided on what is left.
+    if crate::sidecar(db, ".restart.json").exists() {
+        match crate::recovery::restart_incomplete_projection(db, &legacy_ledger(db)) {
+            Ok(Some(recovery)) => println!(
+                "recovery: archived incomplete projection at {} before the split",
+                recovery.path.display()
+            ),
+            Ok(None) => {}
+            Err(error) => {
+                println!(
+                    "split: not run; the interrupted recovery of {} did not finish: {error}",
+                    db.display()
+                );
+                return Ok(None);
+            }
+        }
+    }
     let root = stores_root(db);
-    if !db.is_file() || root.join(SPLIT_FILE).exists() {
-        let legacy = LegacyPaths::of(db, &legacy_ledger(db));
+    let legacy = LegacyPaths::of(db, &legacy_ledger(db));
+    if root.join(SPLIT_FILE).exists() {
         if !legacy.folder.is_dir() {
             return Ok(None);
         }
         return Ok(Some(Split::new(db, record, BTreeSet::new(), Phase::Kept)));
+    }
+    if !left_behind(db, &legacy) {
+        return Ok(None);
     }
     let mut builds = BTreeSet::new();
     for store in &record.stores {
@@ -154,6 +214,17 @@ pub(crate) fn run_if_needed(db: &Path, record: &Record) -> Result<Option<Split>,
     Ok(Some(Split::new(db, record, builds, Phase::Running)))
 }
 
+/// Whether anything of an old index is left for a split to take: its
+/// projection or its ledger (or a staged generation of it) at today's
+/// paths, or an end that began moving it under `.legacy`.
+fn left_behind(db: &Path, legacy: &LegacyPaths) -> bool {
+    let ledger = legacy_ledger(db);
+    db.is_file()
+        || ledger.is_dir()
+        || crate::cold_stage::staged_path(&ledger).is_ok_and(|staged| staged.is_dir())
+        || legacy.folder.is_dir()
+}
+
 fn folder_holds_anything(folder: &Path) -> bool {
     std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some())
 }
@@ -178,6 +249,7 @@ impl Split {
                 unassigned: 0,
                 legacy_served: false,
                 legacy_bytes,
+                ledgered: None,
             }),
             copy: Mutex::new(None),
         }
@@ -192,9 +264,38 @@ impl Split {
         self.state().phase == Phase::Running
     }
 
-    /// The old projection, served as `_legacy` while the split runs.
-    pub(crate) fn legacy_db(&self) -> &Path {
-        &self.db
+    /// The old projection, served as `_legacy` while the split runs: at
+    /// today's path, or under `.legacy` when an end began moving the set.
+    pub(crate) fn legacy_db(&self) -> PathBuf {
+        self.projection_now().unwrap_or_else(|| self.db.clone())
+    }
+
+    /// Where the old projection is now, if anywhere.
+    fn projection_now(&self) -> Option<PathBuf> {
+        if self.db.is_file() {
+            return Some(self.db.clone());
+        }
+        let moved = self.moved(&self.db)?;
+        moved.is_file().then_some(moved)
+    }
+
+    /// Where the old ledger is now: at today's path, or under `.legacy`.
+    fn ledger_now(&self) -> PathBuf {
+        if self.legacy_ledger.is_dir() {
+            return self.legacy_ledger.clone();
+        }
+        self.moved(&self.legacy_ledger)
+            .filter(|moved| moved.is_dir())
+            .unwrap_or_else(|| self.legacy_ledger.clone())
+    }
+
+    /// Where the end moves `part` of the old set.
+    fn moved(&self, part: &Path) -> Option<PathBuf> {
+        Some(
+            LegacyPaths::of(&self.db, &self.legacy_ledger)
+                .folder
+                .join(part.file_name()?),
+        )
     }
 
     /// Whether `_legacy` is in the served set (the hub's order ends with it).
@@ -219,76 +320,165 @@ impl Split {
     }
 
     /// The copy into every store this start builds, made by the first caller
-    /// (in the build turn); a later caller is given its outcome. Answers the
-    /// stores the copy gave a ledger.
-    pub(crate) fn copy_once(
-        &self,
-        record: &Record,
-        stop: &AtomicBool,
-    ) -> Result<BTreeSet<String>, String> {
+    /// (in the build turn of store `turn`); a later caller is given its
+    /// outcome. Answers the stores the copy gave a ledger, and those it
+    /// could not write.
+    pub(crate) fn copy_once(&self, record: &Record, stop: &AtomicBool, turn: &str) -> Copied {
         let mut copy = self.copy.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(outcome) = copy.as_ref() {
             return outcome.clone();
         }
-        let outcome = self.copy(record, stop);
-        // A stopped copy is made again at the next start; nothing of it is kept.
+        let outcome = self.copy(record, stop, turn);
+        // A stopped copy is made again by the next store to get the turn, or
+        // at the next start; it begins each store's ledger again.
         if !stop.load(Ordering::SeqCst) {
             *copy = Some(outcome.clone());
         }
         outcome
     }
 
-    fn copy(&self, record: &Record, stop: &AtomicBool) -> Result<BTreeSet<String>, String> {
+    fn copy(&self, record: &Record, stop: &AtomicBool, turn: &str) -> Copied {
+        println!(
+            "split: copying the old ledger into the stores, in the build turn of store {turn:?}"
+        );
         let selections: Vec<(String, RecordSelection)> = record
             .stores
             .iter()
             .map(|store| (store.name.clone(), RecordSelection::of(record, &store.name)))
             .collect();
-        if !self.legacy_ledger.is_dir() {
+        let mut copied = Copied::default();
+        let mut ledgered = Ledgered::default();
+        let ledger = self.ledger_now();
+        if !ledger.is_dir() {
             println!(
                 "split: no ledger at {}; every store is built from its sources",
-                self.legacy_ledger.display()
+                ledger.display()
             );
-            return Ok(BTreeSet::new());
+            self.state().ledgered = Some(ledgered);
+            return copied;
         }
-        let runtimes = ledger_runtimes(&self.legacy_ledger, &crate::registry(), None)
-            .map_err(|error| format!("split: {error}"))?;
-        let mut copied = BTreeSet::new();
+        // Nothing of this start is built yet: a store ledger here is a
+        // stopped copy's, begun again.
+        for name in &self.builds {
+            let begun = StorePaths::of(&self.db, name).ledger;
+            if begun.exists()
+                && let Err(error) = std::fs::remove_dir_all(&begun)
+            {
+                copied.failed.insert(
+                    name.clone(),
+                    format!("split: beginning {} again: {error}", begun.display()),
+                );
+            }
+        }
+        let runtimes = match ledger_runtimes_each(&ledger, &crate::registry(), None) {
+            Ok(runtimes) => runtimes,
+            Err(error) => {
+                println!("split: {error}; the old ledger stays in the remnant");
+                ledgered.unread = true;
+                self.state().ledgered = Some(ledgered);
+                return copied;
+            }
+        };
         let mut unassigned = 0;
         for entry in runtimes {
-            let facts = session_facts(&entry.dir, stop)?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    println!("split: {error}; its sessions stay in the remnant");
+                    ledgered.unread = true;
+                    continue;
+                }
+            };
+            let facts = match session_facts(&entry.dir, stop) {
+                Ok(facts) => facts,
+                Err(_) if stop.load(Ordering::SeqCst) => return copied,
+                Err(error) => {
+                    println!("{error}; its sessions stay in the remnant");
+                    ledgered.unread = true;
+                    continue;
+                }
+            };
+            ledgered.roots.extend(
+                facts
+                    .iter()
+                    .filter(|(id, fact)| **id == fact.root)
+                    .map(|(id, _)| id.clone()),
+            );
             let plan = Plan::of(&entry.runtime.id, &facts, &selections);
             unassigned += plan.unassigned;
             let mut ledgers: BTreeMap<usize, Ledger> = BTreeMap::new();
             for &store in &plan.stores {
                 let name = &selections[store].0;
-                if !self.builds(name) {
+                if !self.builds(name) || copied.failed.contains_key(name) {
                     continue;
                 }
-                let paths = StorePaths::of(&self.db, name);
-                let folder = paths.folder.as_ref().expect("a named store has a folder");
-                std::fs::create_dir_all(folder)
-                    .map_err(|error| format!("creating {}: {error}", folder.display()))?;
-                std::fs::write(folder.join(STARTED), b"")
-                    .map_err(|error| format!("marking {}: {error}", folder.display()))?;
-                ledgers.insert(store, open_runtime_ledger(&paths.ledger, &entry.runtime)?);
-                copied.insert(name.clone());
+                match self.begin(name, &entry.runtime) {
+                    Ok(ledger) => {
+                        ledgers.insert(store, ledger);
+                        copied.stores.insert(name.clone());
+                    }
+                    Err(error) => {
+                        copied.failed.insert(name.clone(), error);
+                    }
+                }
             }
-            visit_ledger::<Failed, _>(&entry.dir, |item| {
+            if ledgers.is_empty() {
+                continue;
+            }
+            let mut failed: BTreeMap<usize, String> = BTreeMap::new();
+            let walked = visit_ledger::<Failed, _>(&entry.dir, |item| {
                 if stop.load(Ordering::SeqCst) {
                     return Err(Failed("the split was stopped".to_string()));
                 }
-                plan.copy(item, &mut ledgers).map_err(Failed)
-            })
-            .map_err(|Failed(error)| format!("split: copying {}: {error}", entry.dir.display()))?;
-            for ledger in ledgers.values_mut() {
-                ledger
-                    .flush()
-                    .map_err(|error| format!("split: flushing a store's ledger: {error}"))?;
+                plan.copy(item, &mut ledgers, &mut failed).map_err(Failed)
+            });
+            if stop.load(Ordering::SeqCst) {
+                return copied;
+            }
+            for (store, mut ledger) in ledgers {
+                if let Err(error) = ledger.flush() {
+                    failed.entry(store).or_insert_with(|| error.to_string());
+                }
+            }
+            if let Err(Failed(error)) = walked {
+                // Every store that took from this runtime holds part of it.
+                for &store in &plan.stores {
+                    failed.entry(store).or_insert_with(|| error.clone());
+                }
+            }
+            for (store, error) in failed {
+                let name = &selections[store].0;
+                if copied.stores.contains(name) {
+                    copied.failed.insert(
+                        name.clone(),
+                        format!("split: copying {}: {error}", entry.dir.display()),
+                    );
+                }
             }
         }
-        self.state().unassigned = unassigned;
-        Ok(copied)
+        for (name, error) in &copied.failed {
+            println!("store {name:?}: {error}; it is built again at the next start");
+            copied.stores.remove(name);
+        }
+        let mut state = self.state();
+        state.unassigned = unassigned;
+        state.ledgered = Some(ledgered);
+        copied
+    }
+
+    /// Store `name`'s folder, marked begun, and its ledger of `runtime`.
+    fn begin(
+        &self,
+        name: &str,
+        runtime: &rosetta_core::rows::RuntimeRow,
+    ) -> Result<Ledger, String> {
+        let paths = StorePaths::of(&self.db, name);
+        let folder = paths.folder.as_ref().expect("a named store has a folder");
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("creating {}: {error}", folder.display()))?;
+        std::fs::write(folder.join(STARTED), b"")
+            .map_err(|error| format!("marking {}: {error}", folder.display()))?;
+        open_runtime_ledger(&paths.ledger, runtime)
     }
 
     /// Store `name` was rebuilt from its copy: marked, so a later start never
@@ -323,6 +513,7 @@ impl Split {
     /// The end, once `_legacy` left the hub and the served set: the old set
     /// moves under `.legacy`, then `split.json` records the end.
     pub(crate) fn finish(&self) -> Result<(), String> {
+        let unassigned = self.count_unassigned();
         let legacy = LegacyPaths::of(&self.db, &self.legacy_ledger);
         std::fs::create_dir_all(&legacy.folder)
             .map_err(|error| format!("creating {}: {error}", legacy.folder.display()))?;
@@ -338,7 +529,6 @@ impl Split {
         if let Some(parent) = self.db.parent() {
             sync_directory(parent)?;
         }
-        let unassigned = self.state().unassigned;
         let root = stores_root(&self.db);
         let end = json!({
             "format": 1,
@@ -353,12 +543,102 @@ impl Split {
         let bytes = folder_bytes(&legacy.folder);
         let mut state = self.state();
         state.phase = Phase::Done;
+        state.unassigned = unassigned;
         state.legacy_bytes = Some(bytes);
         println!(
             "milestone: split-done stores={} unassigned_sessions={unassigned}",
             self.total.len()
         );
         Ok(())
+    }
+
+    /// The top-level sessions of the old set that no store's projection
+    /// holds: of the old projection, wherever it is now, and of the old
+    /// ledger (as this start's copy read it, or read now when no copy ran).
+    /// When part of the old set could not be read and nothing was found, the
+    /// count is one: the remnant is never taken for one that holds nothing.
+    fn count_unassigned(&self) -> u64 {
+        let mut old = BTreeSet::new();
+        let projection = match self.projection_now() {
+            None => Read::Absent,
+            Some(path) => match top_level_sessions(&path) {
+                Ok(ids) => {
+                    old.extend(ids);
+                    Read::Whole
+                }
+                Err(error) => {
+                    println!("split: counting the old projection: {error}");
+                    Read::Unreadable
+                }
+            },
+        };
+        let cached = self.state().ledgered.clone();
+        let ledgered = cached.unwrap_or_else(|| self.read_ledger());
+        old.extend(ledgered.roots.iter().cloned());
+        let ledger = self.ledger_now();
+        let staged = crate::cold_stage::staged_path(&self.legacy_ledger).is_ok_and(|staged| {
+            staged.is_dir() || self.moved(&staged).is_some_and(|moved| moved.is_dir())
+        });
+        let complete = match projection {
+            Read::Whole => true,
+            Read::Absent => !ledgered.unread && !staged,
+            Read::Unreadable => ledger.is_dir() && !ledgered.unread,
+        };
+        let held = self.held_sessions();
+        let mut unassigned = old.difference(&held).count() as u64;
+        if !complete && unassigned == 0 {
+            println!(
+                "split: part of the old index could not be read; its remnant is counted as holding a session no store took"
+            );
+            unassigned = 1;
+        }
+        unassigned
+    }
+
+    /// Every runtime ledger of the old ledger, read for its top-level
+    /// sessions alone (a start that ends the split without copying).
+    fn read_ledger(&self) -> Ledgered {
+        let mut ledgered = Ledgered::default();
+        let ledger = self.ledger_now();
+        if !ledger.is_dir() {
+            return ledgered;
+        }
+        let never = AtomicBool::new(false);
+        let Ok(runtimes) = ledger_runtimes_each(&ledger, &crate::registry(), None) else {
+            ledgered.unread = true;
+            return ledgered;
+        };
+        for entry in runtimes {
+            match entry.and_then(|entry| session_facts(&entry.dir, &never)) {
+                Ok(facts) => ledgered.roots.extend(
+                    facts
+                        .into_iter()
+                        .filter(|(id, fact)| *id == fact.root)
+                        .map(|(id, _)| id),
+                ),
+                Err(error) => {
+                    println!("split: counting the old ledger: {error}");
+                    ledgered.unread = true;
+                }
+            }
+        }
+        ledgered
+    }
+
+    /// Every session id a store folder's projection holds.
+    fn held_sessions(&self) -> BTreeSet<String> {
+        let mut held = BTreeSet::new();
+        for name in Stores::folders(&stores_root(&self.db)) {
+            let db = StorePaths::of(&self.db, &name).db;
+            if !db.is_file() {
+                continue;
+            }
+            match session_ids(&db, "SELECT id FROM session") {
+                Ok(ids) => held.extend(ids),
+                Err(error) => println!("split: reading store {name:?}: {error}"),
+            }
+        }
+        held
     }
 
     /// `legacy` of `GET /api/stores`.
@@ -435,6 +715,34 @@ fn session_facts(dir: &Path, stop: &AtomicBool) -> Result<BTreeMap<String, Facts
     })
     .map_err(|Failed(error)| format!("split: reading {}: {error}", dir.display()))?;
     Ok(facts)
+}
+
+/// How a part of the old set was read for the count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Absent,
+    Whole,
+    Unreadable,
+}
+
+/// The top-level session ids of the projection at `db`, read only.
+fn top_level_sessions(db: &Path) -> Result<Vec<String>, String> {
+    session_ids(db, "SELECT id FROM session WHERE id = root_session_id")
+}
+
+fn session_ids(db: &Path, sql: &str) -> Result<Vec<String>, String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("opening {}: {error}", db.display()))?;
+    let mut statement = conn
+        .prepare(sql)
+        .map_err(|error| format!("reading {}: {error}", db.display()))?;
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| format!("reading {}: {error}", db.display()))
 }
 
 /// A ledger walk's error: the ledger's own, or the split's.
@@ -557,13 +865,15 @@ impl Plan {
     }
 
     /// One ledger entry into the ledger of the store it belongs to, when this
-    /// start builds that store (`ledgers` holds only those).
+    /// start builds that store (`ledgers` holds only those). A store whose
+    /// ledger refuses a write leaves `ledgers` for `failed`; the others go
+    /// on. An entry that cannot be read is an error of the walk.
     fn copy(
         &self,
         entry: LedgerEntry,
         ledgers: &mut BTreeMap<usize, Ledger>,
+        failed: &mut BTreeMap<usize, String>,
     ) -> Result<(), String> {
-        let failed = |error: rosetta_capture::CaptureError| error.to_string();
         match entry {
             LedgerEntry::Raw {
                 source,
@@ -571,10 +881,10 @@ impl Plan {
                 start_offset,
                 payload,
             } => {
-                if let Some(ledger) = self.ledger_of(&source, ledgers) {
-                    ledger
-                        .append_raw(&source, generation, [(start_offset, payload)])
-                        .map_err(failed)?;
+                if let Some(store) = self.owner_of(&source) {
+                    write(ledgers, failed, store, |ledger| {
+                        ledger.append_raw(&source, generation, [(start_offset, payload)])
+                    });
                 }
             }
             LedgerEntry::Document {
@@ -583,10 +893,10 @@ impl Plan {
                 start_offset,
                 document,
             } => {
-                if let Some(ledger) = self.ledger_of(&source, ledgers) {
-                    ledger
-                        .append_document(&source, generation, start_offset, document)
-                        .map_err(failed)?;
+                if let Some(store) = self.owner_of(&source) {
+                    write(ledgers, failed, store, |ledger| {
+                        ledger.append_document(&source, generation, start_offset, document)
+                    });
                 }
             }
             LedgerEntry::GenerationComplete {
@@ -595,15 +905,15 @@ impl Plan {
                 normalizer_version,
                 normalized_clean,
             } => {
-                if let Some(ledger) = self.ledger_of(&source, ledgers) {
-                    ledger
-                        .complete_generation(
+                if let Some(store) = self.owner_of(&source) {
+                    write(ledgers, failed, store, |ledger| {
+                        ledger.complete_generation(
                             &source,
                             generation,
                             normalizer_version,
                             normalized_clean,
                         )
-                        .map_err(failed)?;
+                    });
                 }
             }
             LedgerEntry::Meta {
@@ -611,22 +921,29 @@ impl Plan {
                 payload,
             } => {
                 for (store, version, text) in self.route_meta(schema_version, &payload)? {
-                    if let Some(ledger) = ledgers.get_mut(&store) {
-                        ledger.append_meta(version, &text).map_err(failed)?;
-                    }
+                    write(ledgers, failed, store, |ledger| {
+                        ledger.append_meta(version, &text)
+                    });
                 }
             }
         }
         Ok(())
     }
+}
 
-    fn ledger_of<'a>(
-        &self,
-        source: &SourceDef,
-        ledgers: &'a mut BTreeMap<usize, Ledger>,
-    ) -> Option<&'a mut Ledger> {
-        self.owner_of(source)
-            .and_then(move |store| ledgers.get_mut(&store))
+/// One write into store `store`'s ledger, when it is still copied to.
+fn write<T>(
+    ledgers: &mut BTreeMap<usize, Ledger>,
+    failed: &mut BTreeMap<usize, String>,
+    store: usize,
+    op: impl FnOnce(&mut Ledger) -> Result<T, rosetta_capture::CaptureError>,
+) {
+    let Some(ledger) = ledgers.get_mut(&store) else {
+        return;
+    };
+    if let Err(error) = op(ledger) {
+        failed.insert(store, error.to_string());
+        ledgers.remove(&store);
     }
 }
 
