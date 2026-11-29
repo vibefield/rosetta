@@ -6,7 +6,8 @@
 // bytes, a summary's text) share it, so a session is opened once. It provides
 // the parts' context alone, with no room around it.
 //
-// The rows are `conversationRowsOf`'s, in its order; the agent's lead is
+// The rows are `conversationRowsOf`'s, in its order (grown by
+// `conversationRowsAfter` when a turn arrives); the agent's lead is
 // `conversationLeads`'. The root says what the view is doing
 // (`data-conv-state`): reading, ready, catching up, or unavailable. Never a
 // blank: each state draws its slot, or rosetta's own words.
@@ -23,8 +24,8 @@ import { ConversationGalleryHost } from "./ConversationMedia";
 import { ConversationTurnView, turnSlotsOf } from "./ConversationTurnView";
 import type { ConversationFeedSession } from "./feed";
 import { viewportOfRows } from "./feed-reads";
-import { conversationLeads, conversationRowsOf, estimateRowHeight } from "./model";
-import type { ConversationRowRef, ConversationRowSides } from "./model";
+import { conversationLeads, conversationRowsAfter, estimateRowHeight } from "./model";
+import type { ConversationRowRef, ConversationRowSides, ConversationRowsMade } from "./model";
 import type {
   ConversationHostItem,
   ConversationLatest,
@@ -57,6 +58,60 @@ function turnSides(mark: TurnMark | undefined, body: ConversationTurn | null): C
     return { first: "person", last: parts ? "agent" : "person" };
   }
   return { first: mark?.preview != null ? "person" : "agent", last: "agent" };
+}
+
+/** A session's turn keys by their place in its outline. `kept`: every mark
+ * the places before held is the same mark at the same place. */
+interface TurnPlaces { readonly turns: readonly TurnMark[]; readonly index: Map<string, number>; readonly kept: boolean }
+
+/**
+ * The places of every session's turns, from the places before: a session
+ * whose outline is the same array keeps them; one that only grew at its end
+ * (or had a mark replaced under the same key) adds the new keys to them; any
+ * other change makes them again. A key's place is never moved by adding,
+ * since outlines hold each key once.
+ */
+function turnPlacesOf(previous: ReadonlyMap<string, TurnPlaces>, sessions: readonly ConversationFeedSession[]): ReadonlyMap<string, TurnPlaces> {
+  const next = new Map<string, TurnPlaces>();
+  for (const session of sessions) {
+    const was = previous.get(session.sessionId);
+    const turns = session.turns;
+    if (was !== undefined && was.turns === turns) {
+      next.set(session.sessionId, was.kept ? was : { ...was, kept: true });
+      continue;
+    }
+    let grown = was !== undefined && turns.length >= was.turns.length;
+    let same = grown;
+    for (let i = 0; grown && i < was!.turns.length; i += 1) {
+      if (turns[i] === was!.turns[i]) continue;
+      same = false;
+      grown = turns[i]!.key === was!.turns[i]!.key;
+    }
+    const index = grown ? was!.index : new Map<string, number>();
+    for (let i = grown ? was!.turns.length : 0; i < turns.length; i += 1) index.set(turns[i]!.key, i);
+    next.set(session.sessionId, { turns, index, kept: same });
+  }
+  return next;
+}
+
+/** Each row's height before it is measured, by its place in `rows`. */
+interface RowGuesses { readonly rows: readonly ConversationRowRef[]; readonly guesses: readonly number[] }
+
+/**
+ * The guesses for `rows`, from the guesses before: the rows that are the same
+ * objects at the same places, from the first row on, keep theirs, while every
+ * mark is the one they were made from (`kept`); the rest are made.
+ */
+function rowGuessesOf(previous: RowGuesses | null, rows: readonly ConversationRowRef[], places: ReadonlyMap<string, TurnPlaces>,
+  guess: (row: ConversationRowRef) => number): RowGuesses {
+  let from = 0;
+  if (previous !== null && [...places.values()].every((each) => each.kept)) {
+    const most = Math.min(previous.rows.length, rows.length);
+    while (from < most && previous.rows[from] === rows[from]) from += 1;
+  }
+  const guesses = from === 0 ? [] : previous!.guesses.slice(0, from);
+  for (let i = from; i < rows.length; i += 1) guesses.push(guess(rows[i]!));
+  return { rows, guesses };
 }
 
 export function ConversationView<I extends ConversationHostItem = ConversationHostItem>(props: ConversationViewProps<I>): ReactElement {
@@ -92,17 +147,33 @@ export function ConversationView<I extends ConversationHostItem = ConversationHo
   const hostItems = items ?? (NO_ITEMS as readonly I[]);
   const catching = state.phase === "catching-up";
   const hasTail = tail !== undefined || catching;
-  const rows = useMemo(() => conversationRowsOf({ sessions: state.sessions, items: hostItems, dayOf: calendarDayKey, tail: hasTail }),
-    [state.sessions, hostItems, hasTail]);
-  // Each turn's mark and its place in its session's outline, by session and key.
+  // An arriving turn grows the rows and the places made before: neither is
+  // made again over every turn, so it costs at 5,000 turns what it costs at 200.
+  const rowsMade = useRef<ConversationRowsMade | null>(null);
+  const rows = useMemo(() => {
+    rowsMade.current = conversationRowsAfter(rowsMade.current,
+      { sessions: state.sessions, items: hostItems, dayOf: calendarDayKey, tail: hasTail });
+    return rowsMade.current.rows;
+  }, [state.sessions, hostItems, hasTail]);
+  // Each turn's place in its session's outline, by session and key.
+  const placesMade = useRef<ReadonlyMap<string, TurnPlaces>>(new Map());
   const placed = useMemo(() => {
-    const marks = new Map<string, { mark: TurnMark; index: number }>();
-    for (const session of state.sessions) {
-      for (const [index, mark] of session.turns.entries()) marks.set(`${session.sessionId}\u0000${mark.key}`, { mark, index });
-    }
-    return marks;
+    placesMade.current = turnPlacesOf(placesMade.current, state.sessions);
+    return placesMade.current;
   }, [state.sessions]);
-  const markOf = (sessionId: string | undefined, turnKey: string | undefined) => placed.get(`${sessionId}\u0000${turnKey}`)?.mark;
+  const placeOf = (sessionId: string | undefined, turnKey: string | undefined): number | undefined =>
+    sessionId === undefined || turnKey === undefined ? undefined : placed.get(sessionId)?.index.get(turnKey);
+  const markOf = (sessionId: string | undefined, turnKey: string | undefined): TurnMark | undefined => {
+    const index = placeOf(sessionId, turnKey);
+    return index === undefined ? undefined : placed.get(sessionId!)!.turns[index];
+  };
+  const guessOf = (row: ConversationRowRef): number =>
+    estimateRowHeight(row, row.kind === "turn" ? (markOf(row.sessionId, row.turnKey)?.preview?.length ?? 0) : 0);
+  const guessesMade = useRef<RowGuesses | null>(null);
+  const guesses = useMemo(() => {
+    guessesMade.current = rowGuessesOf(guessesMade.current, rows, placed, guessOf);
+    return guessesMade.current.guesses;
+  }, [rows, placed]);
   const itemOf = useMemo(() => new Map(hostItems.map((item) => [item.key, item])), [hostItems]);
   const sessionOf = useMemo(() => new Map<string, ConversationFeedSession>(state.sessions.map((session) => [session.sessionId, session])), [state.sessions]);
   const bodyOf = (row: ConversationRowRef): ConversationTurn | null =>
@@ -127,7 +198,7 @@ export function ConversationView<I extends ConversationHostItem = ConversationHo
   const turnRows = rows.some((row) => row.kind === "turn");
   const windowed = useConversationWindow({
     rows,
-    estimate: (row) => estimateRowHeight(row, row.kind === "turn" ? (markOf(row.sessionId, row.turnKey)?.preview?.length ?? 0) : 0),
+    estimate: (row, index) => (rows[index] === row ? guesses[index]! : guessOf(row)),
     measured: (row) => row.kind !== "turn" || bodyOf(row) !== null,
     scroller,
     root,
@@ -180,7 +251,7 @@ export function ConversationView<I extends ConversationHostItem = ConversationHo
       }
       case "turn": {
         const body = bodyOf(row);
-        const outlineIndex = placed.get(`${row.sessionId}\u0000${row.turnKey}`)?.index ?? -1;
+        const outlineIndex = placeOf(row.sessionId, row.turnKey) ?? -1;
         const lead = conversationLeads(index > 0 ? [rows[index - 1]!, row] : [row], sideOf).has(row.key);
         if (body === null) {
           return <div className="tr-conv__placeholder" aria-busy="true" style={{ height: windowed.virtualizer.options.estimateSize(index) }} />;

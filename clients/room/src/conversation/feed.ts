@@ -299,7 +299,15 @@ export function createConversationFeed(options: ConversationFeedOptions): Conver
       let i = marks.length;
       while (i > 0 && marks[i - 1]!.first_ordinal > mark.first_ordinal) i -= 1;
       marks.splice(i, 0, mark);
-      setMarks(rec, marks);
+      if (i < rec.marks.length) {
+        setMarks(rec, marks);
+        return;
+      }
+      // At the end, as a turn arrives: no key moves and none goes, so the
+      // index grows by the one key instead of being made again over every turn.
+      rec.marks = marks;
+      rec.index.set(mark.key, i);
+      changed();
       return;
     }
     if (rec.marks[at]!.first_at !== mark.first_at) {

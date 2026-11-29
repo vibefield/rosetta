@@ -23,7 +23,7 @@
 // it mounts, so the window's own sums are the host's.
 import { elementScroll, useVirtualizer } from "@tanstack/react-virtual";
 import type { Virtualizer, VirtualItem } from "@tanstack/react-virtual";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import type { ConversationRowRef } from "./model";
 
@@ -52,9 +52,9 @@ export function windowBoxOf(pad: string, gap: string): WindowBox {
 
 export interface ConversationWindowOptions {
   readonly rows: readonly ConversationRowRef[];
-  /** A row's height before it is measured: the one remembered for its key
-   * wins over this. */
-  readonly estimate: (row: ConversationRowRef) => number;
+  /** A row's height before it is measured, given the row and its place in
+   * `rows`: the one remembered for its key wins over this. */
+  readonly estimate: (row: ConversationRowRef, index: number) => number;
   /** False while a row draws only its placeholder: its height is not kept. */
   readonly measured: (row: ConversationRowRef) => boolean;
   readonly scroller: RefObject<HTMLDivElement | null>;
@@ -96,6 +96,10 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
   // The last scroll written by the window or its virtualizer: a scroll event
   // that lands there is not the reader's.
   const written = useRef<number | null>(null);
+  // The same function while the rows are the same: the virtualizer places
+  // every row again whenever it changes, so a new one on every render would
+  // place every row on every render, not once when the rows change.
+  const itemKey = useCallback((index: number) => rows[index]?.key ?? index, [rows]);
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: rows.length,
     scrollToFn: (offset, options, instance) => {
@@ -103,11 +107,11 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
       elementScroll(offset, options, instance);
     },
     getScrollElement: () => scroller.current,
-    getItemKey: (index) => rowsNow.current[index]?.key ?? index,
+    getItemKey: itemKey,
     estimateSize: (index) => {
       const row = rowsNow.current[index];
       if (row === undefined) return 0;
-      return heights.current.get(row.key) ?? estimate.current(row);
+      return heights.current.get(row.key) ?? estimate.current(row, index);
     },
     measureElement: (element, entry, instance) => {
       const size = entry?.borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height;
@@ -158,7 +162,7 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
   const awayFrom = useRef<number | null>(null);
   const onAway = useRef(o.onAway);
   onAway.current = o.onAway;
-  const turns = rows.reduce((sum, row) => sum + (row.kind === "turn" ? 1 : 0), 0);
+  const turns = useMemo(() => rows.reduce((sum, row) => sum + (row.kind === "turn" ? 1 : 0), 0), [rows]);
   const turnsNow = useRef(turns);
   turnsNow.current = turns;
   const told = useRef<{ away: boolean; unseen: number }>({ away: false, unseen: 0 });
@@ -194,18 +198,26 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
     if (places.length === 0) return;
     const top = element.scrollTop;
     const bottom = top + element.clientHeight;
+    // The first row that ends below the top, by halving: the rows' places
+    // never go back, and a walk from the first row would cost every row above.
+    let low = 0;
+    let high = places.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (places[mid]!.end <= top) low = mid + 1;
+      else high = mid;
+    }
     let first = -1;
     let last = -1;
-    for (const item of places) {
-      if (item.end <= top) continue;
+    for (let i = low; i < places.length; i += 1) {
+      const item = places[i]!;
       if (item.start >= bottom) break;
       if (first < 0) first = item.index;
       last = item.index;
     }
     if (first < 0) {
       // The scroll stands in a pad, where no row is drawn: the row nearest it.
-      const below = places.findIndex((item) => item.end > top);
-      first = below < 0 ? places.length - 1 : below;
+      first = low < places.length ? low : places.length - 1;
       last = first;
     }
     const key = `${first}:${last}:${rowsNow.current[first]?.key ?? ""}:${rowsNow.current[last]?.key ?? ""}`;
