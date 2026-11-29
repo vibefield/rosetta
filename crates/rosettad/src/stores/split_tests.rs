@@ -244,3 +244,45 @@ fn a_split_with_nothing_to_build_is_due_at_once() {
     assert_eq!(split.count_for_end(&AtomicBool::new(true)), None);
     assert!(db.is_file());
 }
+
+/// The copy measures the stores' volume first: one with less room than the
+/// old set's size copies nothing and fails every store this start builds,
+/// with the bytes needed and free; with room, nothing fails for it.
+#[test]
+fn a_volume_short_of_the_old_set_copies_nothing_and_fails_every_store_it_builds() {
+    assert!(room(10, 10).is_ok());
+    let short = room(11, 10).unwrap_err();
+    assert!(
+        short.contains("11 bytes") && short.contains("10 free"),
+        "{short}"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("rosetta.db");
+    let record = record(temp.path(), &["alpha", "beta"]);
+    std::fs::write(&db, b"an index").unwrap();
+    std::fs::create_dir_all(legacy_ledger(&db)).unwrap();
+    let stop = AtomicBool::new(false);
+
+    let split = run_if_needed(&db, &record).unwrap().unwrap();
+    let copied = split.copy_with(&record, &stop, "alpha", Some(3));
+    assert!(copied.stores.is_empty());
+    assert_eq!(
+        copied.failed.keys().collect::<Vec<_>>(),
+        ["alpha", "beta"],
+        "{copied:?}"
+    );
+    let error = &copied.failed["alpha"];
+    assert!(
+        error.contains("about 8 bytes") && error.contains("3 free"),
+        "{error}"
+    );
+    assert!(
+        db.is_file() && legacy_ledger(&db).is_dir(),
+        "the old set is kept"
+    );
+
+    let split = run_if_needed(&db, &record).unwrap().unwrap();
+    let copied = split.copy_with(&record, &stop, "alpha", Some(u64::MAX));
+    assert!(copied.failed.is_empty(), "{copied:?}");
+}

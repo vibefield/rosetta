@@ -56,7 +56,10 @@
 //! A runtime ledger the copy cannot name or read is passed over with a line:
 //! its sessions stay in the remnant and are counted. A store the copy cannot
 //! write fails alone (it keeps `split-started`, so the next start builds it
-//! again); the others are built and join.
+//! again, and what it had copied is removed at once); the others are built
+//! and join. Before it copies, the split measures the stores' volume: one
+//! with less room than the old set's size copies nothing that start, so a
+//! disk is never filled by a copy that cannot finish.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -364,6 +367,18 @@ impl Split {
     }
 
     fn copy(&self, record: &Record, stop: &AtomicBool, turn: &str) -> Copied {
+        self.copy_with(record, stop, turn, free_bytes(&stores_root(&self.db)))
+    }
+
+    /// The copy, with the bytes free on the stores' volume (`None` where the
+    /// platform does not say).
+    fn copy_with(
+        &self,
+        record: &Record,
+        stop: &AtomicBool,
+        turn: &str,
+        free: Option<u64>,
+    ) -> Copied {
         println!(
             "split: copying the old ledger into the stores, in the build turn of store {turn:?}"
         );
@@ -395,6 +410,23 @@ impl Split {
                     format!("split: beginning {} again: {error}", begun.display()),
                 );
             }
+        }
+        // Each store's copy and its rebuilt projection are written beside the
+        // old set, which stays until the end: a volume with less room than
+        // the old set's size copies nothing this start.
+        if let Some(free) = free
+            && let Err(short) = room(self.old_set_bytes(), free)
+        {
+            println!(
+                "split: {short}; nothing is copied this start, the old index stays served, and the next start measures again"
+            );
+            for name in &self.builds {
+                println!("store {name:?}: {short}; it is built again at the next start");
+                copied
+                    .failed
+                    .insert(name.clone(), format!("split: {short}"));
+            }
+            return copied;
         }
         let runtimes = match ledger_runtimes_each(&ledger, &crate::registry(), None) {
             Ok(runtimes) => runtimes,
@@ -490,8 +522,26 @@ impl Split {
                 }
             }
         }
+        // What a failed store had copied is removed at once (its folder keeps
+        // `split-started`): a copy that failed on a full disk never keeps the
+        // disk full until the next start.
         for (name, error) in &copied.failed {
-            println!("store {name:?}: {error}; it is built again at the next start");
+            let begun = StorePaths::of(&self.db, name).ledger;
+            let freed = if begun.is_dir() {
+                let bytes = folder_bytes(&begun);
+                match std::fs::remove_dir_all(&begun) {
+                    Ok(()) => format!("; what it had copied is removed ({bytes} bytes freed)"),
+                    Err(remove) => {
+                        format!(
+                            "; what it had copied stays at {}: {remove}",
+                            begun.display()
+                        )
+                    }
+                }
+            } else {
+                String::new()
+            };
+            println!("store {name:?}: {error}{freed}; it is built again at the next start");
             copied.stores.remove(name);
         }
         let mut state = self.state();
@@ -715,6 +765,29 @@ impl Split {
         Some(ledgered)
     }
 
+    /// The bytes of the old set the stores are built from (the projection
+    /// with its sidecars, the ledger, the search sidecar, the media members),
+    /// wherever each part is now. A staged generation is not copied.
+    fn old_set_bytes(&self) -> u64 {
+        let staged = crate::cold_stage::staged_path(&self.legacy_ledger).ok();
+        LegacyPaths::of(&self.db, &self.legacy_ledger)
+            .moves
+            .iter()
+            .filter(|(from, _)| staged.as_ref() != Some(from))
+            .map(|(from, to)| {
+                let part = if std::fs::symlink_metadata(from).is_ok() {
+                    from
+                } else {
+                    to
+                };
+                match std::fs::metadata(part) {
+                    Ok(meta) if meta.is_dir() => folder_bytes(part),
+                    Ok(meta) => meta.len(),
+                    Err(_) => 0,
+                }
+            })
+            .sum()
+    }
     /// Every session id a store folder's projection holds.
     fn held_sessions(&self) -> BTreeSet<String> {
         let mut held = BTreeSet::new();
@@ -818,6 +891,38 @@ fn say_torn(dir: &Path) {
     );
 }
 
+/// Whether a volume with `free` bytes has room for what the split writes
+/// beside an old set of `needed` bytes (each store's copy of its part of the
+/// ledger, then its projection and search rebuilt: about the old set's size
+/// again). Answers why not.
+pub(crate) fn room(needed: u64, free: u64) -> Result<(), String> {
+    if free >= needed {
+        return Ok(());
+    }
+    Err(format!(
+        "the stores need about {needed} bytes beside the old index and its volume has {free} free"
+    ))
+}
+
+/// The bytes free to this user on the volume that holds `path`, where the
+/// platform says (macOS); elsewhere unknown, and the copy is not measured.
+#[cfg(target_os = "macos")]
+fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is NUL-terminated and outlives the call; `stat` is a
+    // plain C struct the call fills.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some(stat.f_bavail.saturating_mul(u64::from(stat.f_bsize)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn free_bytes(_path: &Path) -> Option<u64> {
+    None
+}
 /// How a part of the old set was read for the count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Read {
