@@ -58,6 +58,28 @@ pub fn transcript(root: &Path, session: &str) -> PathBuf {
     panic!("no transcript of {session} under {}", projects.display());
 }
 
+/// The top-level transcripts' native ids of a generated Claude Code root.
+pub fn generated_ids(root: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    for project in std::fs::read_dir(root.join("projects")).unwrap() {
+        let project = project.unwrap();
+        if !project.file_type().unwrap().is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(project.path()).unwrap() {
+            let file = file.unwrap();
+            let name = file.file_name().into_string().unwrap();
+            if file.file_type().unwrap().is_file()
+                && let Some(stem) = name.strip_suffix(".jsonl")
+            {
+                ids.push(stem.to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids
+}
+
 /// A home whose Claude Code root (`~/.claude`) holds the `basic-chat`
 /// fixture, a data root, and the record a supervisor would write.
 pub struct Home {

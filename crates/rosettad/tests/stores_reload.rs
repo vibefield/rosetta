@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use support::stores::{
-    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, post_with_late_body,
-    projection_native_sessions, request, status_of, store_members, succeeded, transcript,
+    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, generated_ids,
+    post_with_late_body, projection_native_sessions, request, status_of, store_members, succeeded,
+    transcript,
 };
 
 const RELOAD: &str = "/api/enrollment/reload?wait_ms=2000";
@@ -485,12 +486,15 @@ fn canonical(stores: &serde_json::Value, name: &str) -> bool {
     row(stores, name).is_some_and(|row| row["canonical_ready"] == true)
 }
 
-/// What a reader saw of one store at one moment: its row on `/api/stores`,
-/// and its entry among `/api/status`'s stores (`None` when it had none).
+/// What a reader saw of one store in one round: its row on `/api/stores`,
+/// then its entry among `/api/status`'s stores (`None` when it had none),
+/// read after the row.
 #[derive(Debug)]
 struct Seen {
     state: String,
     canonical: bool,
+    /// The sessions the row counted.
+    sessions: u64,
     status_canonical: Option<bool>,
 }
 
@@ -519,6 +523,7 @@ impl Watch {
                         seen.push(Seen {
                             state: row["state"].as_str().unwrap_or_default().to_string(),
                             canonical: row["canonical_ready"] == true,
+                            sessions: row["sessions"].as_u64().unwrap_or_default(),
                             status_canonical,
                         });
                     }
@@ -537,31 +542,53 @@ impl Watch {
 }
 
 /// A reload that widens what a source of a live store takes in leaves the
-/// store live and not canonical, on both routes, until the engine started
-/// under the new record has finished that source's inventory; then it is
-/// canonical again. A reload that only narrows leaves it canonical
-/// throughout. (A second store makes `/api/status` answer per store.)
+/// store live and not canonical, on both routes, until its engine has read
+/// what the reload added; then it is canonical again, and lists it. The
+/// engine takes the new selection in while it runs and its answer settles
+/// the mark, so the mark stands only as long as that reading lasts. The new
+/// selection therefore names every session of a generated root (60
+/// sessions, 6,000 lines), whose reading outlasts many rounds of the
+/// watcher: one small session can be read within a single round, and then
+/// no row is met inside the mark. A reload that only narrows leaves the
+/// store canonical throughout. (A second store makes `/api/status` answer
+/// per store.)
 #[test]
 fn a_store_a_reload_widens_is_not_canonical_until_its_inventory_ends() {
+    use rosetta_bench_corpus::{Agent, CorpusSpec, generate};
     let home = Home::new();
-    let root = home.root("both", &["basic-chat", "tool-use"]);
+    let root = home.path().join("roots/many");
+    std::fs::create_dir_all(&root).unwrap();
+    generate(&CorpusSpec::new(Agent::ClaudeCode, 60, 6_000, 5), &root).unwrap();
+    let ids = generated_ids(&root);
     let other = home.root("other", &["tool-use"]);
     let gamma = json!({ "name": "gamma", "sources": [{ "kind": "claude-code", "root": other }] });
-    home.write_record(json!([
-        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] },
-        gamma.clone(),
-    ]));
+    let alpha = |sessions: &[String]| {
+        json!({ "name": "alpha", "sources": [
+            { "kind": "claude-code", "root": root, "include": { "sessions": sessions } },
+        ] })
+    };
+    home.write_record(json!([alpha(&ids[..1]), gamma.clone()]));
     let daemon = home.spawn(&[]);
     daemon.wait_for("/api/stores", "both live, alpha canonical", |stores| {
         live(stores, &["alpha", "gamma"]) && canonical(stores, "alpha")
     });
+    // Past its inventory, alpha's engine takes a new selection in its live
+    // loop; before, a reload would start it again.
+    daemon.wait_for("/api/status", "alpha's engine reads live", |status| {
+        status["daemon"]["stores"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["name"] == "alpha"
+                    && row["phase"] == "live"
+                    && !row["metadata_ready_at"].is_null()
+            })
+        })
+    });
 
     let watch = Watch::start(&daemon.origin, "alpha");
-    home.write_record(json!([
-        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION, TOOL_SESSION])] },
-        gamma.clone(),
-    ]));
+    home.write_record(json!([alpha(&ids), gamma.clone()]));
+    let asked = Instant::now();
     let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
+    let took = asked.elapsed();
     assert_eq!(status, 200, "{answer}");
     assert_eq!(change(&answer, "alpha"), "updated", "{answer}");
     daemon.wait_for("/api/stores", "alpha canonical again", |stores| {
@@ -569,13 +596,29 @@ fn a_store_a_reload_widens_is_not_canonical_until_its_inventory_ends() {
     });
     std::thread::sleep(Duration::from_millis(100));
     let seen = watch.stop();
+    eprintln!(
+        "the reload answered in {} ms; alpha's row was not canonical in {} of {} rounds",
+        took.as_millis(),
+        seen.iter().filter(|seen| !seen.canonical).count(),
+        seen.len()
+    );
+    let owed = seen.iter().position(|seen| !seen.canonical);
     assert!(
-        seen.iter().any(|seen| !seen.canonical),
+        owed.is_some(),
         "/api/stores never said alpha was not canonical: {seen:?}"
     );
     assert!(
         seen.iter().any(|seen| seen.status_canonical == Some(false)),
         "/api/status did not follow: {seen:?}"
+    );
+    // The mark is settled once, by an engine that has read what the reload
+    // added: from the first row that was not canonical, a row that says
+    // canonical counts every session the record names.
+    assert!(
+        seen[owed.unwrap()..]
+            .iter()
+            .all(|seen| !seen.canonical || seen.sessions == ids.len() as u64),
+        "/api/stores said alpha was canonical before it listed what the reload added: {seen:?}"
     );
     assert!(
         seen.iter().all(|seen| seen.state == "live"),
@@ -583,18 +626,12 @@ fn a_store_a_reload_widens_is_not_canonical_until_its_inventory_ends() {
     );
     let status = daemon.get("/api/status");
     assert_eq!(status["canonical_ready"], true, "{status}");
-    assert_eq!(
-        store_natives(&daemon, "alpha"),
-        sorted(vec![BASIC_SESSION, TOOL_SESSION])
-    );
+    assert_eq!(store_natives(&daemon, "alpha"), ids);
 
-    // Narrowed: alpha keeps what it holds (no store takes the other session)
-    // and stays canonical while it takes its new selection in.
+    // Narrowed: alpha keeps what it holds (no store takes the other
+    // sessions) and stays canonical while it takes its new selection in.
     let watch = Watch::start(&daemon.origin, "alpha");
-    home.write_record(json!([
-        { "name": "alpha", "sources": [taking(&root, &[BASIC_SESSION])] },
-        gamma,
-    ]));
+    home.write_record(json!([alpha(&ids[..1]), gamma]));
     let (status, answer) = daemon.post(RELOAD_LONG, &json!({}));
     assert_eq!(status, 200, "{answer}");
     assert_eq!(change(&answer, "alpha"), "updated", "{answer}");

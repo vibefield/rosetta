@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use support::stores::{BASIC_SESSION, Home, TOOL_SESSION, request};
+use support::stores::{BASIC_SESSION, Home, TOOL_SESSION, generated_ids, request};
 
 /// An id no file under the root carries.
 const NO_FILE: &str = "00000000-0000-4000-8000-00000000dead";
@@ -407,28 +407,6 @@ fn a_store_rebuilt_beside_a_running_store_holds_the_status_back_while_it_rebuild
     }
     assert!(seen > 0, "no status was read while beta was rebuilt");
     drop(daemon);
-}
-
-/// The top-level transcripts' native ids of a generated Claude Code root.
-fn generated_ids(root: &Path) -> Vec<String> {
-    let mut ids = Vec::new();
-    for project in std::fs::read_dir(root.join("projects")).unwrap() {
-        let project = project.unwrap();
-        if !project.file_type().unwrap().is_dir() {
-            continue;
-        }
-        for file in std::fs::read_dir(project.path()).unwrap() {
-            let file = file.unwrap();
-            let name = file.file_name().into_string().unwrap();
-            if file.file_type().unwrap().is_file()
-                && let Some(stem) = name.strip_suffix(".jsonl")
-            {
-                ids.push(stem.to_string());
-            }
-        }
-    }
-    ids.sort();
-    ids
 }
 
 /// A reload answers by its own wait, whatever its engine has still to read: a
