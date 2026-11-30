@@ -1,0 +1,45 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   The conversation view's stylesheet (`@vibefield/rosetta-room/styles/conversation.css`).
+   Import it once, after the host's tokens. Every rule is scoped to the view's
+   root (.tr-conv). Sizes are the host's --tr-conv-* tokens, each with its
+   default; colours and fonts are the --vf-* names the room already reads.
+   It imports no sheet of the room's other views and none of mille's: the
+   parts a turn draws (the rail, a long message's fade) bring their own
+   sheets beside them, and the room's gallery brings its sheet when it is
+   loaded.
+   ═══════════════════════════════════════════════════════════════════════ */
+@import "./conversation-turn.css";
+
+.tr-conv {
+  position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0;
+  color: var(--vf-text-primary); font-family: var(--vf-font-sans);
+}
+.tr-conv__scroll { position: relative; flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; }
+.tr-conv__list { position: relative; width: 100%; }
+.tr-conv__row { position: absolute; top: 0; left: 0; width: 100%; box-sizing: border-box; }
+.tr-conv__cell { max-width: var(--tr-conv-column, 640px); margin: 0 auto; min-width: 0; }
+
+/* a day, and the line between two sessions of the chain */
+.tr-conv__day {
+  display: flex; justify-content: center; padding: 4px 0;
+  color: var(--vf-text-tertiary); font-size: var(--tr-conv-quiet, 12.5px); font-variant-numeric: tabular-nums;
+}
+.tr-conv__boundary { height: 1px; margin: 6px 0; background: var(--vf-hairline); }
+
+/* a turn not read yet: its place, at its remembered or estimated height */
+.tr-conv__placeholder { border-radius: 12px; background: var(--vf-fill); opacity: 0.45; }
+
+/* what the view says when it holds nothing to draw, and how it is doing */
+.tr-conv__state {
+  padding: 24px 0; color: var(--vf-text-secondary); font-size: var(--tr-conv-quiet, 12.5px); text-align: center;
+}
+.tr-conv__state p { margin: 0; }
+.tr-conv__why { color: var(--vf-text-tertiary); }
+.tr-conv__scroll > .tr-conv__state { max-width: var(--tr-conv-column, 640px); margin: 0 auto; }
+
+/* a part's receipt (Copied), said and gone */
+.tr-conv__receipt {
+  position: absolute; left: 50%; bottom: 12px; margin: 0; transform: translateX(-50%); pointer-events: none;
+  color: var(--vf-text-secondary); font-size: var(--tr-conv-quiet, 12.5px);
+}
+.tr-conv__receipt:empty { display: none; }

@@ -24,6 +24,10 @@ use serde::{Deserialize, Serialize};
 
 mod ingestion;
 pub use ingestion::*;
+mod stores;
+pub use stores::*;
+mod turns;
+pub use turns::*;
 
 pub use rosetta_core::assets::ImageVariant;
 pub use rosetta_core::rows::{
@@ -40,6 +44,10 @@ pub use rosetta_store::queries::{
 pub use rosetta_store::timeline_meta::{
     TimelineMeta, TimelineMetaArtifact, TimelineMetaArtifactSource, TimelineMetaPlan,
     TimelineMetaPlanSource, TimelineMetaTask, TimelineMetaWorkflow,
+};
+pub use rosetta_store::turn_read::{
+    ConversationTurn, KindCount, McpCalls, RUN_MEDIA_MAX, TURN_PARTS_MAX, TURN_PREVIEW_MAX_BYTES,
+    TurnMark, TurnMedia, TurnOutcome, TurnPart, TurnRun, TurnState,
 };
 pub use rosetta_store::turns::{TurnGap, TurnSpan};
 
@@ -235,6 +243,13 @@ pub struct DaemonStatus {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub memory: Option<DaemonMemory>,
+    /// Each store the daemon serves, in record order (2026-11-26). Absent from
+    /// a daemon that serves one store, as today and as older daemons do, so a
+    /// reader takes its absence for one store. The phase and readiness above
+    /// fold every store's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub stores: Option<Vec<StoreStatus>>,
 }
 
 /// The daemon's files on this machine, by part, in bytes allocated on disk
@@ -436,6 +451,12 @@ pub struct RuntimeBackfill {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable))]
     pub admission_course: Option<AdmissionCourse>,
+    /// The store this row reads for (2026-11-26). One runtime appears once per
+    /// store with a source over it, so a reader keys rows by (store, runtime
+    /// id). Absent from a daemon that serves one store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub store: Option<String>,
 }
 
 /// One probed agent adapter — the roll call's row. Census facts only
@@ -530,6 +551,10 @@ pub struct RuntimeIngestStatus {
     /// Last tick that moved data (events, admissions, rescans, or rows) —
     /// idle polling does not count as activity.
     pub last_activity_ms: Option<Ms>,
+    /// As [`RuntimeBackfill::store`]: rows are keyed by (store, runtime id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub store: Option<String>,
 }
 
 /// Hub fan-out counters, cumulative since start.
@@ -886,6 +911,24 @@ pub enum ServerFrame {
     Resync,
     Error {
         error: ApiError,
+    },
+    /// The turns view's window (`/ws/sessions/{id}?view=turns`): the session's
+    /// newest turns, oldest first, read as [`TurnPage`] is. A changed
+    /// watermark arrives as one, and one follows every resync.
+    TurnsSnapshot {
+        stamp: Stamp,
+        session_id: String,
+        turns: Vec<ConversationTurn>,
+        watermark: String,
+        more_before: bool,
+        withheld: bool,
+    },
+    /// One turn read again after a committed change: it replaces the held turn
+    /// of the same `key`, and a key newer than every held turn is appended. A
+    /// resume replays with a null stamp, then `CaughtUp`.
+    TurnChanged {
+        stamp: Option<Stamp>,
+        turn: Box<ConversationTurn>,
     },
 }
 

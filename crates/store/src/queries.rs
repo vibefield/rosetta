@@ -3,7 +3,7 @@
 //! docs/canonical-model.html; higher scopes are query-time sums through
 //! `session` (session-grain-only cache).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -13,8 +13,11 @@ use rosetta_core::{TimelineBody, TimelineEntry};
 
 use crate::{StoreError, message_codec};
 
-mod workflows;
+pub(crate) mod workflows;
 use workflows::hydrate_workflows;
+
+#[cfg(test)]
+mod watermark_tests;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -746,6 +749,30 @@ pub fn session_stream_state(
         .map(|state| parse_state(&state)))
 }
 
+/// The statement [`session_stream_states`] runs.
+pub(crate) const RUNTIME_STREAM_STATES: &str =
+    "SELECT id, stream_state FROM session WHERE runtime_id = ?1";
+
+/// Every session of one runtime with its readiness, in one statement: what a
+/// re-skim reads so that it never regresses a session's progress. Asking
+/// [`session`] for each one would also roll up each one's family, which the
+/// skim never looks at.
+pub fn session_stream_states(
+    conn: &Connection,
+    runtime_id: &str,
+) -> Result<HashMap<String, StreamState>, StoreError> {
+    let mut stmt = conn.prepare_cached(RUNTIME_STREAM_STATES)?;
+    let rows = stmt.query_map([runtime_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut states = HashMap::new();
+    for row in rows {
+        let (id, state) = row?;
+        states.insert(id, parse_state(&state));
+    }
+    Ok(states)
+}
+
 /// Every session still behind the admission barrier.
 pub fn pending_session_ids(conn: &Connection) -> Result<BTreeSet<String>, StoreError> {
     let mut stmt = conn.prepare_cached("SELECT id FROM session WHERE stream_state = 'pending'")?;
@@ -944,6 +971,91 @@ pub fn cursor_sources_with_prefix(
         .map_err(StoreError::from)
 }
 
+/// One source a runtime's projection already holds, bound to a session: what
+/// a live runner needs to tail it without reading the file to identify it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownSource {
+    pub path: String,
+    pub stream: String,
+    pub session_id: String,
+    pub native_session_id: String,
+    /// The session's recorded working folder, the one folder policy judges.
+    pub cwd: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub stream_state: StreamState,
+    /// The cursor's opaque checkpoint, exactly as committed.
+    pub checkpoint: String,
+    /// The first message row this source projected, read only when a caller
+    /// asks for it (see [`known_sources`]); `None` otherwise, and when the
+    /// source projected no row.
+    pub first_row: Option<FirstRow>,
+}
+
+/// What the first message row a source projected (the one at its lowest
+/// offset in the source) recorded of its writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstRow {
+    pub agent_version: Option<String>,
+}
+
+/// The statement [`known_sources`] runs. `?2` is a JSON array of paths, each
+/// found by the runtime's path index. When `?3` is true each row also carries
+/// the first row its source projected, by its offset in the source, a key no
+/// walk can reorder (its rows through `message_src`; '' marks a row that
+/// recorded no writer version, NULL a source that projected none); when it is
+/// false that seek is never made.
+const KNOWN_SOURCES: &str = "SELECT c.path, c.stream, c.session_id, s.native_session_id,
+            s.cwd, s.parent_session_id, s.stream_state, c.checkpoint,
+            CASE WHEN ?3 THEN
+              (SELECT ifnull(m.agent_version, '') FROM message m
+                WHERE m.src_cursor = c.id AND m.src_offset IS NOT NULL
+                ORDER BY m.src_offset LIMIT 1)
+            END
+       FROM json_each(?2) AS named
+       JOIN ingest_cursor c ON c.runtime_id = ?1 AND c.path = named.value
+       JOIN session s ON s.id = c.session_id";
+
+/// Those of `paths` that are sources of one runtime bound to a projected
+/// session, with their committed checkpoints, in one statement; a path the
+/// runtime does not hold, or holds unbound, names nothing. With `first_rows`,
+/// each with the first row it projected.
+///
+/// A caller names the paths it needs and never every source a runtime holds:
+/// a checkpoint carries its adapter's resumable state and can outgrow its
+/// page, so reading all of them reads most of the cursor table, seconds on a
+/// cold page cache at tens of thousands of sources. A cursor read per source
+/// would cost a round trip each, and a row read per source a seek into the
+/// message table each, which is why only the sources a caller streams ask for
+/// their first rows.
+pub fn known_sources(
+    conn: &Connection,
+    runtime_id: &str,
+    paths: &[&str],
+    first_rows: bool,
+) -> Result<Vec<KnownSource>, StoreError> {
+    let named = serde_json::to_string(paths)?;
+    let mut statement = conn.prepare_cached(KNOWN_SOURCES)?;
+    let rows = statement.query_map(params![runtime_id, named, first_rows], |row| {
+        let state: String = row.get(6)?;
+        let first_row: Option<String> = row.get(8)?;
+        Ok(KnownSource {
+            path: row.get(0)?,
+            stream: row.get(1)?,
+            session_id: row.get(2)?,
+            native_session_id: row.get(3)?,
+            cwd: row.get(4)?,
+            parent_session_id: row.get(5)?,
+            stream_state: parse_state(&state),
+            checkpoint: row.get(7)?,
+            first_row: first_row.map(|version| FirstRow {
+                agent_version: (!version.is_empty()).then_some(version),
+            }),
+        })
+    })?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from)
+}
+
 /// Interrupted sources only. The pipeline owns the opaque checkpoint and
 /// can recover an internal source's session identity when its public binding
 /// is absent. Used to retire cold work without altering its durable fence.
@@ -1017,6 +1129,40 @@ pub fn timeline_page_visible(
     )?;
     let rows = stmt.query_map(
         params![session_id, before.unwrap_or(i64::MAX), limit],
+        message_codec::decode_priced,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    hydrate_workflows(conn, session_id, &mut out, hide_pending)?;
+    Ok(out)
+}
+
+/// One page of the rows in `[first, last]` (a turn's range, or one run's
+/// inside it), oldest first within the page: the newest `limit` of them below
+/// `before` when given. Pass the lowest ordinal already loaded as `before` to
+/// page backwards. Workflow runs hydrate, and `hide_pending` keeps a Pending
+/// child's profile out of them, as in [`timeline_page_visible`]; the caller
+/// still gates the session and bounds the range.
+pub fn timeline_range_visible(
+    conn: &Connection,
+    session_id: &str,
+    first: i64,
+    last: i64,
+    before: Option<i64>,
+    limit: i64,
+    hide_pending: bool,
+) -> Result<Vec<TimelineEntry>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT * FROM (
+           SELECT * FROM message
+           WHERE session_id = ?1 AND ordinal >= ?2 AND ordinal <= ?3 AND ordinal < ?4
+           ORDER BY ordinal DESC LIMIT ?5
+         ) ORDER BY ordinal ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![session_id, first, last, before.unwrap_or(i64::MAX), limit],
         message_codec::decode_priced,
     )?;
     let mut out = Vec::new();
@@ -1690,17 +1836,23 @@ fn search_canonical_compat(
     Ok(hits)
 }
 
+/// The statement [`session_watermark`] runs.
+pub(crate) const SESSION_WATERMARK: &str =
+    "SELECT COUNT(*), COALESCE(SUM(active_generation), 0), COALESCE(MAX(id), 0)
+     FROM ingest_cursor WHERE session_id = ?1";
+
 /// Exact commit watermark for one session's presentation order, per the L3
 /// pagination rule: cursors bind this value and EXPIRE on mismatch — never a
 /// silent rebase. It moves when any of the session's sources activates a
 /// generation (sweep + renumber) or the cursor set itself changes; plain
 /// appends leave it stable, so backward paging survives live appends.
+///
+/// Every timeline read asks it, so it seeks the session's cursors by their
+/// session (`ingest_cursor_session`) and its cost does not grow with the
+/// number of sources the projection holds.
 pub fn session_watermark(conn: &Connection, session_id: &str) -> Result<String, StoreError> {
     Ok(conn
-        .prepare_cached(
-            "SELECT COUNT(*), COALESCE(SUM(active_generation), 0), COALESCE(MAX(id), 0)
-             FROM ingest_cursor WHERE session_id = ?1",
-        )?
+        .prepare_cached(SESSION_WATERMARK)?
         .query_row(params![session_id], |row| {
             Ok(format!(
                 "{}.{}.{}",

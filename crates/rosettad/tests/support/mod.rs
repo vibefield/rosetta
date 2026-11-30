@@ -8,4 +8,5 @@ pub mod crossing;
 pub mod fixtures;
 pub mod harness;
 pub mod projection_dump;
+pub mod stores;
 pub mod writer;

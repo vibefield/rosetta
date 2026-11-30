@@ -15,6 +15,10 @@ use rosetta_protocol::{
 
 use crate::hub::Hub;
 
+mod across;
+
+pub(crate) use across::{answers_as_one_store, status_across_stores, store_rows};
+
 /// Live cold-start numerators, read on demand. The serve loop installs a
 /// source per phase (a closure over the pipeline's atomic counters), because
 /// the writer thread is blocked inside a backfill call for minutes and can
@@ -367,6 +371,7 @@ impl DaemonHealth {
                         sessions_total: entry.sessions_total,
                         records: entry.records,
                         admission_course: entry.admission_course,
+                        store: None,
                     };
                     if let Some(live) = live {
                         match entry.state {
@@ -430,12 +435,14 @@ impl DaemonHealth {
                     admissions: entry.latest.admissions,
                     live_rows: entry.latest.live_rows,
                     last_activity_ms: entry.last_activity_ms,
+                    store: None,
                 })
                 .collect(),
             hub: hub.status(),
             ingest: self.ingest_progress(),
             storage: footprint.storage,
             memory: footprint.memory,
+            stores: None,
         }
     }
 }

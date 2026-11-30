@@ -10,31 +10,20 @@
 // the focus landing from a search hit, subthreads interleaved by timestamp for
 // a parent-only link and anchored under their own delegate line when the link
 // is proven, and the honest states for a session the daemon has not reached.
-import { Fragment, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ComponentProps, ReactNode } from "react";
-import type { ParticipantColor, SessionRow, TimelineEntry } from "@vibefield/rosetta-protocol";
-import type {
-  AttachmentFact,
-  LedgerLine,
-  PathFact,
-  RuntimeProfile,
-  Segment,
-} from "../../lib/transcript";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import type { SessionRow } from "@vibefield/rosetta-protocol";
+import type { AttachmentFact, PathFact } from "../../lib/transcript";
+import type { LedgerLine } from "../../lib/transcript/ledger";
 import {
-  collaborationStamp,
   linkedChildSessionIds,
-  participantPresentation,
-  runtimeProfile,
-  runSummary,
   standaloneWorkerSessions,
-  taskBoundedReportWork,
   teamMemberPresentations,
   teamChronology,
   teamParticipants,
   teamSessionIds,
   workerThreadLinks,
   workflowAttemptIndex,
-  workflowAttemptsFor,
 } from "../../lib/transcript";
 import type { TimelineFeed } from "../../lib/hooks";
 import type { TimelineLayout } from "../../lib/transcript/use-transcript-tail";
@@ -45,65 +34,24 @@ import { sessionLastActive } from "../../lib/session-activity";
 import { withinHistoryWindow } from "../../lib/transcript/history-window";
 import { useViewerDay } from "./viewer-day";
 import { EmptyState, Meter } from "../ui";
-import { Anchor } from "./Anchor";
-import { DayPill, Sitting } from "./DayPill";
 import { transcriptModel } from "./document-model";
 import type { TranscriptModel } from "./document-model";
-import { activityCuts, activityPlan, activityRows } from "./activity-plan";
-import type { ActivityItem, ReadingBlock, ReadingSitting } from "./activity-plan";
-import { retainReadingIdentity } from "./reading-identity";
-import { ActivityGroup, ContextEvent, revealActivityTarget } from "./Activity";
-import { messageAttachments } from "../../lib/transcript/images";
+import { activityCuts, activityPlan, activityPlanMemo } from "./activity-plan";
+import type { ActivityPlanMemo, ReadingBlock, ReadingSitting } from "./activity-plan";
+import { readingBlockRows, retainReadingIdentity, sameValue } from "./reading-identity";
+import { revealActivityTarget } from "./Activity";
 import { DisclosureState } from "./disclosure-state";
 import { ThreadNavigationContext } from "./thread-navigation";
-import { Ledger } from "./Ledger";
-import { GapMarker, Marker, Watermark } from "./Marker";
-import { Compaction } from "./Compaction";
-import { Prompt } from "./Prompt";
-import { SegmentActs } from "./Prose";
-import { AuthoredMessage } from "./AuthoredMessage";
-import { ResponseHead } from "./ResponseHead";
-import { Subthread } from "./Subthread";
+import { drawChild, drawsFromScope, ReadingSittingView } from "./ReadingBlocks";
+import type { LatestReading, ReadingActions, ReadingScope, ReadingView } from "./ReadingBlocks";
 import type { ThreadFocus, ThreadIndex } from "./thread-index";
 import { messageDomId, sessionContains } from "./thread-index";
-import { ThoughtLine } from "./Thinking";
-import type { TeamReportWorkPresentation } from "./Team";
-import { KnownTeamRoster, TeamEvent, TeamWorkthread } from "./Team";
+import { KnownTeamRoster } from "./Team";
 import {
   ImportAnnouncement, ImportBanner, ImportEmptyState, TranscriptUnavailableMark, useImportHold, useImportedAnnouncement,
 } from "./ImportState";
 import { importStanding } from "../../lib/import-state";
 import type { ImportCourse } from "../../lib/import-state";
-
-/** Mounted only by an open work disclosure; ordinary team traffic carries no private work. */
-function LazyReportWork({ report, ...props }: {
-  report: TimelineEntry;
-} & Omit<ComponentProps<typeof ReportWorkDocument>, "rows" | "startedAt" | "endedAt">) {
-  const [rows, setRows] = useState<TimelineEntry[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const { sessions } = useRoom();
-  useEffect(() => {
-    const controller = new AbortController();
-    setRows(null);
-    setError(null);
-    void sessions.run(report.session_id, (client) =>
-      client.reportWork(report.session_id, report.timeline_id, controller.signal)).then(
-      (rows) => { if (!controller.signal.aborted) setRows(rows); },
-      (error: unknown) => { if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "The recorded work is unavailable"); },
-    );
-    return () => controller.abort();
-  }, [report, sessions]);
-  if (error !== null) return <p className="tr-quiet">{error}</p>;
-  if (rows === null) return <p className="tr-quiet">Loading recorded work…</p>;
-  const work = taskBoundedReportWork(report, rows);
-  if (work === null) return <p className="tr-quiet">The recorded work is no longer available.</p>;
-  return (
-    <>
-      <p className="tr-quiet">{work.actionCount} {work.actionCount === 1 ? "action" : "actions"}</p>
-      <ReportWorkDocument {...props} rows={work.rows} startedAt={work.startedAt} endedAt={work.endedAt} />
-    </>
-  );
-}
 
 export interface TranscriptDocumentProps {
   readonly session: SessionRow;
@@ -134,113 +82,21 @@ export interface TranscriptDocumentProps {
   readonly onTimelineLayout?: (layout: TimelineLayout) => void;
 }
 
+const NO_OTHER_SESSION: ReadonlyMap<string, string> = new Map();
+const NO_LINES: readonly LedgerLine[] = [];
+
 interface LegacyWorkflowChildIndex {
   readonly key: string;
   readonly ids: ReadonlySet<string>;
   readonly complete: boolean;
 }
 
-function staticTimelineFeed(rows: readonly TimelineEntry[]): TimelineFeed {
-  const nothing = () => undefined;
-  return {
-    rows: [...rows],
-    snapshotReady: true,
-    error: null,
-    retry: nothing,
-    timelineMeta: null,
-    status: "live",
-    watermark: null,
-    earlier: { kind: "none" },
-    earlierNotice: null,
-    earlierAbove: 0,
-    landed: null,
-    holdEarlier: nothing,
-    revealEarlier: nothing,
-    retryEarlier: nothing,
-    dismissEarlierNotice: nothing,
-    canLoadEarlier: false,
-    loadEarlier: nothing,
-    loadAnchor: async () => false,
-  };
-}
-
-function ReportWorkDocument({
-  session,
-  rows,
-  name,
-  color,
-  runtime,
-  startedAt,
-  endedAt,
-  index,
-  onReceipt,
-  onOpenAttachment,
-  onOpenPath,
-  getRuntimeKind,
-  homeDirectory,
-}: {
-  readonly session: SessionRow;
-  readonly rows: readonly TimelineEntry[];
-  readonly name: string | null;
-  readonly color: ParticipantColor | null;
-  readonly runtime: RuntimeProfile;
-  readonly startedAt: number | null;
-  readonly endedAt: number | null;
-  readonly index: ThreadIndex;
-  readonly onReceipt: (text: string) => void;
-  readonly onOpenAttachment: (fact: AttachmentFact, row?: readonly AttachmentFact[]) => void;
-  readonly onOpenPath: (path: PathFact) => void;
-  readonly getRuntimeKind: (runtimeId: string) => string;
-  readonly homeDirectory: string | null;
-}) {
-  const boundedSession = useMemo(
-    () => ({ ...session, stream_state: "indexed" as const }),
-    [session],
-  );
-  const feed = useMemo(() => staticTimelineFeed(rows), [rows]);
-  // A pill's words are the drawing's: the model is re-derived when the viewer's day turns.
-  const viewerDay = useViewerDay();
-  const model = useMemo(
-    () => transcriptModel(rows, boundedSession, homeDirectory, viewerDay.now),
-    [rows, boundedSession, homeDirectory, viewerDay.now],
-  );
-  const scopedIndex = useMemo<ThreadIndex>(() => {
-    const linked = new Set(rows.flatMap((row) => linkedChildSessionIds(row)));
-    const childrenByParent = new Map(index.childrenByParent);
-    childrenByParent.set(
-      session.id,
-      (index.childrenByParent.get(session.id) ?? []).filter((child) => linked.has(child.id)),
-    );
-    return { byId: index.byId, childrenByParent };
-  }, [rows, session.id, index]);
-
-  return (
-    <TeamWorkthread
-      name={name}
-      color={color}
-      runtime={runtime}
-      startedAt={startedAt}
-      endedAt={endedAt}
-    >
-      <TranscriptDocument
-        session={boundedSession}
-        model={model}
-        feed={feed}
-        duringBackfill={false}
-        index={scopedIndex}
-        focus={null}
-        highlightedTimelineId={null}
-        onFocusConsumed={() => undefined}
-        onReceipt={onReceipt}
-        onOpenAttachment={onOpenAttachment}
-        onOpenPath={onOpenPath}
-        getRuntimeKind={getRuntimeKind}
-        homeDirectory={homeDirectory}
-        onPillPress={null}
-        nested
-      />
-    </TeamWorkthread>
-  );
+/** A value kept as the previous object while it is equal: what a block draws
+ * from is re-derived on every arrival, and an equal one must not render it. */
+function useRetained<T>(value: T): T {
+  const held = useRef(value);
+  if (held.current !== value && !sameValue(held.current, value)) held.current = value;
+  return held.current;
 }
 
 export function TranscriptDocument({
@@ -280,7 +136,8 @@ export function TranscriptDocument({
     () => teamSessionIds(session.id, directChildren, feed.rows),
     [session.id, directChildren, feed.rows],
   );
-  const teamIdSet = useMemo(() => new Set(teamIds), [teamIds]);
+  // Re-derived on every arrival; kept as the previous set while it is equal.
+  const teamIdSet = useRetained(useMemo(() => new Set(teamIds), [teamIds]));
   const teamFeed = useTeamTimelines(sessions, teamIds);
   const hasEarlier = !feed.snapshotReady || feed.earlier.kind !== "none";
   const chronology = useMemo(
@@ -323,13 +180,17 @@ export function TranscriptDocument({
     ],
   );
   const previousReading = useRef<{ sessionId: string; reading: readonly ReadingSitting[] } | null>(null);
+  // The plan's sittings as last made: an unchanged sitting is handed back, not made again.
+  const planMemo = useRef<{ sessionId: string; memo: ActivityPlanMemo } | null>(null);
+  if (planMemo.current?.sessionId !== session.id) planMemo.current = { sessionId: session.id, memo: activityPlanMemo() };
+  const sittingsMade = planMemo.current.memo;
   const reading = useMemo(() => retainReadingIdentity(
     previousReading.current?.sessionId === session.id ? previousReading.current.reading : [], activityPlan(model.plan, {
-    gaps: cuts.gaps, watermarkId: cuts.watermarkId, partial: !feed.snapshotReady || feed.earlier.kind !== "none",
-  })), [session.id, model.plan, cuts, feed.snapshotReady, feed.earlier.kind]);
+    gaps: cuts.gaps, watermarkId: cuts.watermarkId, trailingGap: cuts.trailingGap, partial: !feed.snapshotReady || feed.earlier.kind !== "none",
+  }, sittingsMade)), [session.id, model.plan, cuts, feed.snapshotReady, feed.earlier.kind]);
   useLayoutEffect(() => { previousReading.current = { sessionId: session.id, reading }; }, [session.id, reading]);
-  const workflowAttempts = useMemo(() => workflowAttemptIndex(displayedRows), [displayedRows]);
-  const teamMembers = useMemo(
+  const workflowAttempts = useRetained(useMemo(() => workflowAttemptIndex(displayedRows), [displayedRows]));
+  const teamMembers = useRetained(useMemo(
     () =>
       teamMemberPresentations(
         feed.rows,
@@ -346,12 +207,12 @@ export function TranscriptDocument({
       teamFeed.rowsBySession,
       teamFeed.responseRuntimesBySession,
     ],
-  );
+  ));
   const knownTeamSessions = useMemo(
     () => directChildren.filter((child) => teamIdSet.has(child.id)),
     [directChildren, teamIdSet],
   );
-  const participants = useMemo(
+  const participants = useRetained(useMemo(
     () =>
       teamParticipants(
         teamMembers,
@@ -365,10 +226,16 @@ export function TranscriptDocument({
       teamFeed.rowsBySession,
       teamFeed.responseRuntimesBySession,
     ],
-  );
+  ));
+  const responseRuntimesBySession = useRetained(teamFeed.responseRuntimesBySession);
+  // Every reader asks it `?? session.id`, so a document whose rows are all its
+  // own session's answers the same with no map: one arriving row then builds
+  // none over every row (2026-11-29, the reader's arrival cost).
   const sessionByTimelineId = useMemo(
-    () => new Map(displayedRows.map((row) => [row.timeline_id, row.session_id])),
-    [displayedRows],
+    () => displayedRows.every((row) => row.session_id === session.id)
+      ? NO_OTHER_SESSION
+      : new Map(displayedRows.map((row) => [row.timeline_id, row.session_id])),
+    [displayedRows, session.id],
   );
   const focusTimelineId =
     focus !== null && (focus.sessionId === session.id || teamIdSet.has(focus.sessionId))
@@ -481,17 +348,21 @@ export function TranscriptDocument({
   // ordinary Agent worker under its earliest line. Team members are consumed
   // above as roster + shared chronology and must never open duplicate threads.
   const workerChildren = directChildren.filter((child) => !teamIdSet.has(child.id));
+  // A line links a worker only when this document has children: with none,
+  // an arriving row gathers no line of the document (2026-11-29, the reader's
+  // arrival cost).
+  const childless = directChildren.length === 0;
   const ledgerLines = useMemo(
-    () =>
+    () => childless ? NO_LINES :
       model.turns.flatMap((turn) =>
         turn.segments.flatMap((segment) => (segment.kind === "ledger" ? segment.lines : [])),
       ),
-    [model],
+    [model, childless],
   );
-  const workerLinks = useMemo(
+  const workerLinks = useRetained(useMemo(
     () => workerThreadLinks(ledgerLines, session.id, index.byId, teamIdSet),
     [ledgerLines, session.id, index.byId, teamIdSet],
-  );
+  ));
   // Protocol-v14 daemons built before workflow child references were added
   // omit `child_session_ids`. Resolve their lightweight workflow anchors once
   // so a rolling client upgrade remains exact instead of guessing from a
@@ -606,296 +477,113 @@ export function TranscriptDocument({
     return () => window.cancelAnimationFrame(frame);
   }, [revealedWorker, session.id]);
 
-  const renderChild = (child: SessionRow, anchored: boolean) => (
-    <Subthread
-      key={child.id}
-      session={child}
-      anchored={anchored}
-      duringBackfill={duringBackfill}
-      index={index}
-      focus={focus}
-      onFocusConsumed={onFocusConsumed}
-      onReceipt={onReceipt}
-      onOpenAttachment={onOpenAttachment}
-      onOpenPath={onOpenPath}
-      getRuntimeKind={getRuntimeKind}
-      homeDirectory={homeDirectory}
-    />
-  );
-
-  const reportWorkFor = (row: TimelineEntry): TeamReportWorkPresentation | null => {
-    if (row.body.type !== "collaboration") return null;
-    const event = row.body.event;
-    if (event.kind !== "report" || event.source_session_id === null || event.source_response_id === null
-        || event.work_start_timeline_id === null || event.work_end_timeline_id === null) return null;
-    const memberSession = index.byId.get(event.source_session_id);
-    if (memberSession === undefined || !teamIdSet.has(memberSession.id)) return null;
-    const participant = participantPresentation(participants, event.sender, event.team);
+  // One handler object per session for every block; each member reads the
+  // document's latest value. It is written while this document renders, so a
+  // block rendering in the same pass reads this pass's values (the session of a
+  // row that just arrived among them).
+  const latest = useRef<LatestReading | null>(null);
+  latest.current = {
+    domIdOf,
+    onReceipt,
+    onOpenAttachment,
+    onOpenPath,
+    getRuntimeKind,
+    onFocusConsumed,
+    onLoadEarlier: feed.loadEarlier,
+    onRetryTeam: teamFeed.retry,
+    onOpenLinkedChild: revealLinkedWorker,
+    onPillPress: (element, dayKey) => onPillPress?.(element, dayKey),
+  };
+  const actions = useMemo<ReadingActions>(() => {
+    const now = () => latest.current!;
     return {
-      actionCount: null,
-      startedAt: null,
-      endedAt: null,
-      content: <LazyReportWork key={`${row.session_id}:${row.timeline_id}`} report={row} session={memberSession}
-        name={event.sender} color={event.color ?? participant?.color ?? null}
-        runtime={participant?.runtime ?? runtimeProfile([], memberSession.delegation?.configured_model ?? null,
-          teamFeed.responseRuntimesBySession.get(memberSession.id) ?? [])}
-        index={index} onReceipt={onReceipt} onOpenAttachment={onOpenAttachment} onOpenPath={onOpenPath}
-        getRuntimeKind={getRuntimeKind} homeDirectory={homeDirectory} />,
+      sessionId: session.id,
+      domIdOf: (timelineId) => now().domIdOf(timelineId),
+      onReceipt: (text) => now().onReceipt(text),
+      onOpenAttachment: (fact, row) => now().onOpenAttachment(fact, row),
+      onOpenPath: (path) => now().onOpenPath(path),
+      getRuntimeKind: (runtimeId) => now().getRuntimeKind(runtimeId),
+      onFocusConsumed: () => now().onFocusConsumed(),
+      onLoadEarlier: () => now().onLoadEarlier(),
+      onRetryTeam: () => now().onRetryTeam(),
+      onOpenLinkedChild: (childId) => now().onOpenLinkedChild(childId),
+      onPillPress: (element, dayKey) => now().onPillPress(element, dayKey),
     };
+  }, [session.id]);
+  const view = useMemo<ReadingView>(() => ({
+    sessionId: session.id,
+    runtimeKind,
+    recentActivity,
+    watermark: feed.watermark,
+    highlightedTimelineId,
+    focusTimelineId,
+    earlier: feed.earlier.kind,
+    teamLoading: !teamFeed.historyReady,
+    teamError: teamFeed.historyError,
+  }), [session.id, runtimeKind, recentActivity, feed.watermark, highlightedTimelineId, focusTimelineId,
+    feed.earlier.kind, teamFeed.historyReady, teamFeed.historyError]);
+  const revealedChildId = revealedWorker?.childId ?? null;
+  const revealedRequest = revealedWorker?.request ?? 0;
+  const scope = useMemo<ReadingScope>(() => ({
+    index, focus, revealedChildId, revealRequest: revealedRequest, duringBackfill, homeDirectory, workerLinks,
+    workflowAttempts, teamMembers, participants, teamIdSet, responseRuntimesBySession,
+  }), [index, focus, revealedChildId, revealedRequest, duringBackfill, homeDirectory, workerLinks, workflowAttempts,
+    teamMembers, participants, teamIdSet, responseRuntimesBySession]);
+  // Whether a sitting holds a block that draws from the scope, kept per
+  // sitting entry and per block for as long as what `drawsFromScope` reads of
+  // the scope (its team members and worker links) is the same objects: a scope
+  // made again for a session list made again reads no block, and a sitting made
+  // again reads only its blocks made again (2026-11-29, the reader's arrival cost).
+  const [drawsScope] = useState(() => new WeakMap<ReadingSitting | ReadingBlock, {
+    readonly teamMembers: ReadingScope["teamMembers"];
+    readonly workerLinks: ReadingScope["workerLinks"];
+    readonly draws: boolean;
+  }>());
+  const drawnFrom = (entry: ReadingSitting | ReadingBlock): boolean | undefined => {
+    const known = drawsScope.get(entry);
+    return known !== undefined && known.teamMembers === scope.teamMembers && known.workerLinks === scope.workerLinks
+      ? known.draws : undefined;
   };
-
-  const renderSegment = (segment: Segment, embedded = false): ReactNode => {
-    const rowId = segment.kind === "ledger" ? segment.rows[0]!.timeline_id : segment.row.timeline_id;
-    const hit = highlightedTimelineId === rowId;
-    switch (segment.kind) {
-      case "ledger":
-        return (
-          <Ledger
-            key={segment.key}
-            embedded={embedded}
-            members={segment.members}
-            summary={segment.summary}
-            anchor={
-              !embedded && segment.summary.closedByDefault ? (
-                <Anchor
-                  at={segment.at}
-                  sessionId={segment.rows[0]!.session_id}
-                  timelineId={rowId}
-                  onReceipt={onReceipt}
-                />
-              ) : null
-            }
-            domIdOf={domIdOf}
-            highlightedTimelineId={highlightedTimelineId}
-            focusTimelineId={focusTimelineId}
-            alive={(line) =>
-              recentActivity &&
-              line.rows[0]!.session_id === session.id &&
-              feed.watermark !== null && line.rows[0]!.ordinal > feed.watermark
-            }
-            hasChildren={(line) =>
-              (workerLinks.childrenByRow.get(line.rows[0]!.timeline_id) ?? []).length > 0
-            }
-            childFocused={(line) =>
-              (focus !== null &&
-                (workerLinks.childrenByRow.get(line.rows[0]!.timeline_id) ?? []).some((child) =>
-                  sessionContains(child.id, focus.sessionId, index.byId),
-                )) ||
-              (revealedWorker !== null &&
-                (workerLinks.childrenByRow.get(line.rows[0]!.timeline_id) ?? []).some(
-                  (child) => child.id === revealedWorker.childId,
-                ))
-            }
-            subthreadsFor={(line: LedgerLine) =>
-              (workerLinks.childrenByRow.get(line.rows[0]!.timeline_id) ?? []).map((child) =>
-                ({ childSessionId: child.id, node: renderChild(child, true) }),
-              )
-            }
-            workflowAttemptsFor={(line) => workflowAttemptsFor(workflowAttempts, line.rows[0]!)}
-            linkedChildId={(line) =>
-              workerLinks.referencedChildIdsByRow.get(line.rows[0]!.timeline_id)?.[0] ?? null
-            }
-            onOpenLinkedChild={revealLinkedWorker}
-            teamMemberFor={(line) =>
-              line.rows
-                .map((row) => teamMembers.get(row.timeline_id) ?? null)
-                .find((member) => member !== null) ?? null
-            }
-            onOpenPath={onOpenPath}
-            onOpenAttachment={onOpenAttachment}
-          />
-        );
-      case "thinking":
-        // A thought alone is a run of one, drawn as its line (Q10 A).
-        return (
-          <ThoughtLine
-            key={segment.key}
-            text={segment.text}
-            embedded={embedded}
-            spanMs={segment.spanMs}
-            domId={domIdOf(rowId)}
-            timelineId={rowId}
-            hit={hit}
-            forceOpen={focusTimelineId === rowId}
-            anchor={
-              <Anchor
-                at={segment.at}
-                sessionId={segment.row.session_id}
-                timelineId={rowId}
-                onReceipt={onReceipt}
-              />
-            }
-          />
-        );
-      case "marker":
-        if (segment.notice.type === "permission_requested") return <Marker key={segment.key}
-          text={segment.text} tone={segment.tone} domId={domIdOf(rowId)} timelineId={rowId} hit={hit} />;
-        return <ContextEvent key={segment.key} segment={segment} domId={domIdOf(rowId)} hit={hit}
-          forceOpen={focusTimelineId === rowId} onReceipt={onReceipt} />;
-      case "summary":
-        return <ContextEvent key={segment.key} segment={segment} domId={domIdOf(rowId)} hit={hit}
-          forceOpen={focusTimelineId === rowId} onReceipt={onReceipt} />;
-      case "compaction":
-        return (
-          <Compaction
-            key={segment.key}
-            text={segment.text}
-            domId={domIdOf(rowId)}
-            timelineId={rowId}
-            hit={segment.rows.some((row) => row.timeline_id === highlightedTimelineId)}
-            forceOpen={segment.rows.some((row) => row.timeline_id === focusTimelineId)}
-            onReceipt={onReceipt}
-          />
-        );
-      case "prose":
-        return (
-          <div
-            className="tr-seg tr-prose ah-syntax"
-            key={segment.key}
-            id={domIdOf(rowId)}
-            data-timeline-id={rowId}
-            data-hit={hit || undefined}
-          >
-            <Anchor
-              at={segment.at}
-              sessionId={segment.row.session_id}
-              timelineId={rowId}
-              onReceipt={onReceipt}
-            />
-            <AuthoredMessage text={segment.text} attachments={segment.attachments}
-              recordedText={segment.row.body.type === "agent" ? segment.row.body.text : null}
-              messageKey={`${segment.row.session_id}:${rowId}`} role="agent"
-              onReceipt={onReceipt} onOpenAttachment={onOpenAttachment} />
-            {segment.citationLabels.length > 0 && (
-              <p className="tr-cites">
-                {segment.citationLabels.map((label, at) => (
-                  <span key={at}>{label}</span>
-                ))}
-              </p>
-            )}
-            <SegmentActs text={segment.text ?? ""} onReceipt={onReceipt} />
-          </div>
-        );
-      case "collaboration": {
-        const sourceMember = teamIdSet.has(segment.row.session_id)
-          ? index.byId.get(segment.row.session_id)
-          : undefined;
-        const inferredRecipient =
-          segment.event.channel === "coordinator" && segment.event.recipient === null
-            ? (sourceMember?.title ?? sourceMember?.native_session_id ?? null)
-            : segment.event.recipient;
-        const event =
-          inferredRecipient === segment.event.recipient
-            ? segment.event
-            : { ...segment.event, recipient: inferredRecipient };
-        const participant = participantPresentation(
-          participants,
-          event.sender,
-          event.team,
-        );
-        const recipientParticipant = participantPresentation(
-          participants,
-          event.recipient,
-          event.team,
-        );
-        const stamp = collaborationStamp(segment.row);
-        return (
-          <TeamEvent
-            key={segment.key}
-            event={event}
-            attachments={messageAttachments(segment.row)}
-            onOpenAttachment={onOpenAttachment}
-            at={stamp.at}
-            timeBasis={stamp.basis}
-            domId={domIdOf(rowId)}
-            timelineId={rowId}
-            participant={participant}
-            recipientParticipant={recipientParticipant}
-            hit={hit}
-            forceOpen={focusTimelineId === rowId}
-            reportWork={reportWorkFor(segment.row)}
-            onReceipt={onReceipt}
-          />
-        );
-      }
-    }
+  const blockDrawsScope = (block: ReadingBlock): boolean => {
+    const known = drawnFrom(block);
+    if (known !== undefined) return known;
+    const draws = readingBlockRows(block).some((row) => drawsFromScope(row, scope));
+    drawsScope.set(block, { teamMembers: scope.teamMembers, workerLinks: scope.workerLinks, draws });
+    return draws;
   };
-
-  const showPills = model.sittings.length > 1;
+  const sittingDrawsScope = (entry: ReadingSitting): boolean => {
+    const known = drawnFrom(entry);
+    if (known !== undefined) return known;
+    const draws = entry.blocks.some(blockDrawsScope);
+    drawsScope.set(entry, { teamMembers: scope.teamMembers, workerLinks: scope.workerLinks, draws });
+    return draws;
+  };
+  // A worker with no anchoring line is drawn before the first block that
+  // starts after it began; the rest follow the last sitting. A sitting's
+  // placement is kept as the previous object while it is equal.
+  const placedBefore = useRef(new Map<string, ReadonlyMap<string, readonly SessionRow[]>>());
+  const placements = new Map<string, ReadonlyMap<string, readonly SessionRow[]>>();
   let floatingAt = 0;
-  const drainFloating = (until: number | null): ReactNode[] => {
-    const out: ReactNode[] = [];
-    while (
-      floatingAt < floating.length &&
-      (until === null || floating[floatingAt]!.started_at <= until)
-    ) {
-      out.push(renderChild(floating[floatingAt]!, false));
-      floatingAt += 1;
-    }
-    return out;
-  };
-
-  const renderTools = (items: readonly Extract<ActivityItem, { kind: "tool" }>[], embedded: boolean) => {
-    const lines = items.map(item => item.line);
-    const rows = lines.flatMap(line => line.rows);
-    return renderSegment({ kind: "ledger", key: items[0]!.key, at: rows[0]!.at, rows, lines,
-      members: lines.map(line => ({ kind: "line", key: line.key, line })), summary: runSummary(lines) }, embedded);
-  };
-  const renderItem = (item: ActivityItem): ReactNode => {
-    if (item.kind === "tool") return renderTools([item], false);
-    if (item.kind !== "prompt") return renderSegment(item, true);
-    const row = item.prompt.row;
-    if (row.body.type === "collaboration") return renderSegment({ kind: "collaboration", key: item.key,
-      row, at: row.at, event: row.body.event }, true);
-    return <Prompt key={item.key} prompts={[item.prompt]} domIdOf={domIdOf}
-      landedTimelineId={highlightedTimelineId} focusTimelineId={focusTimelineId}
-      onReceipt={onReceipt} onOpenAttachment={onOpenAttachment} />;
-  };
-  const renderItems = (items: readonly ActivityItem[]) => {
-    const nodes: ReactNode[] = [];
-    let tools: Extract<ActivityItem, { kind: "tool" }>[] = [];
-    const flush = () => { if (tools.length > 0) nodes.push(renderTools(tools, true)); tools = []; };
-    for (const item of items) {
-      if (item.kind === "tool") tools.push(item);
-      else { flush(); nodes.push(renderItem(item)); }
-    }
-    flush();
-    return nodes;
-  };
-  const childIsFocused = (item: ActivityItem) => item.kind === "tool" &&
-    (workerLinks.childrenByRow.get(item.line.rows[0]!.timeline_id) ?? []).some(child =>
-      (focus !== null && sessionContains(child.id, focus.sessionId, index.byId)) || child.id === revealedWorker?.childId);
-  const renderBlock = (block: ReadingBlock): ReactNode => {
-    switch (block.kind) {
-      case "gap": return <GapMarker count={block.count} onPress={() => onReceipt(
-        `${block.count} ${block.count === 1 ? "message is" : "messages are"} in the session but not in this page`)} />;
-      case "watermark": return <Watermark text="received since opening" />;
-      case "prompt": return <div className="tr-turn tr-reading-prompt">
-        <Prompt prompts={block.prompts} domIdOf={domIdOf} landedTimelineId={highlightedTimelineId}
-          onReceipt={onReceipt} onOpenAttachment={onOpenAttachment} />
-      </div>;
-      case "reply": return <div className={block.head === null ? "tr-reading-reply" : "tr-resp tr-reading-reply"}>
-        {block.head !== null && <ResponseHead head={block.head} runtimeKind={runtimeKind}
-          open={recentActivity && block.head.endedAt === null} />}
-        {renderSegment(block.segment)}
-      </div>;
-      case "request": return renderItem(block.item);
-      case "activity": {
-        const hit = highlightedTimelineId !== null && block.rows.some(row => row.timeline_id === highlightedTimelineId)
-          ? highlightedTimelineId : null;
-        const forceOpen = block.items.some(item => childIsFocused(item) ||
-          activityRows(item).some(row => row.timeline_id === focusTimelineId));
-        return <ActivityGroup items={block.items} rows={block.rows} partial={block.partial} forceOpen={forceOpen}
-          earlier={feed.earlier} onLoadEarlier={feed.loadEarlier}
-          teamLoading={!teamFeed.historyReady} teamError={teamFeed.historyError} onRetryTeam={teamFeed.retry}
-          onOpenAttachment={onOpenAttachment} onReceipt={onReceipt}
-          highlightedId={hit} alive={row => recentActivity && row.session_id === session.id &&
-            feed.watermark !== null && row.ordinal > feed.watermark}>
-          {renderItems(block.items)}
-        </ActivityGroup>;
+  if (floating.length > 0) {
+    for (const entry of reading) {
+      const placed = new Map<string, SessionRow[]>();
+      for (const block of entry.blocks) {
+        const before: SessionRow[] = [];
+        while (floatingAt < floating.length && (block.at === null || floating[floatingAt]!.started_at <= block.at)) {
+          before.push(floating[floatingAt]!);
+          floatingAt += 1;
+        }
+        if (before.length > 0) placed.set(block.key, before);
       }
+      if (placed.size === 0) continue;
+      const key = entry.renderKey ?? entry.sitting.key;
+      const held = placedBefore.current.get(key);
+      placements.set(key, held !== undefined && sameValue(held, placed) ? held : placed);
     }
-  };
+  }
+  placedBefore.current = placements;
+  const trailing = floating.slice(floatingAt);
+  const showPills = model.sittings.length > 1;
 
   const partialParentHistory = !feed.snapshotReady || feed.earlier.kind !== "none";
   const hasSafeRosterLine = [...teamMembers.values()].some(
@@ -927,18 +615,13 @@ export function TranscriptDocument({
           onRetry={teamFeed.retry}
         />
       )}
-      {reading.map(({ sitting, blocks, renderKey }) => (
-        <Sitting key={renderKey ?? sitting.key} sitting={sitting}>
-          {showPills && (
-            <DayPill
-              sitting={sitting}
-              onPress={(event) => onPillPress?.(event.currentTarget, sitting.dayKey)}
-            />
-          )}
-          {blocks.map(block => <Fragment key={block.key}>{drainFloating(block.at)}{renderBlock(block)}</Fragment>)}
-        </Sitting>
-      ))}
-      {!importFace && drainFloating(null)}
+      {reading.map((entry) => {
+        const key = entry.renderKey ?? entry.sitting.key;
+        const placed = placements.get(key) ?? null;
+        return <ReadingSittingView key={key} entry={entry} showPills={showPills} view={view}
+          scope={placed !== null || sittingDrawsScope(entry) ? scope : null} floating={placed} actions={actions} />;
+      })}
+      {!importFace && trailing.map((child) => drawChild(scope, actions, child, false))}
       {empty &&
         feed.snapshotReady &&
         (nested ? (

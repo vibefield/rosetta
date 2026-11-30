@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use rosetta_adapter_support::{
     AgentAdapter, FileDiscipline, FileFormat, ProjectHint, SkimResult, StreamDriver, StreamSpec,
@@ -16,13 +17,16 @@ use rosetta_core::{IngestOp, ids};
 use rosetta_store::{ApplyStats, Batch, Store};
 
 use crate::instrument::{Instrument, Metric};
-use crate::{IngestOptions, PipelineError};
+use crate::{EffectiveSelection, IngestOptions, PipelineError, SelectionFor, TakeIn};
 
+mod bound_db;
 mod exclusions;
 use exclusions::CwdAdmission;
 mod inventory;
+mod pick;
 mod recheck;
 mod transcripts;
+mod verify;
 pub use recheck::{AdmissionCheck, AdmissionSources};
 
 /// One source file the stream phase will tail, with the ids minted here.
@@ -97,6 +101,137 @@ pub struct MetaReport {
     /// disk-cold policy checks must still consult a retired sibling's cwd.
     pub admission_sources: AdmissionSources,
     pub stats: ApplyStats,
+    /// Files a pass picked by name whose content named another session, or
+    /// a working folder outside the projects they were picked for. Nothing
+    /// of such a file is kept.
+    ///
+    /// - A transcript whose name gives a session and whose content names
+    ///   another is refused alone, before anything of it is merged. It
+    ///   leaves no row and no source: no store cursor takes it up again, no
+    ///   other source takes its location, and it is no base of another
+    ///   transcript. The session its content named is judged by its own
+    ///   sources, and is withheld (and reported in
+    ///   [`MetaReport::excluded_sessions`]) only when the pass verified no
+    ///   source of its own.
+    /// - Any other mismatch withholds the session the content named, with
+    ///   every source of it, in that pass: a name that gives only its tree
+    ///   (a member of a document among them) whose content is of another
+    ///   tree, and a file picked by its folder alone whose content reports
+    ///   a working folder outside the taken-in projects.
+    /// - A withheld session loses nothing the store already holds. It is
+    ///   read no further in that pass, an interrupted capture of it is
+    ///   retired, and it comes back at the first pass in which the mismatch
+    ///   is gone.
+    pub files_mismatched: usize,
+    /// Native ids the runtime's source takes in by session for which the
+    /// pass picked no path, and which no database confirmed.
+    pub sessions_not_found: usize,
+    /// The source takes in by project, and this pass could not tell a
+    /// folder's sessions by name: nothing was picked by project.
+    pub project_clause_skipped: bool,
+    /// Every ROOT session the pass kept under a selection, native id to
+    /// session id: the root of each session it kept. Empty in a pass with
+    /// no selection.
+    pub selected: BTreeMap<String, String>,
+}
+
+impl MetaReport {
+    /// What a pass under a selection has to say of `name`'s runtime, one
+    /// sentence each, for whoever prints the runtime's lines. Empty when
+    /// every picked file matched its name and no project clause was skipped.
+    pub fn selection_notes(&self, name: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.files_mismatched > 0 {
+            notes.push(format!(
+                "{name}: {} files picked by name did not match their content; not read",
+                self.files_mismatched
+            ));
+        }
+        if self.project_clause_skipped {
+            notes.push(format!(
+                "{name}: folders are not named by this agent; a take-in by project applies \
+                 only while its whole folder is read; sessions only"
+            ));
+        }
+        notes
+    }
+
+    /// The sentence for a runtime that has no selection, and so reads
+    /// nothing ([`crate::SelectionFor::Nothing`]).
+    pub fn no_selection_note(name: &str) -> String {
+        format!("{name}: no selection for this runtime; nothing read")
+    }
+
+    /// Whether the inventory that made this report read a source at
+    /// `relative_path`, or would read one that appeared there. Nothing is
+    /// opened to answer.
+    ///
+    /// `relative_path` is the path a source is rostered by, exactly as the
+    /// caller holds it ([`SessionFile::relative_path`]), a member's
+    /// `<file>#<native id>` included. The caller never maps a member to its
+    /// file: the door does, at the first `#`.
+    ///
+    /// - A pass with no selection, or one that read its whole root: every
+    ///   path.
+    /// - A pass that opened only chosen sessions: a path its names admit,
+    ///   unless the pass refused the source there for what it held. A member
+    ///   is considered only when the names admit its file, when, for a
+    ///   database the pick keeps, that database opened the member's session
+    ///   for the pick, and when the pass did not refuse that member, by its own
+    ///   key, nor the file that holds it, by the file's own path. A member of
+    ///   a document goes with its document. So every path
+    ///   the pass rostered is considered by its own key, save the one limit
+    ///   below.
+    /// - A runtime with no selection: no path.
+    /// - A report no inventory made: no path.
+    ///
+    /// The door has no stream for the path, so it tells a member by the `#`
+    /// alone: a transcript whose own path holds a `#` is answered as a member
+    /// of the file before it.
+    ///
+    /// The answer travels with [`MetaReport::admission_sources`]: once they
+    /// are taken from the report, it answers as a report no inventory made.
+    pub fn considered(&self, adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
+        self.admission_sources.considered(adapter, relative_path)
+    }
+}
+
+/// How one pass reads its runtime: [`IngestOptions::selection`]'s answer,
+/// with what a pass that opens only chosen sessions may open.
+pub(crate) enum Pass {
+    /// No selection applies: the pass every runtime had before selections.
+    Plain,
+    /// Read every source, then keep what the selection selects.
+    Whole(Arc<EffectiveSelection>),
+    /// Pick by name, read only what was picked, then keep what the
+    /// selection selects.
+    Selected(Arc<EffectiveSelection>, TakeIn),
+    /// Open nothing.
+    Nothing,
+}
+
+impl Pass {
+    pub(crate) fn of(opts: &IngestOptions, runtime_id: &str) -> Self {
+        match opts.selection(runtime_id) {
+            SelectionFor::Plain => Self::Plain,
+            SelectionFor::Whole(selection) => Self::Whole(selection),
+            // A selection that opens only chosen sessions names what it may
+            // open. One that does not opens nothing.
+            SelectionFor::Selected(selection) => match selection.take_in() {
+                Some(take_in) => Self::Selected(selection, take_in),
+                None => Self::Nothing,
+            },
+            SelectionFor::Nothing => Self::Nothing,
+        }
+    }
+
+    /// The selection the pass keeps by, when one applies.
+    pub(crate) fn selection(&self) -> Option<&Arc<EffectiveSelection>> {
+        match self {
+            Self::Whole(selection) | Self::Selected(selection, _) => Some(selection),
+            Self::Plain | Self::Nothing => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -112,6 +247,21 @@ struct MetaOutput {
     /// Keep skim ops attached to their source session until policy settles.
     ops: Vec<(Option<String>, IngestOp)>,
     admission: CwdAdmission,
+    /// The native ids a pass that opens only chosen sessions picked, set
+    /// before any source is read. `None` in every other pass.
+    take_in: Option<BTreeSet<String>>,
+    /// The selection the pass keeps by. `None`: no selection applies.
+    selection: Option<Arc<EffectiveSelection>>,
+    /// Each identified source as its content named it, noted only under a
+    /// selection: what was picked by name is checked against these.
+    skims: Vec<verify::SkimNote>,
+    /// The session each picked transcript's name gives, keyed as its source
+    /// is rostered. Empty in a pass that picks nothing by name.
+    named_sessions: BTreeMap<String, String>,
+    /// Transcripts whose content named another session than their name
+    /// gives: the path each is rostered by, and the session id its content
+    /// named. Refused before anything of them was kept.
+    refused: Vec<(String, String)>,
 }
 
 pub fn meta_ingest(
@@ -139,6 +289,7 @@ pub fn meta_ingest_into(
     instrument: &Instrument,
     ledger: Option<&mut rosetta_capture::Ledger>,
 ) -> Result<(MetaReport, Vec<SessionFile>), PipelineError> {
+    opts.check_cancelled()?;
     let layout = adapter.layout();
     let walk = instrument.time(Metric::WalkNanos, || {
         rosetta_capture::walk_classified(
@@ -170,6 +321,26 @@ pub fn meta_ingest_into(
 /// Sources are read on a bounded pool (see `skim`); everything that merges
 /// their facts — sessions, projects, counters, databases — runs in inventory
 /// order, so the batch and its ledger frame match a serial skim exactly.
+///
+/// What is read is the runtime's selection ([`IngestOptions::selection`]).
+/// With none, every claimed file, as always. A source that takes in by
+/// session or by project has its files picked by name first (see `pick`),
+/// and nothing else under the root is opened. A runtime with no selection
+/// opens nothing, and yields what an empty inventory yields.
+///
+/// Under a selection the pass keeps only what its source selects, judged on
+/// each session's root (see `verify`); a file picked by name is first held
+/// to that name. Whatever is withheld leaves the pass before anything is
+/// journaled, is reported in [`MetaReport::excluded_sessions`], is never
+/// counted as discovered, and has its interrupted capture retired.
+///
+/// A stop (`IngestOptions::cancel`) ends the pass between two sources with
+/// [`PipelineError::Cancelled`], before anything is journaled or applied: a
+/// daemon taking an inventory, at a warm start or a live admission, stops
+/// without first reading the rest of the runtime.
+///
+/// The whole batch is journaled; a live projection is then sent only the
+/// upserts that change one of its rows (`Store::retain_changing_metadata`).
 #[allow(clippy::too_many_arguments)]
 pub fn meta_ingest_inventory_into(
     adapter: &dyn AgentAdapter,
@@ -182,7 +353,7 @@ pub fn meta_ingest_inventory_into(
     instrument: &Instrument,
     ledger: Option<&mut rosetta_capture::Ledger>,
 ) -> Result<(MetaReport, Vec<SessionFile>), PipelineError> {
-    let (mut report, files, ops) = plan_inventory(
+    let (mut report, files, mut ops) = plan_inventory(
         adapter,
         runtime,
         root,
@@ -193,34 +364,51 @@ pub fn meta_ingest_inventory_into(
         instrument,
         crate::skim::skim_threads(),
     )?;
+    opts.check_cancelled()?;
     if let Some(ledger) = ledger {
         let mut semantic_ops = ops.clone();
         for op in &mut semantic_ops {
-            if let IngestOp::Runtime(runtime) = op {
+            match op {
                 // Discovery wall time is intentionally insert-only in the
                 // projection and must not turn an otherwise identical bounded
                 // skim into a new durable metadata generation every boot.
-                runtime.discovered_at = 0;
+                IngestOp::Runtime(runtime) => runtime.discovered_at = 0,
+                // A session's stream state here is the projection's own
+                // progress read back (a re-skim never regresses it), and the
+                // ledger's records and seals carry that progress already: a
+                // skim that differs only in it, as the first one after a
+                // build does, is the same snapshot.
+                IngestOp::SessionMeta(session) => session.stream_state = StreamState::Pending,
+                _ => {}
             }
         }
-        let semantic = serde_json::to_vec(&crate::LedgerMetadata::new(semantic_ops, &files))
-            .map_err(|error| {
-                PipelineError::Config(format!("serializing semantic meta key: {error}"))
-            })?;
-        let semantic_key = blake3::hash(&semantic).to_hex().to_string();
+        let semantic = crate::LedgerMetadata::new(semantic_ops, &files);
+        let semantic_key = blake3::hash(&serde_json::to_vec(&semantic).map_err(|error| {
+            PipelineError::Config(format!("serializing semantic meta key: {error}"))
+        })?)
+        .to_hex()
+        .to_string();
+        let entries = semantic_entries(&semantic)?;
         instrument.ledger_write(ledger, |ledger| -> Result<(), PipelineError> {
             let json = serde_json::to_string(&crate::LedgerMetadata::new(ops.clone(), &files))
                 .map_err(|error| {
                     PipelineError::Config(format!("serializing meta ops for the ledger: {error}"))
                 })?;
-            ledger.append_meta_checkpoint_if_changed(
+            ledger.append_meta_checkpoint_unless_held(
                 crate::LEDGER_META_SCHEMA_VERSION,
                 &json,
                 &semantic_key,
+                &entries,
             )?;
             Ok(())
         })?;
     }
+    // The ledger keeps the whole batch: a rebuild replays it onto nothing.
+    // This projection needs only the upserts that change one of its rows. A
+    // re-skim over a runtime it already holds otherwise rewrites every
+    // session and project, and the mirror then refreshes each session, which
+    // at a warm start is most of the time before a new line is readable.
+    store.retain_changing_metadata(&runtime.id, &mut ops)?;
     report.stats = instrument.apply(
         store,
         &Batch {
@@ -237,6 +425,28 @@ pub fn meta_ingest_inventory_into(
         &report.excluded_sessions,
     )?;
     Ok((report, files))
+}
+
+/// The keys of what a replay of `semantic` applies one by one: each op (an
+/// upsert, so one the last journaled batch already applied changes nothing
+/// replayed after it), and the source requirements as one (a replay keeps
+/// only the last batch's, so they are held only when they are the same).
+/// A batch whose every key the last journaled batch holds is not journaled
+/// again: a reselect that narrows a store's selection skims a part of what
+/// the store holds.
+fn semantic_entries(semantic: &crate::LedgerMetadata) -> Result<Vec<String>, PipelineError> {
+    fn key(kind: &str, value: &impl serde::Serialize) -> Result<String, PipelineError> {
+        let bytes = serde_json::to_vec(value).map_err(|error| {
+            PipelineError::Config(format!("serializing semantic meta entry: {error}"))
+        })?;
+        Ok(format!("{kind}{}", &blake3::hash(&bytes).to_hex()[..32]))
+    }
+    let mut entries = Vec::with_capacity(semantic.ops.len() + 1);
+    for op in &semantic.ops {
+        entries.push(key("o", op)?);
+    }
+    entries.push(key("r", &semantic.required_sources)?);
+    Ok(entries)
 }
 
 /// The bounded skim of one inventory, up to the batch it journals and
@@ -256,8 +466,14 @@ pub(crate) fn plan_inventory(
     threads: usize,
 ) -> Result<(MetaReport, Vec<SessionFile>, Vec<IngestOp>), PipelineError> {
     let mut report = MetaReport::default();
+    let pass = Pass::of(opts, &runtime.id);
+    let admission = CwdAdmission::new(opts.exclude_cwds.clone());
     let mut output = MetaOutput {
-        admission: CwdAdmission::new(opts.exclude_cwds.clone()),
+        admission: match pass.selection() {
+            Some(_) => admission.selecting(),
+            None => admission,
+        },
+        selection: pass.selection().cloned(),
         ..MetaOutput::default()
     };
     report.walk_truncated = walk_truncated;
@@ -265,6 +481,8 @@ pub(crate) fn plan_inventory(
     let mut seen = BTreeSet::new();
     let inventory: Vec<_> = inventory
         .iter()
+        // A runtime with no selection reads as an empty root does.
+        .filter(|_| !matches!(pass, Pass::Nothing))
         .filter(|file| {
             let key = adapter
                 .transcript_location(&file.relative_path)
@@ -273,11 +491,35 @@ pub(crate) fn plan_inventory(
         })
         .cloned()
         .collect();
+    // A source that takes in by session or by project is never read whole:
+    // its files are picked by their names, and only those are opened.
+    let picked = match &pass {
+        Pass::Selected(_, take_in) => {
+            let picked = pick::pick(
+                adapter,
+                runtime,
+                root,
+                &inventory,
+                walk_truncated,
+                take_in,
+                opts,
+                instrument,
+            )?;
+            output.take_in = Some(picked.ids.clone());
+            output.named_sessions = verify::named_sessions(&picked.named);
+            report.project_clause_skipped = picked.project_clause_skipped;
+            report.sessions_not_found = picked.not_found.len();
+            Some(picked)
+        }
+        Pass::Plain | Pass::Whole(_) | Pass::Nothing => None,
+    };
+    let reading = picked.as_ref().map_or(&inventory, |picked| &picked.files);
     inventory::read_inventory(
         adapter,
         runtime,
         root,
-        &inventory,
+        reading,
+        picked.as_ref().map(|picked| picked.names.db()),
         opts,
         instrument,
         threads,
@@ -285,12 +527,15 @@ pub(crate) fn plan_inventory(
         &mut output,
     )?;
 
+    // A picked transcript may continue a base transcript nobody picked: that
+    // base is found by its name in the whole inventory.
     transcripts::resolve(
         adapter,
         runtime,
         root,
         store,
-        &inventory,
+        reading,
+        picked.as_ref().map(|_| inventory.as_slice()),
         opts,
         &mut report,
         &mut output,
@@ -308,16 +553,60 @@ pub(crate) fn plan_inventory(
     if !admission.is_empty() {
         report.admission_sources.observe_sources(&output.files);
     }
-    report.excluded_sessions = admission.filter(&mut output, store)?;
+    if let Some(selection) = pass.selection() {
+        let picked = match (&picked, &pass) {
+            (Some(picked), Pass::Selected(_, take_in)) => Some(verify::Picked {
+                names: &picked.names,
+                named: &picked.named,
+                take_in,
+            }),
+            _ => None,
+        };
+        let settled = verify::settle(
+            selection,
+            picked,
+            matches!(pass, Pass::Whole(_)),
+            runtime,
+            &mut output,
+            &mut admission,
+            store,
+        )?;
+        report.files_mismatched = settled.mismatched;
+        report.selected = settled.selected;
+        report.excluded_sessions = settled.withheld;
+        report.admission_sources.refused(settled.refused);
+    }
+    report
+        .excluded_sessions
+        .extend(admission.filter(&mut output, store)?);
+    report
+        .selected
+        .retain(|_, id| !report.excluded_sessions.contains(id));
     report.admission_sources.observe_parents(&admission);
+    match (picked, &pass) {
+        (Some(picked), _) => {
+            // A session whose folder, by its name, the source leaves out was
+            // never opened. It is withheld like any other.
+            report.excluded_sessions.extend(picked.left_out);
+            report.admission_sources.picked_by(picked.names);
+        }
+        (None, Pass::Nothing) => report.admission_sources.opened_nothing(),
+        (None, _) => {}
+    }
     report.admission_sources.finish_inventory();
     settle_projects(&mut output);
 
     // A re-skim must never regress ingest progress: a session the stream
-    // phase already indexed stays indexed.
-    for session in &mut output.sessions {
-        if let Some(existing) = rosetta_store::queries::session(store.conn(), &session.id)? {
-            session.stream_state = existing.stream_state;
+    // phase already indexed stays indexed. One read for the whole runtime:
+    // every id this pass names derives from the runtime (`ids::session_id`),
+    // so the runtime's own rows are all it can match.
+    opts.check_cancelled()?;
+    if !output.sessions.is_empty() {
+        let standing = rosetta_store::queries::session_stream_states(store.conn(), &runtime.id)?;
+        for session in &mut output.sessions {
+            if let Some(state) = standing.get(&session.id) {
+                session.stream_state = *state;
+            }
         }
     }
     output
@@ -326,7 +615,7 @@ pub(crate) fn plan_inventory(
 
     report.sessions = output.sessions.len();
     report.projects = output.projects.len();
-    if !opts.exclude_cwds.is_empty() {
+    if !opts.folder_policy_is_empty(&runtime.id) {
         // Policy settles after every sibling and ancestor has contributed.
         // Never advertise candidates that will be withheld as discovered.
         instrument.add(Metric::SessionsDiscovered, report.sessions as u64);
@@ -697,7 +986,30 @@ fn admit_identified(
 ) {
     let sessions_before = output.sessions.len();
     let session_id = ids::session_id(&runtime.id, &native_session_id);
+    // A transcript picked by a name that gives its session must hold that
+    // session. One that holds another (a copy, a file renamed) is refused
+    // alone, before anything of it is kept: no row, no op, no project, no
+    // source, no link. The session its content named is judged by its own
+    // sources (`verify::settle`).
+    if source.driver == StreamDriver::JsonLines
+        && output
+            .named_sessions
+            .get(&source.relative_path)
+            .is_some_and(|named| *named != native_session_id)
+    {
+        output.refused.push((source.relative_path, session_id));
+        return;
+    }
     output.admission.observe(&runtime.id, &session_id, &skim);
+    if output.selection.is_some() {
+        output.skims.push(verify::SkimNote {
+            relative_path: source.relative_path.clone(),
+            driver: source.driver,
+            session_id: session_id.clone(),
+            native_session_id: native_session_id.clone(),
+            cwd: skim.cwd.clone(),
+        });
+    }
 
     if skim.ledger_only {
         // No row carries this source's family link, so the source does.
@@ -915,7 +1227,14 @@ fn admit_skim(
         if output.admission.excludes_cwd(skim.cwd.as_deref()) {
             return;
         }
-        if !skim.ledger_only {
+        // No session owns these facts. Under a selection they are kept only
+        // where the source can be shown to select them: by the folder this
+        // source reports, with an id no source can name.
+        let selected = output
+            .selection
+            .as_ref()
+            .is_none_or(|selection| selection.selects(verify::NO_SESSION, skim.cwd.as_deref()));
+        if !skim.ledger_only && selected {
             output.ops.extend(
                 std::mem::take(&mut skim.ops)
                     .into_iter()
@@ -937,6 +1256,9 @@ fn admit_skim(
     let relative_path = location
         .as_ref()
         .map_or(relative_path, |l| l.logical_path.clone());
+    // A refused transcript admits no source; its location then belongs to
+    // no source of this pass, least of all the one admitted before it.
+    let admitted_before = output.files.len();
     admit_identified(
         runtime,
         output,
@@ -955,6 +1277,7 @@ fn admit_skim(
         instrument,
     );
     if let Some(location) = location
+        && output.files.len() > admitted_before
         && let Some(file) = output.files.last_mut()
     {
         file.input = Some(location.source);

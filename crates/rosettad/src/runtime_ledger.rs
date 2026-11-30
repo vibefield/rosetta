@@ -192,6 +192,19 @@ pub(crate) fn ledger_runtimes(
     registry: &[&'static dyn AgentAdapter],
     enrollment: Option<&Enrollment>,
 ) -> Result<Vec<LedgerRuntime>, String> {
+    ledger_runtimes_each(ledgers, registry, enrollment)?
+        .into_iter()
+        .collect()
+}
+
+/// [`ledger_runtimes`], each directory answered alone: a reader that can
+/// pass over a directory it cannot name (the split of an old index) is
+/// given every other one. Only a listing that fails is an error of the whole.
+pub(crate) fn ledger_runtimes_each(
+    ledgers: &Path,
+    registry: &[&'static dyn AgentAdapter],
+    enrollment: Option<&Enrollment>,
+) -> Result<Vec<Result<LedgerRuntime, String>>, String> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(ledgers)
         .map_err(|error| format!("listing {}: {error}", ledgers.display()))?
@@ -212,59 +225,67 @@ pub(crate) fn ledger_runtimes(
     }
     names.sort();
 
-    let mut out = Vec::with_capacity(names.len());
-    for name in names {
-        let dir = ledgers.join(&name);
-        let adapter_of = |kind: &str| {
-            registry
-                .iter()
-                .copied()
-                .find(|adapter| adapter.kind() == kind)
-        };
-        let (adapter, runtime) = if let Some(stamp) = read_stamp(&dir)? {
-            let adapter = adapter_of(&stamp.kind).ok_or_else(|| {
-                format!(
-                    "ledger {} is stamped for unknown agent kind {}",
-                    dir.display(),
-                    stamp.kind
-                )
-            })?;
-            let expected = ledger_dir_name(&stamp.kind, &stamp.data_root);
-            if expected != name {
-                return Err(format!(
-                    "ledger {} is stamped for {} {} which belongs in {expected}",
-                    dir.display(),
-                    stamp.kind,
-                    stamp.data_root
-                ));
-            }
-            let mut runtime = layout_runtime(adapter);
-            runtime.id = stamp.id;
-            runtime.data_root = stamp.data_root;
-            (adapter, runtime)
-        } else if let Some(adapter) = adapter_of(&name) {
-            (adapter, layout_runtime(adapter))
-        } else if let Some(enrolled) = enrollment.and_then(|enrollment| {
-            enrollment.runtimes.iter().find(|enrolled| {
-                ledger_dir_name(&enrolled.runtime.kind, &enrolled.runtime.data_root) == name
-            })
-        }) {
-            let mut runtime = enrolled.runtime.clone();
-            runtime.enabled = true;
-            (enrolled.adapter, runtime)
-        } else {
+    Ok(names
+        .into_iter()
+        .map(|name| ledger_runtime(ledgers.join(&name), &name, registry, enrollment))
+        .collect())
+}
+
+/// The runtime of the ledger directory `dir`, named `name`.
+fn ledger_runtime(
+    dir: PathBuf,
+    name: &str,
+    registry: &[&'static dyn AgentAdapter],
+    enrollment: Option<&Enrollment>,
+) -> Result<LedgerRuntime, String> {
+    let adapter_of = |kind: &str| {
+        registry
+            .iter()
+            .copied()
+            .find(|adapter| adapter.kind() == kind)
+    };
+    let (adapter, runtime) = if let Some(stamp) = read_stamp(&dir)? {
+        let adapter = adapter_of(&stamp.kind).ok_or_else(|| {
+            format!(
+                "ledger {} is stamped for unknown agent kind {}",
+                dir.display(),
+                stamp.kind
+            )
+        })?;
+        let expected = ledger_dir_name(&stamp.kind, &stamp.data_root);
+        if expected != name {
             return Err(format!(
-                "ledger directory {} has no runtime stamp and is not a registered agent kind; pass --enroll to name it",
-                dir.display()
+                "ledger {} is stamped for {} {} which belongs in {expected}",
+                dir.display(),
+                stamp.kind,
+                stamp.data_root
             ));
-        };
-        out.push(LedgerRuntime {
-            adapter,
-            runtime,
-            dir,
-        });
-    }
-    Ok(out)
+        }
+        let mut runtime = layout_runtime(adapter);
+        runtime.id = stamp.id;
+        runtime.data_root = stamp.data_root;
+        (adapter, runtime)
+    } else if let Some(adapter) = adapter_of(name) {
+        (adapter, layout_runtime(adapter))
+    } else if let Some(enrolled) = enrollment.and_then(|enrollment| {
+        enrollment.runtimes.iter().find(|enrolled| {
+            ledger_dir_name(&enrolled.runtime.kind, &enrolled.runtime.data_root) == name
+        })
+    }) {
+        let mut runtime = enrolled.runtime.clone();
+        runtime.enabled = true;
+        (enrolled.adapter, runtime)
+    } else {
+        return Err(format!(
+            "ledger directory {} has no runtime stamp and is not a registered agent kind; pass --enroll to name it",
+            dir.display()
+        ));
+    };
+    Ok(LedgerRuntime {
+        adapter,
+        runtime,
+        dir,
+    })
 }
 
 #[cfg(test)]

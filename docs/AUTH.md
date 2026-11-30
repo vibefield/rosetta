@@ -28,8 +28,9 @@ The `--json` ready event carries `"auth": {"bearer": bool, "grants": bool,
 **The Origin rule guards against web pages.** A page cannot forge its own
 `Origin`, so the daemon refuses a foreign origin with **403** wherever browsers
 skip CORS: every WebSocket upgrade, the two writes (`/api/runtimes/enable`,
-`/api/ingest/boost`), and the recorded-file route. CORS withholds every other
-response from a foreign page. The allowed origins are any port on a loopback
+`/api/ingest/boost`), and the recorded-file route. Every other response a page on
+a foreign origin asks for carries no CORS headers, so that page reads nothing of
+it; only the allowed origins get CORS headers. The allowed origins are any port on a loopback
 host (`http`/`https` on `localhost`, `127.0.0.1`, `[::1]`), `tauri://localhost`,
 `rosetta://app`, and each `--allow-origin`. Extra origins are exactly
 `scheme://host[:port]`, compared case-insensitively, and `null`, wildcards,
@@ -57,6 +58,11 @@ The export door is the one write that reaches the disk: it places one captured
 page by its digest (a hard link from the asset store, or a verified copy) in a
 directory below `--export-root` and nowhere else (§5.4 for who may call it).
 
+*Correction (2026-11-28):* two more writes sit under the Origin rule: the
+enrollment reload `POST /api/enrollment/reload` and the store delete
+`POST /api/stores/{name}/delete`. Both need the bearer when one is configured
+(§5.4: no grant opens a store route).
+
 ## 3. Credentials and carriers
 
 | Credential | `Authorization` header | WebSocket subprotocol pair |
@@ -78,11 +84,22 @@ directory below `--export-root` and nowhere else (§5.4 for who may call it).
   WebSocket is not re-checked:** a stream outlives its grant's `exp` until it
   disconnects, and the reconnect then needs a live grant.
 - The credential check runs after routing and inside CORS. CORS answers
-  preflights without it. With a bearer configured, a preflight mirrors the
-  requested headers, because `Access-Control-Allow-Headers: *` never covers
-  `Authorization`. The 401's `x-rosetta-auth` and `WWW-Authenticate` headers
-  are exposed to allowed pages. With no bearer, the CORS headers are
-  byte-for-byte what they were.
+  preflights without it. Only the Origin rule's origins (a dev server, the
+  packaged shell, `--allow-origin`) get CORS headers; a page on any other
+  origin reads nothing, and a client that sends no `Origin` is unaffected.
+  Whether or not a bearer is configured, an allowed page's fetch may read
+  `x-rosetta-protocol-version` and a member's ranged answer:
+  `Content-Range`, `Accept-Ranges` and `ETag`. With a bearer configured, a
+  preflight's requested headers are mirrored, because
+  `Access-Control-Allow-Headers: *` never covers `Authorization`, and the page
+  may also read a refusal's reason (`x-rosetta-auth`) and its challenge
+  (`WWW-Authenticate`). Without one, a preflight allows any header and nothing
+  of the bearer's refusals is exposed. Methods are GET and POST in both. A
+  `<video>` element reads no CORS headers and plays a member either way; the
+  exposure matters to a client that reads a 206 by `fetch` (2026-11-28; this
+  bullet said the CORS headers with no bearer were byte-for-byte what they
+  were before access control, which stopped being true when the ranged
+  headers were exposed in both branches).
 
 ## 4. The files
 
@@ -184,6 +201,21 @@ someone decides otherwise. A grant opens, when `{id}` = `sid`:
 which `GRANT_SESSION_ROUTES` (`crates/server/src/auth.rs`, read 2026-11-05)
 opens. It is a read of captured bytes, so `"read"` opens it without `"files"`.
 
+*Correction (2026-11-28):* `GRANT_SESSION_ROUTES` is 14 templates. The three
+reads by turns join it, each for its own session only (401 `wrong-session`
+otherwise), under `"read"`:
+
+```
+/api/sessions/{id}/turns
+/api/sessions/{id}/turns/outline
+/api/sessions/{id}/turns/{key}/rows
+```
+
+A 404 with `not_found` on them is a missing session or turn. A daemon without
+them answers a grant with 401 `wrong-route` (§5.3 step 1 refuses a route it
+does not list before the grant is read) and the bearer with an empty 404, which
+is how a client tells an older daemon from a missing turn.
+
 It also opens `/api/assets/{name}`, the content-addressed transcript images.
 An asset URL is learned from a timeline, and its digest names bytes, not a
 session. The cost is that a grant holder who already knows an image's digest
@@ -211,6 +243,16 @@ address.
 the capture (`docs/ARCHITECTURE.md`, "HTML review artifacts", *Sent media in
 the Document frame*); it removes nothing already captured.
 
+*Correction (2026-11-28):* the route serves byte ranges now
+(`docs/ARCHITECTURE.md`, the member route's correction), so rosetta's app gives
+the room the daemon's own address for an mp4 or QuickTime member, and a player
+seeks by ranged reads. Byte ranges change nothing about who may read a member:
+any live `read` grant, or the bearer, opens the asset route for any digest,
+whole or by range. The credential travels in the `Authorization` header
+(`Rosetta-Grant <grant>` or `Bearer <token>`); the route never reads one from
+its URL, and a grant in a query string is no credential (401 `missing`). No
+member address a client builds carries a credential.
+
 **With `"files"` beside `"read"`** it also opens, when `{id}` = `sid`,
 
 ```
@@ -236,7 +278,9 @@ only that a grant carries it.
 **A grant never opens** the lists (`/api/runtimes`, `/api/projects`,
 `/api/sessions`), search, `/ws/meta`, `/api/status`, `/api/discoveries`,
 `/api/pricing`, `/api/activity`, the project aggregates, the artifact library
-(`/api/artifacts`) or the writes, whatever its scope. Those routes need the bearer.
+(`/api/artifacts`), the store routes (`/api/stores`, `/api/stores/{name}/sessions`,
+the reload, the delete; 2026-11-28) or the writes, whatever its scope. Those routes
+need the bearer.
 
 | Route | Credential | Why |
 |---|---|---|

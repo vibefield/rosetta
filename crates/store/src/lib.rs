@@ -17,12 +17,14 @@ pub mod html_artifacts;
 pub mod lock_order;
 mod message_codec;
 pub mod pricing;
+mod purge;
 pub mod queries;
 mod reclaim;
 pub mod schema;
 mod search_sync;
 pub mod timeline_meta;
 mod tool_codec;
+pub mod turn_read;
 pub mod turns;
 mod usage_sql;
 mod usage_totals;
@@ -47,6 +49,7 @@ pub use hot::{
     Effects, HotConfig, MetaEffects, MetaMirror, Mutation, Replay, RowScope, Stamp, TailRings,
 };
 pub use lock_order::{SharedCacheLockReport, SharedCacheLocks};
+pub use purge::Purged;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BulkLoadStats {
@@ -806,6 +809,22 @@ impl Store {
 
     pub fn is_bulk_rebuild(&self) -> bool {
         self.mode == StoreMode::Bulk
+    }
+
+    /// Leave out of a re-skim's metadata batch every session and project
+    /// upsert that would leave its row exactly as it stands, and return how
+    /// many ops were left out (`apply::metadata`). Only a live projection
+    /// that keeps no planned batches is judged; any other store keeps the
+    /// batch whole, since its batches are also replayed into other stores.
+    pub fn retain_changing_metadata(
+        &self,
+        runtime_id: &str,
+        ops: &mut Vec<rosetta_core::IngestOp>,
+    ) -> Result<usize, StoreError> {
+        if self.mode != StoreMode::Live || self.planned_batches.is_some() {
+            return Ok(0);
+        }
+        apply::retain_changing_metadata(&self.conn, runtime_id, ops)
     }
 
     /// Admit final ordinals supplied by a closed cold planner. Call this

@@ -16,6 +16,17 @@
 //! The hub is synchronous and lock-based — one local daemon, in-process,
 //! never an external cache server. The async axum layer arrives on top of
 //! it; nothing here blocks except subscribers waiting for items.
+//!
+//! Stores. The metadata mirror is one PARTITION per store, in record order,
+//! each with its own admission barrier and library revision, merged into the
+//! one view every list, snapshot and meta diff reads ([`merge`] states the
+//! rules). A session is answered from its OWNER: the first store in order
+//! that holds it listed and published. A store's session traffic for a
+//! session another store owns is neither ringed nor delivered, and a session
+//! whose owner moves resyncs its readers. Rings, topics and subscriptions are
+//! shared by every partition. Each `_store` method acts on one partition,
+//! making it at the end of the order on first use; today's methods act on
+//! `_home`, so a daemon that never names a store sees exactly today's hub.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,10 +35,14 @@ use std::time::{Duration, Instant};
 
 use rosetta_core::rows::{Ms, ProjectRow, RuntimeRow, SessionRow};
 use rosetta_store::StoreError;
-use rosetta_store::hot::{
-    Effects, HotConfig, MetaEffects, MetaMirror, Mutation, Replay, Stamp, TailRings,
-};
+use rosetta_store::hot::{Effects, HotConfig, MetaEffects, Mutation, Replay, Stamp, TailRings};
 use rusqlite::Connection;
+
+use crate::stores::HOME_STORE;
+
+mod merge;
+
+use merge::{Dropped, Fold, Merged, Partition};
 
 #[derive(Debug, Clone)]
 pub struct HubConfig {
@@ -167,11 +182,31 @@ struct SubEntry {
 
 struct HubState {
     rings: TailRings,
-    mirror: MetaMirror,
+    /// One metadata mirror per store, in record order.
+    partitions: Vec<Partition>,
+    /// The partitions read as one surface.
+    merged: Merged,
     subs: HashMap<u64, SubEntry>,
     next_sub_id: u64,
     /// Cumulative absorb counters since construction, for /api/status.
     totals: rosetta_protocol::HubStatus,
+    /// The latest `now` any caller passed: a session's owner can move in a
+    /// call that takes none, and its ring is renewed at this time.
+    clock: Ms,
+}
+
+/// What [`Hub::remove_store`] took out of the merged view.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RemovedStore {
+    /// Session rows (children included) no other store holds.
+    pub sessions: usize,
+    /// Project rows no other store holds.
+    pub projects: usize,
+    /// Runtime rows no other store holds.
+    pub runtimes: usize,
+    /// Resync barriers raised: every meta subscriber, and every subscriber
+    /// of a session the store owned.
+    pub resyncs: u64,
 }
 
 /// What one [`Hub::absorb`] call did — the live path's instrumentation.
@@ -206,10 +241,12 @@ impl Hub {
             config,
             state: Mutex::new(HubState {
                 rings,
-                mirror: MetaMirror::default(),
+                partitions: Vec::new(),
+                merged: Merged::default(),
                 subs: HashMap::new(),
                 next_sub_id: 1,
                 totals: rosetta_protocol::HubStatus::default(),
+                clock: 0,
             }),
         }
     }
@@ -217,9 +254,36 @@ impl Hub {
     /// Load the metadata mirror from the projection — startup, before the
     /// first absorb. Returns the number of resident rows loaded.
     pub fn warm(&self, conn: &Connection) -> Result<usize, StoreError> {
+        self.warm_store(HOME_STORE, conn)
+    }
+
+    /// [`Hub::warm`] for one store's partition. While that partition is the
+    /// hub's only one, it is today's warm and publishes nothing: it is meant
+    /// for a store warmed before the transport binds. Beside other partitions
+    /// the store joins a merged view that may already be read, so the rows it
+    /// brings in are published as [`Hub::rewarm_store`] publishes them. A
+    /// session whose owner moves resyncs its readers either way. A store that
+    /// starts while the daemon serves, alone or not, calls
+    /// [`Hub::rewarm_store`] (after [`Hub::set_hide_pending_store`] for a
+    /// fresh build). Returns the rows loaded into the partition.
+    pub fn warm_store(&self, name: &str, conn: &Connection) -> Result<usize, StoreError> {
         let mut state = self.state.lock().expect("hub state poisoned");
-        let events = state.mirror.warm(conn)?;
-        Ok(events.len())
+        let state = &mut *state;
+        let at = partition(state, name);
+        let events = state.partitions[at].mirror.warm(conn)?;
+        let loaded = events.len();
+        let fold = state
+            .merged
+            .fold(&state.partitions, events, &Dropped::default());
+        if state.partitions.len() > 1 {
+            prune_closed(state);
+            self.publish_fold(state, fold);
+        } else {
+            let now = state.clock;
+            let resyncs = renew_moved(state, &fold.moved, now);
+            state.totals.resyncs += resyncs;
+        }
+        Ok(loaded)
     }
 
     /// Mid-backfill mirror refresh: re-read the whole surface and fan the
@@ -228,16 +292,21 @@ impl Hub {
     /// because the mirror's warm diffs against resident state and emits
     /// only rows that actually changed. Returns the diffs delivered.
     pub fn rewarm(&self, conn: &Connection) -> Result<usize, StoreError> {
+        self.rewarm_store(HOME_STORE, conn)
+    }
+
+    /// [`Hub::rewarm`] for one store's partition; the diffs delivered are the
+    /// merged view's.
+    pub fn rewarm_store(&self, name: &str, conn: &Connection) -> Result<usize, StoreError> {
         let mut state = self.state.lock().expect("hub state poisoned");
         let state = &mut *state;
-        state
-            .subs
-            .retain(|_, entry| !entry.shared.closed.load(Ordering::SeqCst));
-        let events = state.mirror.warm(conn)?;
-        let (delivered, resyncs) = publish_meta(state, self.config.subscriber_queue, events);
-        state.totals.meta_events += delivered as u64;
-        state.totals.resyncs += resyncs;
-        Ok(delivered)
+        prune_closed(state);
+        let at = partition(state, name);
+        let events = state.partitions[at].mirror.warm(conn)?;
+        let fold = state
+            .merged
+            .fold(&state.partitions, events, &Dropped::default());
+        Ok(self.publish_fold(state, fold))
     }
 
     /// Absorb one drained [`MetaEffects`] batch, strictly after its
@@ -251,7 +320,7 @@ impl Hub {
     /// Same calling discipline as [`Hub::absorb`]: the writer that committed
     /// the batch calls this, so the mirror advances in commit order.
     ///
-    /// A failed read leaves the mirror untouched — [`MetaMirror`] reads a
+    /// A failed read leaves the mirror untouched — [`rosetta_store::hot::MetaMirror`] reads a
     /// whole pass before absorbing any of it — but the error still consumes
     /// this drain. A caller that means to survive one must keep the keys and
     /// retry them, or fold them into its next drain; keys dropped on the
@@ -262,16 +331,42 @@ impl Hub {
         conn: &Connection,
         effects: MetaEffects,
     ) -> Result<usize, StoreError> {
+        self.absorb_meta_store(HOME_STORE, conn, effects)
+    }
+
+    /// [`Hub::absorb_meta`] for one store's partition. A row the store no
+    /// longer holds leaves its partition silently, and the merged view takes
+    /// it from the next store that holds it, or drops it.
+    pub fn absorb_meta_store(
+        &self,
+        name: &str,
+        conn: &Connection,
+        effects: MetaEffects,
+    ) -> Result<usize, StoreError> {
         let mut state = self.state.lock().expect("hub state poisoned");
         let state = &mut *state;
-        state
-            .subs
-            .retain(|_, entry| !entry.shared.closed.load(Ordering::SeqCst));
-        let events = state.mirror.refresh_meta(conn, &effects)?;
-        let (delivered, resyncs) = publish_meta(state, self.config.subscriber_queue, events);
-        state.totals.meta_events += delivered as u64;
-        state.totals.resyncs += resyncs;
-        Ok(delivered)
+        prune_closed(state);
+        let at = partition(state, name);
+        // The rows this pass may drop without a diff: what it names, and each
+        // named session's ancestry before and after it.
+        let mut dropped = Dropped {
+            sessions: BTreeSet::new(),
+            projects: effects.projects.clone(),
+            runtimes: effects.runtimes.clone(),
+        };
+        merge::session_chains(
+            &state.partitions[at].mirror,
+            &effects.sessions,
+            &mut dropped.sessions,
+        );
+        let events = state.partitions[at].mirror.refresh_meta(conn, &effects)?;
+        merge::session_chains(
+            &state.partitions[at].mirror,
+            &effects.sessions,
+            &mut dropped.sessions,
+        );
+        let fold = state.merged.fold(&state.partitions, events, &dropped);
+        Ok(self.publish_fold(state, fold))
     }
 
     /// Hold the cold admission barrier in the mirror: from now on a Pending
@@ -279,13 +374,29 @@ impl Hub {
     /// as every payload route withholds them. A fresh build sets this before
     /// its first warm; [`Hub::reveal_pending`] lifts it at publication.
     pub fn set_hide_pending(&self, hide: bool) {
+        self.set_hide_pending_store(HOME_STORE, hide);
+    }
+
+    /// [`Hub::set_hide_pending`] for one store's partition.
+    pub fn set_hide_pending_store(&self, name: &str, hide: bool) {
         let mut state = self.state.lock().expect("hub state poisoned");
-        state.mirror.set_hide_pending(hide);
+        let at = partition(&mut state, name);
+        state.partitions[at].mirror.set_hide_pending(hide);
     }
 
     pub fn hides_pending(&self) -> bool {
+        self.hides_pending_store(HOME_STORE)
+    }
+
+    /// Whether one store's partition holds the admission barrier; `false`
+    /// for a store the hub does not hold (a read makes no partition).
+    pub fn hides_pending_store(&self, name: &str) -> bool {
         let state = self.state.lock().expect("hub state poisoned");
-        state.mirror.hides_pending()
+        state
+            .partitions
+            .iter()
+            .find(|partition| partition.name == name)
+            .is_some_and(|partition| partition.mirror.hides_pending())
     }
 
     /// Lift the admission barrier once the read router is published: re-read
@@ -293,16 +404,93 @@ impl Hub {
     /// so the mirror ends where one warmed after publication would. Returns
     /// the diffs delivered; a failed read keeps the barrier.
     pub fn reveal_pending(&self, conn: &Connection) -> Result<usize, StoreError> {
+        self.reveal_pending_store(HOME_STORE, conn)
+    }
+
+    /// [`Hub::reveal_pending`] for one store's partition. A session it now
+    /// publishes may become that store's to own.
+    pub fn reveal_pending_store(&self, name: &str, conn: &Connection) -> Result<usize, StoreError> {
         let mut state = self.state.lock().expect("hub state poisoned");
         let state = &mut *state;
-        state
-            .subs
-            .retain(|_, entry| !entry.shared.closed.load(Ordering::SeqCst));
-        let events = state.mirror.reveal_pending(conn)?;
-        let (delivered, resyncs) = publish_meta(state, self.config.subscriber_queue, events);
-        state.totals.meta_events += delivered as u64;
-        state.totals.resyncs += resyncs;
-        Ok(delivered)
+        prune_closed(state);
+        let at = partition(state, name);
+        let events = state.partitions[at].mirror.reveal_pending(conn)?;
+        let fold = state
+            .merged
+            .fold(&state.partitions, events, &Dropped::default());
+        Ok(self.publish_fold(state, fold))
+    }
+
+    /// The stores' record order, by name. A partition the hub does not hold
+    /// yet is made empty in its place; one the list no longer names is
+    /// removed as [`Hub::remove_store`] removes it. When the order moves an
+    /// owner or a merged row, the change is published as any other.
+    pub fn set_stores(&self, names: Vec<String>) {
+        let mut state = self.state.lock().expect("hub state poisoned");
+        let state = &mut *state;
+        prune_closed(state);
+        let mut order: Vec<String> = Vec::with_capacity(names.len());
+        for name in names {
+            if !order.contains(&name) {
+                order.push(name);
+            }
+        }
+        let now = state.clock;
+        let gone: Vec<String> = state
+            .partitions
+            .iter()
+            .filter(|partition| !order.contains(&partition.name))
+            .map(|partition| partition.name.clone())
+            .collect();
+        for name in gone {
+            drop_partition(state, &name, now);
+        }
+        let was: Vec<String> = state
+            .partitions
+            .iter()
+            .map(|partition| partition.name.clone())
+            .collect();
+        let mut rest = std::mem::take(&mut state.partitions);
+        for name in &order {
+            let partition = match rest.iter().position(|partition| &partition.name == name) {
+                Some(at) => rest.remove(at),
+                None => Partition::new(name),
+            };
+            state.partitions.push(partition);
+        }
+        if was
+            .iter()
+            .ne(state.partitions.iter().map(|partition| &partition.name))
+        {
+            let fold = state.merged.refold(&state.partitions);
+            self.publish_fold(state, fold);
+        }
+    }
+
+    /// Take one store's partition out: every row it held is answered again
+    /// from the stores that remain, or leaves. Every meta subscriber, and
+    /// every subscriber of a session the store OWNED, gets one resync
+    /// barrier; another store's sessions' subscribers see nothing, and no
+    /// mutation is published (a meta subscriber reads its fresh snapshot).
+    pub fn remove_store(&self, name: &str, now: Ms) -> RemovedStore {
+        let mut state = self.state.lock().expect("hub state poisoned");
+        let state = &mut *state;
+        state.clock = state.clock.max(now);
+        prune_closed(state);
+        drop_partition(state, name, now)
+    }
+
+    /// The store that owns a session: the first in record order that holds
+    /// it listed and published, else the first that holds it at all.
+    pub fn owner(&self, session_id: &str) -> Option<String> {
+        let state = self.state.lock().expect("hub state poisoned");
+        state.merged.owner(session_id).map(str::to_owned)
+    }
+
+    /// The top-level sessions (`id == root_session_id`) a store owns.
+    pub fn owned_count(&self, name: &str) -> usize {
+        let state = self.state.lock().expect("hub state poisoned");
+        state.merged.owned_count(name)
     }
 
     /// Subscribe to one session's timeline. Take the DB snapshot AFTER this
@@ -310,6 +498,7 @@ impl Hub {
     /// afterwards continue from there (overlap is idempotent).
     pub fn subscribe_session(&self, session_id: &str, now: Ms) -> (Subscription, Stamp) {
         let mut state = self.state.lock().expect("hub state poisoned");
+        state.clock = state.clock.max(now);
         let stamp = state.rings.stamp(session_id, now);
         let sub = register(&mut state, Topic::Session(session_id.to_string()));
         (sub, stamp)
@@ -323,6 +512,7 @@ impl Hub {
         now: Ms,
     ) -> (Subscription, Stamp, Option<Replay>) {
         let mut state = self.state.lock().expect("hub state poisoned");
+        state.clock = state.clock.max(now);
         let stamp = state.rings.stamp(session_id, now);
         let replay = resume.map(|resume| state.rings.replay_after(session_id, resume, now));
         let sub = register(&mut state, Topic::Session(session_id.to_owned()));
@@ -362,6 +552,7 @@ impl Hub {
     /// for the replacement snapshot; the meta topic re-reads the mirror.
     pub fn resync(&self, sub: &Subscription, now: Ms) -> Option<Stamp> {
         let mut state = self.state.lock().expect("hub state poisoned");
+        state.clock = state.clock.max(now);
         let entry_topic = state.subs.get(&sub.id).map(|entry| entry.topic.clone())?;
         sub.shared.queue.lock().expect("hub queue poisoned").clear();
         sub.shared.needs_resync.store(false, Ordering::SeqCst);
@@ -374,6 +565,7 @@ impl Hub {
     /// Ring replay for a reconnecting client holding a previous stamp.
     pub fn replay_session(&self, session_id: &str, stamp: Stamp, now: Ms) -> Replay {
         let mut state = self.state.lock().expect("hub state poisoned");
+        state.clock = state.clock.max(now);
         state.rings.replay_after(session_id, stamp, now)
     }
 
@@ -388,31 +580,27 @@ impl Hub {
         now: Ms,
     ) -> u64 {
         let mut state = self.state.lock().expect("hub state poisoned");
-        state
-            .subs
-            .retain(|_, entry| !entry.shared.closed.load(Ordering::SeqCst));
+        let state = &mut *state;
+        state.clock = state.clock.max(now);
+        prune_closed(state);
         let mut resyncs = 0_u64;
         for session_id in session_ids {
-            state.rings.invalidate(session_id, now);
-            for entry in state.subs.values() {
-                if entry.topic.session_id() == Some(session_id) {
-                    resyncs += u64::from(raise_barrier(&entry.shared));
-                }
-            }
+            resyncs += renew_session(state, session_id, now);
         }
         state.totals.resyncs += resyncs;
         resyncs
     }
 
-    /// Mirror reads — list/browse never touches the DB.
+    /// Mirror reads — list/browse never touches the DB. Every store's
+    /// sessions, each answered from its owner.
     pub fn sessions(&self) -> Vec<SessionRow> {
         let state = self.state.lock().expect("hub state poisoned");
-        state.mirror.sessions().cloned().collect()
+        state.merged.sessions().cloned().collect()
     }
 
     pub fn session(&self, session_id: &str) -> Option<SessionRow> {
         let state = self.state.lock().expect("hub state poisoned");
-        state.mirror.session(session_id).cloned()
+        state.merged.session(session_id).cloned()
     }
 
     /// Every session id that rolls up to one of `requested`: the requested ids
@@ -425,7 +613,7 @@ impl Hub {
         let mut seen: std::collections::HashSet<&str> =
             requested.iter().map(String::as_str).collect();
         let mut widened: Vec<String> = Vec::new();
-        for session in state.mirror.sessions() {
+        for session in state.merged.sessions() {
             let Some(parent) = session.parent_session_id.as_deref() else {
                 continue;
             };
@@ -441,29 +629,47 @@ impl Hub {
         scope
     }
 
+    /// Every store's projects, each with the root paths of every store.
     pub fn projects(&self) -> Vec<ProjectRow> {
         let state = self.state.lock().expect("hub state poisoned");
-        state.mirror.projects().cloned().collect()
+        state.merged.projects().cloned().collect()
     }
 
+    /// Every store's runtimes, each enabled when any store's is.
     pub fn runtimes(&self) -> Vec<RuntimeRow> {
         let state = self.state.lock().expect("hub state poisoned");
-        state.mirror.runtimes().cloned().collect()
+        state.merged.runtimes().cloned().collect()
     }
 
     /// The artifact library revision the mirror last read (RO-35); `None`
-    /// before its first pass. The meta snapshot carries it.
+    /// before its first pass. The meta snapshot carries it. Over several
+    /// stores it is the sum of (each store's revision + 1), so any store's
+    /// change and any store's removal moves it.
     pub fn library_revision(&self) -> Option<u64> {
         let state = self.state.lock().expect("hub state poisoned");
-        state.mirror.library_revision()
+        merge::library_of(&state.partitions)
+    }
+
+    /// Absorb one drained [`Effects`] batch of the one store, `_home`: see
+    /// [`Hub::absorb_store`].
+    pub fn absorb(
+        &self,
+        conn: &Connection,
+        effects: Effects,
+        now: Ms,
+    ) -> Result<AbsorbReport, StoreError> {
+        self.absorb_store(HOME_STORE, conn, effects, now)
     }
 
     // @atlas step live.hub
-    /// Absorb one drained [`Effects`] batch, strictly after its transactions
-    /// committed: refresh the mirror (row diffs → precise meta events), push
-    /// session-scoped mutations into rings, fan out, evict idle rings.
-    pub fn absorb(
+    /// Absorb one drained [`Effects`] batch of one store, strictly after its
+    /// transactions committed: refresh the store's mirror (row diffs →
+    /// precise meta events of the merged view), push session-scoped
+    /// mutations into rings, fan out, evict idle rings. A mutation of a
+    /// session another store owns is neither ringed nor delivered.
+    pub fn absorb_store(
         &self,
+        name: &str,
         conn: &Connection,
         effects: Effects,
         now: Ms,
@@ -471,9 +677,9 @@ impl Hub {
         let mut report = AbsorbReport::default();
         let mut state = self.state.lock().expect("hub state poisoned");
         let state = &mut *state;
-        state
-            .subs
-            .retain(|_, entry| !entry.shared.closed.load(Ordering::SeqCst));
+        state.clock = state.clock.max(now);
+        prune_closed(state);
+        let at = partition(state, name);
 
         if effects.overflowed {
             // Wholesale resynchronization: every ring identity dies and
@@ -486,23 +692,28 @@ impl Hub {
             }
         }
 
-        let meta_events = state.mirror.refresh(conn, &effects)?;
+        let events = state.partitions[at].mirror.refresh(conn, &effects)?;
+        let fold = state
+            .merged
+            .fold(&state.partitions, events, &Dropped::default());
+        // A session this pass moved to another store: its readers take a
+        // replacement snapshot before any of its traffic is delivered.
+        report.resyncs += renew_moved(state, &fold.moved, now);
+        let store = state.partitions[at].name.clone();
 
         let mut swept_sessions = BTreeSet::new();
         for mutation in effects.mutations {
-            if let Mutation::SessionSwept { session_id } = &mutation {
-                swept_sessions.insert(session_id.clone());
-                state.rings.invalidate(session_id, now);
-                for entry in state.subs.values() {
-                    if entry.topic.session_id() == Some(session_id.as_str()) {
-                        report.resyncs += u64::from(raise_barrier(&entry.shared));
-                    }
-                }
-                continue;
-            }
             let Some(session_id) = mutation.session_scope().map(str::to_owned) else {
                 continue;
             };
+            if !state.merged.speaks_for(&store, &session_id) {
+                continue;
+            }
+            if let Mutation::SessionSwept { .. } = &mutation {
+                report.resyncs += renew_session(state, &session_id, now);
+                swept_sessions.insert(session_id);
+                continue;
+            }
             let item = Arc::new(mutation);
             let stamp = state.rings.push(&session_id, item.clone());
             report.session_mutations += 1;
@@ -525,7 +736,9 @@ impl Hub {
         // one lightweight marker after its row mutations for this drain.
         if !effects.overflowed {
             for session_id in effects.timeline_meta_sessions {
-                if swept_sessions.contains(&session_id) {
+                if swept_sessions.contains(&session_id)
+                    || !state.merged.speaks_for(&store, &session_id)
+                {
                     continue;
                 }
                 let item = Arc::new(Mutation::TimelineMetaChanged {
@@ -550,7 +763,7 @@ impl Hub {
             }
         }
 
-        let (delivered, resyncs) = publish_meta(state, self.config.subscriber_queue, meta_events);
+        let (delivered, resyncs) = publish_meta(state, self.config.subscriber_queue, fold.events);
         report.meta_events += delivered as u64;
         report.resyncs += resyncs;
 
@@ -585,6 +798,88 @@ impl Hub {
         status.rings = state.rings.len() as u64;
         status
     }
+
+    /// Resync the readers of every session a fold moved to another store,
+    /// then fan its merged diffs to meta subscribers. Returns the diffs.
+    fn publish_fold(&self, state: &mut HubState, fold: Fold) -> usize {
+        let now = state.clock;
+        let moved = renew_moved(state, &fold.moved, now);
+        let (delivered, resyncs) = publish_meta(state, self.config.subscriber_queue, fold.events);
+        state.totals.meta_events += delivered as u64;
+        state.totals.resyncs += moved + resyncs;
+        delivered
+    }
+}
+
+/// [`Hub::remove_store`] under the lock.
+fn drop_partition(state: &mut HubState, name: &str, now: Ms) -> RemovedStore {
+    let Some(at) = state
+        .partitions
+        .iter()
+        .position(|partition| partition.name == name)
+    else {
+        return RemovedStore::default();
+    };
+    let removed = state.partitions.remove(at);
+    let removal = state.merged.remove(&state.partitions, &removed);
+    let mut resyncs = 0_u64;
+    for entry in state.subs.values() {
+        if entry.topic == Topic::Meta {
+            resyncs += u64::from(raise_barrier(&entry.shared));
+        }
+    }
+    for session_id in &removal.owned {
+        resyncs += renew_session(state, session_id, now);
+    }
+    state.totals.resyncs += resyncs;
+    RemovedStore {
+        sessions: removal.sessions,
+        projects: removal.projects,
+        runtimes: removal.runtimes,
+        resyncs,
+    }
+}
+
+/// The partition of store `name`, made at the end of the order when the hub
+/// does not hold it yet.
+fn partition(state: &mut HubState, name: &str) -> usize {
+    match state
+        .partitions
+        .iter()
+        .position(|partition| partition.name == name)
+    {
+        Some(at) => at,
+        None => {
+            state.partitions.push(Partition::new(name));
+            state.partitions.len() - 1
+        }
+    }
+}
+
+fn prune_closed(state: &mut HubState) {
+    state
+        .subs
+        .retain(|_, entry| !entry.shared.closed.load(Ordering::SeqCst));
+}
+
+/// Void a session's ring and raise one barrier on each of its readers, so
+/// they take a replacement snapshot. Returns the barriers newly raised.
+fn renew_session(state: &mut HubState, session_id: &str, now: Ms) -> u64 {
+    state.rings.invalidate(session_id, now);
+    let mut resyncs = 0_u64;
+    for entry in state.subs.values() {
+        if entry.topic.session_id() == Some(session_id) {
+            resyncs += u64::from(raise_barrier(&entry.shared));
+        }
+    }
+    resyncs
+}
+
+fn renew_moved(state: &mut HubState, moved: &[String], now: Ms) -> u64 {
+    moved
+        .iter()
+        .map(|session_id| renew_session(state, session_id, now))
+        .sum()
 }
 
 fn register(state: &mut HubState, topic: Topic) -> Subscription {

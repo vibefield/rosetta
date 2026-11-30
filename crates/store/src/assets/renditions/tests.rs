@@ -588,3 +588,25 @@ fn cache_names_follow_the_variant_grammar() {
     );
     assert_eq!(image_base(&format!("{digest}.txt")), None);
 }
+
+#[test]
+fn a_cache_within_a_folder_makes_what_lies_below_it_and_never_the_folder_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("store");
+    std::fs::create_dir(&base).unwrap();
+    let file = base.join("store.db.assets/.live/abc/full.webp");
+    write_cache_within(&base, &file, b"one").unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"one");
+    // Its folders there already: the file is written again in place.
+    write_cache_within(&base, &file, b"two").unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"two");
+
+    // The folder renamed aside (a deleted store): the write fails and makes
+    // nothing at the folder's old place.
+    std::fs::rename(&base, temp.path().join(".deleting-store")).unwrap();
+    let error = write_cache_within(&base, &file, b"three").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(!base.exists());
+    // A path outside its base is refused.
+    assert!(write_cache_within(&temp.path().join("other"), &file, b"x").is_err());
+}

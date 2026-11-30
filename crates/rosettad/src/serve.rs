@@ -18,6 +18,11 @@
 //! `ColdEngine`: metadata effects drain between passes, watcher hints and
 //! boosts can reorder its lanes, and scoped row effects serve only sessions
 //! readers currently hold open.
+//!
+//! The work is in two halves. This module is the daemon's: the flags, the
+//! enrollment record, the access policy, the one hub and the transport. The
+//! store's half, from the projection lock to the last closing line, is
+//! [`engine`], which this module starts once for its one store.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -27,51 +32,51 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ingestion_control::ColdControl;
+use crate::stores::engine;
 use rosetta_capture::{NotifyEvents, SourceWake};
 
 #[cfg(test)]
 mod command_stage_tests;
-mod commands;
+pub(crate) mod commands;
 pub(crate) mod control;
+mod daemon;
 #[cfg(test)]
 mod inprocess;
+pub(crate) mod named;
 mod resume;
 #[cfg(test)]
 mod resume_kill_tests;
+pub(crate) mod turn;
 use rosetta_pipeline::{
     IngestOptions, Instrument, InstrumentSnapshot, LiveOptions, LiveRunner, Metric, PipelineError,
-    RebuildOptions, SessionFile, SliceBudget, StreamReport, meta_ingest_inventory_into,
+    RebuildOptions, SessionFile, SliceBudget, meta_ingest_inventory_into,
     rebuild_runtime_with_options,
 };
 use rosetta_search::{Fts5SearchWorker, Fts5SidecarSearch, SearchBackend, SearchReadiness};
 use rosetta_server::{
-    AppState, BoostLedger, ConsentGate, DaemonHealth, EnrolledRuntimes, Hub, HubConfig,
-    IngestCounterSource, IngestCounters, ProjectionReader, RuntimeIdentity, RuntimeTick, router,
+    AppState, DaemonHealth, EnrolledRuntimes, Hub, HubConfig, IngestCounterSource, IngestCounters,
+    ProjectionReader, RuntimeIdentity, RuntimeTick, router,
 };
 use rosetta_store::{Store, queries};
 
 use crate::cold_stage::{ColdEnrollment, ColdGeneration, ServeColdStage};
-use crate::engine::{
-    BackfillRuntime, ColdCx, ColdEngine, StreamMeter, absorb_effects, acknowledge_search, now_ms,
-};
-use crate::enroll::{Enrollment, RuntimeTarget, discovered_by_kind, resolve_targets, runtime_name};
-use crate::recovery::restart_incomplete_projection;
-use crate::runtime_ledger::{is_layout_root, ledger_dir, open_runtime_ledger};
+use crate::engine::{BackfillRuntime, absorb_effects, acknowledge_search, now_ms};
+use crate::enroll::{Enrollment, RuntimeTarget, discovered_by_kind, runtime_name};
+use crate::runtime_ledger::{ledger_dir, open_runtime_ledger};
 use crate::{
     AppliedColdRuntime, ColdCaptureRequest, Flags, identity_name, install_rebuilt_projection,
-    ledger_root, load_enrollment, make_single_file, open_progressive_backfill, parse_flags,
-    projection_lock, record_fresh_failures, selected,
+    ledger_root, make_single_file, parse_flags, record_fresh_failures, registry, selected,
 };
 
 const DEFAULT_ADDR: &str = "127.0.0.1:4640";
-const CONSENT_POLL: Duration = Duration::from_millis(200);
+pub(crate) const CONSENT_POLL: Duration = Duration::from_millis(200);
 
 #[cfg(test)]
 #[path = "serve_tests.rs"]
 mod tests;
 
 /// The consented targets a serve mode iterates, in target order.
-fn consented_targets<'a>(
+pub(crate) fn consented_targets<'a>(
     targets: &'a [RuntimeTarget],
     consented: &'a BTreeSet<String>,
 ) -> impl Iterator<Item = &'a RuntimeTarget> + 'a {
@@ -94,12 +99,15 @@ fn consented_targets<'a>(
 /// The staged evidence itself is never touched: it publishes with the ledger
 /// and `rosettad rebuild` still recovers it, so the drop costs rows, not bytes.
 ///
+/// `file` says whether this start has a record (an `--enroll` file, or a
+/// record of stores): the record, not the generation, is then what consents.
+///
 /// Returns the generation's ids that this start resumes, and one printable
 /// notice per dropped runtime.
-fn generation_consent(
+pub(crate) fn generation_consent(
     generation: &ColdGeneration,
     targets: &[RuntimeTarget],
-    enrollment: Option<&Enrollment>,
+    file: bool,
     consented: &BTreeSet<String>,
 ) -> Result<(BTreeSet<String>, Vec<String>), String> {
     let by_kind = discovered_by_kind(targets);
@@ -112,7 +120,7 @@ fn generation_consent(
     };
     for kind in &generation.enabled_agents {
         let target = by_kind.get(kind.as_str());
-        if enrollment.is_some() && !target.is_some_and(|target| consented.contains(target.id())) {
+        if file && !target.is_some_and(|target| consented.contains(target.id())) {
             dropped.push(dropped_notice(
                 runtime_name(kind, None, None),
                 "this start's --enroll file no longer consents it",
@@ -154,16 +162,20 @@ fn generation_consent(
 /// row retired by an earlier start would otherwise read disabled forever while
 /// its runtime was being watched. Rows are retired, never purged: everything
 /// under them stays public.
-fn apply_file_consent(
+pub(crate) fn apply_file_consent(
     store: &mut Store,
     hub: &Hub,
     persisted_rows: &[rosetta_core::rows::RuntimeRow],
     consented: &BTreeSet<String>,
+    opts: &IngestOptions,
 ) -> Result<(), String> {
     let mut changed = 0_usize;
     for runtime in persisted_rows {
+        // A runtime whose source takes in only chosen sessions is read, but
+        // its flag never says the whole root was consented (`named`).
+        let enabled = consented.contains(&runtime.id) && named::persists_enabled(opts, &runtime.id);
         if store
-            .set_runtime_enabled(&runtime.id, consented.contains(&runtime.id))
+            .set_runtime_enabled(&runtime.id, enabled)
             .map_err(|error| format!("re-deriving consent for {}: {error:?}", runtime.id))?
         {
             changed += 1;
@@ -200,7 +212,7 @@ pub(crate) fn counter_source(
 /// publication. HTTP remains live and source watchers are already armed, so
 /// agent writes queue as hints while the disposable index builds. A failed
 /// search projection never blocks canonical live ingest.
-fn await_initial_search(
+pub(crate) fn await_initial_search(
     store: &mut Store,
     search: &Fts5SidecarSearch,
     worker: &Fts5SearchWorker,
@@ -232,6 +244,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), String> {
 
 /// [`cmd_serve`] with its flags parsed. In-crate tests call it directly to
 /// set the hidden knobs no flag spells (a walk probe, the chunk bound).
+///
+/// The daemon's half: what the flags, the record and the access policy say,
+/// the one hub, and the transport. The store's half, from the projection lock
+/// to the last closing line, is [`engine::run`].
 pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
     let db = flags.db.clone().ok_or("serve needs --db PATH")?;
     // The starter-slice budget is the tunable under sweep: unset = the
@@ -255,9 +271,16 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
     let instrument = Arc::new(Instrument::new());
     let adapters = selected(&flags)?;
     // The supervisor's file is validated before anything binds or reads: a
-    // bad entry is a startup refusal the supervisor sees at once.
-    let enrollment = load_enrollment(&flags)?;
-    let opts = Enrollment::ingest_options(enrollment.as_ref());
+    // bad entry is a startup refusal the supervisor sees at once. Either
+    // format: a format-1 file is one store, the home store.
+    let record = flags
+        .enroll
+        .as_deref()
+        .map(|path| crate::stores::load(path, &registry(), &flags.home))
+        .transpose()?;
+    for warning in record.iter().flat_map(|record| &record.warnings) {
+        eprintln!("{warning}");
+    }
     // So are the access policy's secret files (docs/AUTH.md). Read once:
     // the supervisor may delete them after the ready event.
     let auth = Arc::new(crate::auth_files::load_policy(&flags)?);
@@ -268,218 +291,217 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
         .as_deref()
         .map(rosetta_server::ExportRoot::new)
         .transpose()?;
+    let (enrollment, record) = match record {
+        Some(record) if record.format1.is_none() => (None, Some(record)),
+        Some(record) => (record.format1, None),
+        None => (None, None),
+    };
+    if let Some(record) = record {
+        // A record of stores: one engine per store behind one transport.
+        return daemon::serve_stores(daemon::Daemon {
+            flags,
+            started,
+            db,
+            record,
+            addr,
+            live,
+            slice_budget,
+            auth,
+            export_root,
+        });
+    }
+    let opts = Enrollment::ingest_options(enrollment.as_ref());
     let enrolled_presentation = Arc::new(EnrolledRuntimes::new(
         enrollment
             .iter()
             .flat_map(|enrollment| enrollment.presentation()),
     ));
-    let _projection_lock = projection_lock(&db)?;
-    let public_ledgers = ledger_root(&flags, &db);
-    // A named fresh-cold generation is the normal resume source. Inspect it
-    // before the legacy archive/restart policy so an app restart never throws
-    // away raw evidence that the previous process already captured.
-    let pending_cold = if db.exists() {
-        None
-    } else {
-        ServeColdStage::inspect(&public_ledgers, &db)?
-    };
-    let recovered = if flags.restart_incomplete && pending_cold.is_none() {
-        restart_incomplete_projection(&db, &public_ledgers)?
-    } else {
-        None
-    };
-    // Kind-granular consent carried over from an archived projection: the
-    // discovered kinds it had enabled. Its enrolled runtimes are recorded
-    // only — their consent is this start's file.
-    let recovered_enrollment = recovered
-        .as_ref()
-        .map(|recovery| recovery.enabled_agents.clone())
-        .unwrap_or_default();
-    if let Some(generation) = &pending_cold {
-        println!(
-            "recovery: resuming cold generation at {} — {} enrolled runtimes",
-            generation.path.display(),
-            generation.enabled_agents.len() + generation.enrolled_runtimes().count()
-        );
-    }
-    if let Some(recovery) = &recovered {
-        println!(
-            "recovery: archived incomplete projection at {} — retained {} enrolled runtimes",
-            recovery.path.display(),
-            recovery.enabled_agents.len()
-        );
-        for runtime in &recovery.enrolled_runtimes {
-            println!(
-                "recovery: archived projection also held enrolled {} {} — consented only if this start's --enroll names it",
-                runtime.kind, runtime.data_root
-            );
-        }
-    }
-
-    // A normal fresh app launch keeps canonical construction in RAM and lets
-    // HTTP/WS read that same canonical shape progressively. Metadata is the
-    // first public layer; closed reconciled runtimes follow. The validated
-    // durable projection replaces the read target atomically at the end.
-    // Metadata-audit mode deliberately retains the old disk-progressive seam
-    // because its purpose is to leave that durable intermediate inspectable.
-    let fresh_fast = !db.exists() && !flags.stop_after_meta;
-    let (mut store, cold_temp, projection_reader) = if fresh_fast {
-        let temp = crate::publication::cold_copy(&db)?;
-        let uri = format!(
-            "file:rosetta-cold-{}-{}?mode=memory&cache=shared",
-            std::process::id(),
-            now_ms()
-        );
-        let store = Store::open_shared_in_memory_for_rebuild_with_assets(&uri, &db)
-            .map_err(|error| format!("opening canonical RAM projection: {error}"))?;
-        let reader = Arc::new(ProjectionReader::shared_memory(&uri)?);
-        (store, Some(temp), reader)
-    } else {
-        (
-            open_progressive_backfill(&db)?,
-            None,
-            Arc::new(ProjectionReader::file(db.clone())),
-        )
-    };
-    let progressive = store.is_progressive();
-    let warm_live = !fresh_fast && !progressive && !flags.stop_after_meta;
-    // 1 s memory samples while a cold build runs (every sample under
-    // --json --profile); the guard stops the thread on every return.
-    let _memory = crate::ingest_metrics::MemorySampler::start(
-        started,
-        !warm_live,
-        flags.json && flags.profile,
-    );
-
-    // The transport comes up before any ingest work. A returning user's
-    // mirror warms from the standing projection so the room is instantly
-    // whole; a fresh install serves empty lists and honest meters.
-    let stop = Arc::new(AtomicBool::new(false));
-    let live_opts = IngestOptions {
-        cancel: Some(stop.clone()),
-        ..opts.clone()
-    };
-    let control = if flags.stop_after_meta {
-        None
-    } else {
-        ColdControl::open(&db, &public_ledgers, warm_live, stop.clone())?
-    };
-    // The parts the daemon keeps on disk and the memory it holds, for the
-    // status's `storage` and `memory`: walked only while a client asks, and
-    // never on a request's thread (`footprint.rs`).
-    let footprint = crate::footprint::FootprintMeter::start(
-        crate::footprint::FootprintPaths::serve(&db, &public_ledgers, cold_temp.as_deref()),
-        projection_reader.clone(),
-    );
-    let mut health = DaemonHealth::new(now_ms()).with_footprint(footprint.source());
-    if let Some(control) = &control {
-        health = health.with_ingestion(control.clone());
-    }
-    let health = Arc::new(health);
-    if warm_live {
-        // The standing canonical projection is already valid and readable.
-        // Offline catch-up is live maintenance, not another cold backfill, so
-        // returning users must never see their room veiled as stale.
-        //
-        // Consent this projection has never honoured is the exception: the
-        // runtime it names has still to be found and read. Saying live before
-        // that tells a reader who just asked for it that nothing is coming,
-        // and a host that polls a finished index slowly would not look again
-        // for a long while. The phase stays discovering until the warm serve
-        // has taken its inventory and says what it owes.
-        let unread = match &enrollment {
-            Some(enrollment) => {
-                let persisted = rosetta_store::queries::all_runtimes(store.conn())
-                    .map_err(|error| format!("reading enrolled runtimes: {error:?}"))?;
-                crate::enroll::names_unread_consent(enrollment, &adapters, &flags.home, &persisted)
-            }
-            None => false,
-        };
-        if !unread {
-            health.ingest_live();
-        }
-    }
+    // The daemon's one hub. The engine warms its mirror from the standing
+    // projection and feeds it every commit; the transport's routes read it.
     let hub = Arc::new(Hub::new(HubConfig::default(), now_ms() as u64));
-    hub.set_hide_pending(fresh_fast);
-    let consent = Arc::new(ConsentGate::new());
-    // Only the disk ColdEngine drains boosts (and closes the ledger when its
-    // loop ends). Every other mode attaches none, so the route says queued:false.
-    let boost = (progressive && !flags.stop_after_meta).then(|| Arc::new(BoostLedger::new()));
-    let warmed = hub.warm(store.conn()).map_err(|error| error.to_string())?;
-    let search = Fts5SidecarSearch::new(db.clone());
-    let search_worker = if fresh_fast {
-        Fts5SearchWorker::start_paused(search.clone())
-    } else {
-        Fts5SearchWorker::start(search.clone())
+    let mut transport = ServeTransport {
+        flags: &flags,
+        db: &db,
+        addr,
+        hub: hub.clone(),
+        auth,
+        enrolled: enrolled_presentation,
+        export_root,
+        running: None,
     };
+    engine::run(
+        engine::EngineSpec {
+            name: engine::HOME_STORE,
+            flags: &flags,
+            db: db.clone(),
+            adapters,
+            enrollment,
+            opts,
+            live,
+            instrument,
+            slice_budget,
+            started,
+            sources: None,
+            turns: None,
+            memory: true,
+        },
+        &hub,
+        &mut transport,
+    )
+}
 
-    let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("starting async runtime: {error}"))?;
-    let listener = tokio_runtime
-        .block_on(tokio::net::TcpListener::bind(addr))
-        .map_err(|error| format!("binding {addr}: {error}"))?;
-    let local = listener
-        .local_addr()
-        .map_err(|error| format!("reading bound address: {error}"))?;
+/// The daemon's transport, over one store's parts: the async runtime, the
+/// listener, the stop signal, the router, the announcement and the ready
+/// line. It comes up when the engine says its parts are ready, before any
+/// ingest work: `/api/status` answers from then on.
+struct ServeTransport<'a> {
+    flags: &'a Flags,
+    /// The daemon's `--db`, which the announcement names.
+    db: &'a Path,
+    addr: SocketAddr,
+    hub: Arc<Hub>,
+    auth: Arc<rosetta_server::AuthPolicy>,
+    enrolled: Arc<EnrolledRuntimes>,
+    export_root: Option<rosetta_server::ExportRoot>,
+    running: Option<Running>,
+}
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    {
-        // The first ctrl-c lets the writer finish its current commit.
-        let stop = stop.clone();
-        let cancel = control.as_ref().map(|control| control.cancel());
-        tokio_runtime.spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                stop.store(true, Ordering::SeqCst);
-                if let Some(cancel) = &cancel {
-                    cancel.store(true, Ordering::SeqCst);
+/// A started transport. Closing it drops these in field order: the
+/// announcement file is removed, the server's task is let go, its shutdown
+/// channel closes, and the async runtime shuts down.
+struct Running {
+    _announcement: Option<crate::announce::AnnounceGuard>,
+    server: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl engine::Transport for ServeTransport<'_> {
+    fn start(&mut self, parts: &engine::EngineParts) -> Result<(), String> {
+        let addr = self.addr;
+        let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("starting async runtime: {error}"))?;
+        let listener = tokio_runtime
+            .block_on(tokio::net::TcpListener::bind(addr))
+            .map_err(|error| format!("binding {addr}: {error}"))?;
+        let local = listener
+            .local_addr()
+            .map_err(|error| format!("reading bound address: {error}"))?;
+
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        {
+            // The first ctrl-c lets the writer finish its current commit.
+            let stop = parts.stop.clone();
+            let cancel = parts.cancel.clone();
+            tokio_runtime.spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    stop.store(true, Ordering::SeqCst);
+                    if let Some(cancel) = &cancel {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    eprintln!(
+                        "stopping — finishing the current commit; ctrl-c again to force quit"
+                    );
                 }
-                eprintln!("stopping — finishing the current commit; ctrl-c again to force quit");
-            }
-            if tokio::signal::ctrl_c().await.is_ok() {
-                std::process::exit(130);
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    std::process::exit(130);
+                }
+            });
+        }
+        let mut state = AppState::with_search(
+            self.hub.clone(),
+            parts.db.clone(),
+            Arc::new(parts.search.clone()),
+        )
+        .with_projection(parts.projection.clone())
+        .with_daemon_health(parts.health.clone())
+        .with_consent(parts.consent.clone())
+        .with_enrolled(self.enrolled.clone())
+        .with_auth(self.auth.clone())
+        .with_raw_commands(parts.commands.clone());
+        if let Some(boost) = &parts.boost {
+            state = state.with_boost(boost.clone());
+        }
+        if let Some(root) = self.export_root.take() {
+            state = state.with_export_root(root);
+        }
+        // The store routes are answered by the daemon's control, set after
+        // the last builder: a daemon of one store lists its one store in
+        // format 1 with the sources its engine reads.
+        let home =
+            crate::stores::set::Stores::home(self.db, self.hub.clone(), parts.reading.clone());
+        home.serve(
+            engine::HOME_STORE,
+            crate::stores::set::Served {
+                projection: parts.projection.clone(),
+                search: state.search.clone(),
+                health: Some(parts.health.clone()),
+                footprint: Some(parts.footprint.clone()),
+            },
+        );
+        state.control = Some(Arc::new(home));
+        let server = tokio_runtime.spawn({
+            let router = router(state);
+            async move {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.wait_for(|stopped| *stopped).await;
+                    })
+                    .await
             }
         });
+        // Announce before the ready line, so a parent that relays the origin can
+        // also point siblings at the file. The guard lives until the engine
+        // closes the transport: every return and unwind removes the file.
+        let announcement = announce_ready(self.flags, self.db, local, &self.auth, parts.warmed)?;
+        self.running = Some(Running {
+            _announcement: announcement,
+            server: Some(server),
+            shutdown: shutdown_tx,
+            runtime: tokio_runtime,
+        });
+        Ok(())
     }
-    let commands = Arc::new(commands::LedgerCommandReader::new(
-        public_ledgers.clone(),
-        crate::registry(),
-    ));
-    let mut state = AppState::with_search(hub.clone(), db.clone(), Arc::new(search.clone()))
-        .with_projection(projection_reader.clone())
-        .with_daemon_health(health.clone())
-        .with_consent(consent.clone())
-        .with_enrolled(enrolled_presentation)
-        .with_auth(auth.clone())
-        .with_raw_commands(commands.clone());
-    if let Some(boost) = &boost {
-        state = state.with_boost(boost.clone());
-    }
-    if let Some(root) = export_root {
-        state = state.with_export_root(root);
-    }
-    let server = tokio_runtime.spawn({
-        let mut shutdown_rx = shutdown_rx.clone();
-        let router = router(state);
-        async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.wait_for(|stopped| *stopped).await;
-                })
-                .await
+
+    fn stop(&mut self) -> Result<(), String> {
+        let Some(running) = &mut self.running else {
+            return Ok(());
+        };
+        let _ = running.shutdown.send(true);
+        let Some(server) = running.server.take() else {
+            return Ok(());
+        };
+        match running.runtime.block_on(server) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(format!("server: {error}")),
+            Err(error) => Err(format!("server task: {error}")),
         }
-    });
-    // Announce before the ready line, so a parent that relays the origin can
-    // also point siblings at the file. The guard lives to the end of serve:
-    // every return and unwind below removes the file.
-    let _announcement = if flags.announce {
+    }
+
+    fn close(&mut self) {
+        self.running = None;
+    }
+}
+
+/// Announce the daemon (with `--announce`) and print its ONE ready line: the
+/// JSON event, or the human line with the mirror rows `warmed`. The guard
+/// removes the announcement when it drops.
+fn announce_ready(
+    flags: &Flags,
+    db: &Path,
+    local: SocketAddr,
+    auth: &rosetta_server::AuthPolicy,
+    warmed: usize,
+) -> Result<Option<crate::announce::AnnounceGuard>, String> {
+    let announcement = if flags.announce {
         let dir = flags
             .announce_dir
             .clone()
             .or_else(crate::announce::default_dir)
             .ok_or("--announce needs --announce-dir DIR: no home directory to derive one")?;
-        let db = std::path::absolute(&db).map_err(|error| format!("resolving --db: {error}"))?;
+        let db = std::path::absolute(db).map_err(|error| format!("resolving --db: {error}"))?;
         Some(crate::announce::announce(
             &dir,
             &crate::announce::Announcement {
@@ -505,7 +527,7 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
                 "origins": auth.extra_origins(),
             },
         });
-        if let Some(guard) = &_announcement {
+        if let Some(guard) = &announcement {
             ready["announce"] = serde_json::Value::from(guard.path().display().to_string());
         }
         println!("{ready}");
@@ -517,636 +539,7 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
         };
         println!("serving http://{local} — {warmed} mirror rows warm, {access} (ctrl-c to stop)");
     }
-
-    if !warm_live && let Some(control) = &control {
-        if control.pause_requested() {
-            control.stopped(None)?;
-        }
-        if control.wait().is_err() {
-            let _ = shutdown_tx.send(true);
-            let _ = tokio_runtime.block_on(server);
-            search_worker.stop();
-            return Ok(());
-        }
-    }
-
-    // Mid-backfill readers ride the metadata effects seam: every committed
-    // batch names exactly the identity rows it may have moved, and the
-    // writer thread drains them into the mirror between passes — precise
-    // diffs to /ws/meta with no polling cadence, no second read connection
-    // pinning the cold WAL, and no hub mutation off the writer thread.
-    // Budgeted slices keep passes short, so the drain cadence is bounded by
-    // one slice.
-    store.observe_meta_effects();
-
-    // The census fills the roll-call board; consent decides what is read.
-    // Targets: one Discovered per selected adapter, then this start's
-    // Enrolled roots (`enroll.rs`). Consent is a set of runtime IDS.
-    let discovery_started = Instant::now();
-    let discovery_before = instrument.snapshot();
-    let targets = resolve_targets(
-        &adapters,
-        &flags.home,
-        enrollment.as_ref(),
-        &opts,
-        &instrument,
-    )?;
-    if flags.json && flags.profile {
-        crate::bench::emit_command_stage_profile(
-            "serve",
-            "discovery",
-            None,
-            discovery_started,
-            &discovery_before,
-            &instrument,
-        );
-    }
-    let by_kind = discovered_by_kind(&targets);
-    let installed_ids = |kind: &str| {
-        by_kind
-            .get(kind)
-            .filter(|target| target.installed())
-            .map(|target| target.id().to_string())
-    };
-    // Consent for DISCOVERED kinds persists as the projection's `enabled`
-    // flags on their `~`-rooted rows — enrollment happens once, and restarts
-    // proceed without asking again. An enabled row with an absolute root is a
-    // supervisor-enrolled runtime from an earlier start: the file is its
-    // truth on every start, so one the file no longer names is not watched
-    // (its rows stay public — "retired" for now).
-    //
-    // With an `--enroll` file this start, that persisted flag is NOT a consent
-    // source at all. The file is the supervisor's record of what the user
-    // chose, so it has to be able to REVOKE as well as grant: a union with the
-    // projection could only ever add, and a kind un-checked in the app would
-    // keep being watched from its own cache. The flags become a projection OF
-    // the file, re-derived below.
-    let persisted_rows = rosetta_store::queries::all_runtimes(store.conn())
-        .map_err(|error| format!("reading enrolled runtimes: {error:?}"))?;
-    let persisted: BTreeSet<String> = persisted_rows
-        .iter()
-        .filter(|runtime| {
-            enrollment.is_none() && runtime.enabled && is_layout_root(&runtime.data_root)
-        })
-        .map(|runtime| runtime.kind.clone())
-        .collect();
-    for retired in persisted_rows.iter().filter(|runtime| {
-        runtime.enabled
-            && !is_layout_root(&runtime.data_root)
-            && !targets.iter().any(|target| target.id() == runtime.id)
-    }) {
-        println!(
-            "{} {}: enrolled on an earlier start but absent from --enroll; not watched (its rows stay public)",
-            retired.kind, retired.data_root
-        );
-    }
-    let mut consented: BTreeSet<String> = if warm_live {
-        // Enrollment is user state, not a discovery result. A temporarily
-        // missing root disables its runner below but must not silently revoke
-        // consent from the standing canonical projection.
-        persisted
-            .iter()
-            .filter_map(|kind| {
-                by_kind
-                    .get(kind.as_str())
-                    .map(|target| target.id().to_string())
-            })
-            .collect()
-    } else {
-        persisted
-            .iter()
-            .filter_map(|kind| installed_ids(kind))
-            .collect()
-    };
-    // Consent carried over from an ARCHIVED projection is persisted consent
-    // too, so the file overrides it on the same grounds.
-    if enrollment.is_none() {
-        consented.extend(
-            recovered_enrollment
-                .iter()
-                .filter_map(|kind| installed_ids(kind)),
-        );
-    }
-    // `--agent` names kinds outright and `--all-agents` says everything
-    // installed — both are consent from the command line, the headless
-    // stand-in for the app's roll call. So is the file's `enabled_kinds`.
-    if !flags.agents.is_empty() || flags.all_agents {
-        consented.extend(
-            targets
-                .iter()
-                .filter(|target| !target.is_enrolled() && target.installed())
-                .map(|target| target.id().to_string()),
-        );
-    }
-    if let Some(enrollment) = &enrollment {
-        let (ids, warnings) = enrollment.enabled_discovered(&targets);
-        for warning in warnings {
-            eprintln!("{warning}");
-        }
-        consented.extend(ids);
-        // Enrolled runtimes are consented by construction. They are never on
-        // the roll call, never part of the one-shot gate, always ingested.
-        consented.extend(enrollment.enrolled_ids());
-    }
-    // The generation is read AFTER this start's consent is settled, because
-    // with a file present it may no longer name something the generation
-    // holds — and then the generation, not the consent, is what gives way.
-    let generation_consented = match &pending_cold {
-        // The manifest is durable consent and its ledger may remain rebuildable
-        // even if discovery currently cannot see the source root. The resume
-        // branch below diagnoses an unavailable root instead of silently
-        // dropping a still-consented runtime from the generation.
-        Some(generation) => {
-            let (ids, dropped) =
-                generation_consent(generation, &targets, enrollment.as_ref(), &consented)?;
-            for notice in dropped {
-                println!("{notice}");
-            }
-            ids
-        }
-        None => BTreeSet::new(),
-    };
-    consented.extend(generation_consented.iter().cloned());
-    if enrollment.is_some() {
-        apply_file_consent(&mut store, &hub, &persisted_rows, &consented)?;
-    }
-    // The roll call lists native layout roots only.
-    consent.publish(
-        targets
-            .iter()
-            .filter(|target| !target.is_enrolled())
-            .map(|target| target.discovery_row(consented.contains(target.id())))
-            .collect(),
-    );
-    if consented.is_empty() && !warm_live {
-        // Nothing enrolled and nobody said yes: the board is published and
-        // NOTHING has been read. Wait for the roll call. (With at least one
-        // enrolled runtime there is work, so this never arms.)
-        let granted = consent.arm();
-        health.ingest_await_consent();
-        println!("no enrolled agents — choose in the app (or pass --all-agents)");
-        let mut grant_arrived = false;
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            if let Some(control) = &control
-                && control.pause_requested()
-            {
-                control.stopped(None)?;
-                if control.wait().is_err() {
-                    break;
-                }
-            }
-            match granted.recv_timeout(CONSENT_POLL) {
-                Ok(kinds) => {
-                    // The grant names kinds; each maps to that kind's
-                    // discovered target, exactly as the app has always meant.
-                    consented.extend(kinds.iter().filter_map(|kind| installed_ids(kind)));
-                    grant_arrived = true;
-                    break;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        // A grant is consent arriving after the re-derivation above, so a row
-        // an earlier start retired has to be re-enabled here too.
-        if enrollment.is_some() {
-            apply_file_consent(&mut store, &hub, &persisted_rows, &consented)?;
-        }
-        if grant_arrived {
-            crate::ingest_metrics::consent_granted(started, flags.json);
-        }
-    }
-    for target in consented_targets(&targets, &consented) {
-        if target.active() {
-            // Meter denominators are the STREAMABLE census — the files the
-            // skim and stream phases will actually read. The full footprint
-            // (inventory streams included) belongs to the roll call, not to
-            // a progress meter that could then never reach 100%.
-            health.ingest_register(
-                &target.identity(),
-                target.census.streamable_count as u64,
-                target.census.streamable_bytes,
-            );
-            // On a warm start a runtime this projection already honoured is
-            // readable now, whatever else this start has still to find: the
-            // board never says it is waiting for a scan.
-            if warm_live
-                && persisted_rows
-                    .iter()
-                    .any(|row| row.enabled && row.id == target.id())
-            {
-                health.ingest_stream_total(target.id(), 0);
-                health.ingest_done(target.id(), 0, 0);
-            }
-        }
-    }
-
-    if fresh_fast {
-        let temp = cold_temp.expect("fresh fast serve owns a private projection file");
-        let outcome = control::run_fresh(
-            &flags,
-            &db,
-            &adapters,
-            enrollment.as_ref(),
-            &targets,
-            &consented,
-            &generation_consented,
-            &live_opts,
-            &live,
-            &instrument,
-            store,
-            temp,
-            pending_cold.is_some(),
-            &projection_reader,
-            &health,
-            &hub,
-            &search_worker,
-            &search,
-            &stop,
-            started,
-            control.as_ref().expect("cold serve owns a controller"),
-            &commands,
-        );
-        let (mut store, absorbed) = match outcome {
-            Ok(done) => done,
-            Err(error) if stop.load(Ordering::SeqCst) => {
-                eprintln!(
-                    "cold ingest paused — staged raw ledger retained for the next app start ({error})"
-                );
-                let _ = shutdown_tx.send(true);
-                let _ = tokio_runtime.block_on(server);
-                search_worker.stop();
-                return Ok(());
-            }
-            Err(error) => {
-                let _ = shutdown_tx.send(true);
-                let _ = tokio_runtime.block_on(server);
-                search_worker.stop();
-                return Err(error);
-            }
-        };
-
-        let _ = shutdown_tx.send(true);
-        match tokio_runtime.block_on(server) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(format!("server: {error}")),
-            Err(error) => return Err(format!("server task: {error}")),
-        }
-        acknowledge_search(&mut store, &search_worker)?;
-        search_worker.stop();
-        println!("hub: {absorbed} live items fanned out");
-        if flags.profile {
-            println!("\n== profile ==\n{}", instrument.report());
-        }
-        return Ok(());
-    }
-
-    if warm_live {
-        let (mut store, absorbed) = run_warm_live_serve(
-            &flags,
-            &targets,
-            &consented,
-            &live_opts,
-            &live,
-            &instrument,
-            store,
-            &public_ledgers,
-            &health,
-            &hub,
-            &search_worker,
-            &search,
-            &stop,
-        )?;
-        let _ = shutdown_tx.send(true);
-        match tokio_runtime.block_on(server) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(format!("server: {error}")),
-            Err(error) => return Err(format!("server task: {error}")),
-        }
-        acknowledge_search(&mut store, &search_worker)?;
-        search_worker.stop();
-        println!("hub: {absorbed} live items fanned out");
-        if flags.profile {
-            println!("\n== profile ==\n{}", instrument.report());
-        }
-        return Ok(());
-    }
-
-    if let Some(control) = &control {
-        control.configure(consented.iter().cloned().collect())?;
-    }
-
-    // Phase one: skim every enrolled runtime before reading any transcript.
-    // This publishes the whole project/session roster first, so one large
-    // runtime cannot hide every smaller runtime's lists.
-    let wake = SourceWake::default();
-    let mut backfills = Vec::new();
-    let mut failures = Vec::new();
-    let mut metadata_complete = true;
-    for target in &targets {
-        control::disk_boundary(control.as_deref(), &mut backfills)?;
-        if !target.installed() && !target.is_enrolled() {
-            println!("{}: not installed, skipping", target.name());
-            continue;
-        }
-        if !consented.contains(target.id()) {
-            println!("{}: installed but not enrolled, skipping", target.name());
-            continue;
-        }
-        if stop.load(Ordering::SeqCst) {
-            metadata_complete = false;
-            break;
-        }
-        let adapter = target.adapter;
-        let runtime = target.enabled_runtime(); // consent, persisted for the next start
-
-        let events = NotifyEvents::watch_with_wake(&target.root, &wake)
-            .map_err(|error| error.to_string())?;
-        let mut ledger = open_runtime_ledger(&public_ledgers, &runtime)?;
-        health.ingest_skim(
-            &runtime.id,
-            counter_source(&instrument, instrument.snapshot()),
-        );
-        let (meta, files) = rosetta_pipeline::meta_ingest_into(
-            adapter,
-            &runtime,
-            &target.root,
-            &mut store,
-            &opts,
-            &instrument,
-            Some(&mut ledger),
-        )
-        .map_err(|error| error.to_string())?;
-        let stream_meter = StreamMeter::new(&instrument);
-        health.ingest_skim_done(&runtime.id, meta.sessions as u64, meta.files_skimmed as u64);
-        // Every skim's lists fan out the moment its batch commits.
-        absorb_effects(&mut store, &hub)?;
-        let roster = files.clone();
-        backfills.push(BackfillRuntime {
-            adapter,
-            runtime,
-            name: target.name(),
-            root: target.root.clone(),
-            discovery_truncated: target.census.walk_truncated,
-            events,
-            ledger: Some(ledger),
-            meta,
-            roster,
-            stream: StreamReport::default(),
-            stream_meter,
-        });
-    }
-
-    // This is the exact cold-start seam the audit mode exposes: all bounded
-    // metadata batches are committed, while no complete source record has
-    // entered the raw ledger or canonical message tables. Freeze the health
-    // surface here even though the ordinary path immediately advances.
-    if metadata_complete && !backfills.is_empty() {
-        health.ingest_metadata_ready(now_ms());
-    }
-    if flags.stop_after_meta {
-        if backfills.is_empty() {
-            return Err("nothing to serve: no enrolled runtimes".to_string());
-        }
-        for entry in &mut backfills {
-            let ledger = entry.ledger.as_mut().expect("a backfill owns its ledger");
-            instrument
-                .ledger_write(ledger, |ledger| ledger.flush())
-                .map_err(|error| error.to_string())?;
-        }
-
-        // Nothing else will write in this mode: one precise drain of the
-        // committed skims is the authoritative mirror state the app audits.
-        let published = absorb_effects(&mut store, &hub)?;
-        println!(
-            "metadata ready — {published} mirror diffs published; complete-record streaming is paused (ctrl-c to stop)"
-        );
-        for entry in &backfills {
-            println!(
-                "{}: {} sessions, {} projects, {} matched files ({} skimmed, {} inventory-only, {} unidentified)",
-                entry.name,
-                entry.meta.sessions,
-                entry.meta.projects,
-                entry.meta.files_matched,
-                entry.meta.files_skimmed,
-                entry.meta.files_inventory_only,
-                entry.meta.files_unidentified,
-            );
-        }
-        while !stop.load(Ordering::SeqCst) {
-            std::thread::sleep(CONSENT_POLL);
-        }
-
-        let _ = shutdown_tx.send(true);
-        match tokio_runtime.block_on(server) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(format!("server: {error}")),
-            Err(error) => return Err(format!("server task: {error}")),
-        }
-        search_worker.stop();
-        if flags.profile {
-            println!("\n== profile ==\n{}", instrument.report());
-        }
-        return Ok(());
-    }
-
-    // Phase two: the cold scheduler — live ▸ boost ▸ starter ▸ completion,
-    // round-robin across runtimes inside the cold lanes. Starter, completion,
-    // and live passes carry the slice budget so every session opens fast and
-    // everything stays preemptible; a paused file requeues into completion;
-    // boost requests jump the cold lanes and run unbudgeted so the opened
-    // session finishes outright; watcher hints move not-yet-consumed work to
-    // the live lane but never recreate a completed cold obligation. Later
-    // growth belongs to the live runner, so continuous writers cannot block
-    // canonical publication. Virtual snapshot members coalesce into one
-    // physical pass. Per-file durability and the graceful-stop boundary are
-    // unchanged.
-    let audit_free = IngestOptions {
-        audit_files_per_run: 0,
-        ..opts.clone()
-    };
-    let sliced = IngestOptions {
-        starter_budget: slice_budget,
-        ..audit_free.clone()
-    };
-    // The plan: meta's settled certainty as data. Ownership comes from the
-    // canonical rows the skims just committed; sessions the store cannot
-    // prove an owner for stay in the honest unassigned bucket. The board
-    // folds pass outcomes over it, and the app polls the fold off
-    // /api/status from the first pass on.
-    let rosters: Vec<Vec<SessionFile>> =
-        backfills.iter().map(|entry| entry.roster.clone()).collect();
-    let ownership: std::collections::BTreeMap<String, Option<String>> =
-        queries::session_list(store.conn(), None, i64::MAX)
-            .map_err(|error| format!("reading settled session ownership: {error}"))?
-            .into_iter()
-            .map(|session| (session.id, session.project_id))
-            .collect();
-    let mut engine = ColdEngine::new(rosters, &ownership, slice_budget, started);
-    engine.publish_projects(&health);
-    engine.bootstrap_whole_file(&store)?;
-    let mut cx = ColdCx {
-        control: control.as_deref(),
-        store: &mut store,
-        hub: &hub,
-        health: &health,
-        search_worker: &search_worker,
-        instrument: &instrument,
-        boost: boost
-            .as_deref()
-            .expect("the disk cold engine owns the boost ledger"),
-        stop: &stop,
-        opts: &opts,
-        sliced: &sliced,
-        audit_free: &audit_free,
-        backfills: &mut backfills,
-    };
-    engine.run(&mut cx)?;
-    engine.audit(&mut cx, &mut failures)?;
-    let interrupted = stop.load(Ordering::SeqCst);
-    if !failures.is_empty() {
-        return Err(failures.join("; "));
-    }
-
-    let mut runners = Vec::new();
-    let mut absorbed = 0_u64;
-    if !interrupted {
-        if backfills.is_empty() {
-            return Err("nothing to serve: no enrolled runtimes".to_string());
-        }
-        for entry in &mut backfills {
-            let ledger = entry.ledger.as_mut().expect("a backfill owns its ledger");
-            instrument
-                .ledger_write(ledger, |ledger| ledger.flush())
-                .map_err(|error| error.to_string())?;
-        }
-
-        control::publish_disk(control.as_deref(), &mut backfills)?;
-        if progressive {
-            instrument
-                .finish_progressive_load(&mut store)
-                .map_err(|error| format!("finalizing progressive projection: {error}"))?;
-        }
-        if let Some(control) = &control {
-            control.succeeded()?;
-        }
-        println!(
-            "milestone: canonical-ready elapsed_s={:.2}",
-            started.elapsed().as_secs_f64(),
-        );
-        crate::ingest_metrics::after_canonical_ready(started, &instrument);
-
-        // Canonical reads are public now. Let the initial detached generation
-        // finish without competing source scans or live SQLite writes; the
-        // watchers created before backfill retain every intervening hint.
-        await_initial_search(&mut store, &search, &search_worker, &stop)?;
-        // The milestone is a claim the sweep harness trusts: a failed or
-        // interrupted build must not masquerade as a fast search-ready.
-        match search.state().readiness {
-            SearchReadiness::Ready => println!(
-                "milestone: search-ready elapsed_s={:.2}",
-                started.elapsed().as_secs_f64(),
-            ),
-            SearchReadiness::Failed => println!(
-                "milestone: search-failed elapsed_s={:.2}",
-                started.elapsed().as_secs_f64(),
-            ),
-            _ => {}
-        }
-
-        // Backfill over: absorb the finalize gate's closing effects while
-        // the scope is still the cold one, then widen row observation to
-        // every session for the live loop.
-        for mut entry in backfills {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let ledger = entry.ledger.take().expect("a backfill owns its ledger");
-            let identity = targets
-                .iter()
-                .find(|target| target.id() == entry.runtime.id)
-                .map(RuntimeTarget::identity)
-                .unwrap_or_else(|| {
-                    RuntimeIdentity::new(&entry.runtime.id, entry.adapter.kind(), None)
-                });
-            let runner = LiveRunner::resume_from_roster(
-                entry.adapter,
-                entry.runtime,
-                entry.root,
-                Box::new(entry.events),
-                entry.roster,
-                live_opts.clone(),
-                live.clone(),
-                Some(ledger),
-            )
-            .with_admission_sources(entry.meta.admission_sources);
-            runners.push((identity, runner, 0_u64));
-        }
-        let published = absorb_effects(&mut store, &hub)?;
-        store.observe_effects();
-        health.ingest_live();
-        println!("live — {published} closing mirror diffs published");
-
-        // The ingest loop: ticks ARE the existing phases; the drain feeds
-        // the hub strictly after each batch's commit.
-        let mut remaining = flags.ticks;
-        let mut more_hints = false;
-        while !stop.load(Ordering::SeqCst) {
-            match &mut remaining {
-                Some(0) => break,
-                Some(count) => *count -= 1,
-                None => {}
-            }
-            if !more_hints {
-                wake.wait(live.tick);
-            }
-            more_hints = false;
-            for (identity, runner, _) in &mut runners {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                more_hints |= live_step(runner.tick_ready(&mut store, &instrument), &stop)
-                    .map_err(|error| error.to_string())?;
-                update_live_health(&health, identity, runner);
-                absorbed += absorb_effects(&mut store, &hub)? as u64;
-            }
-            search_worker.wake();
-            acknowledge_search(&mut store, &search_worker)?;
-            absorbed += absorb_effects(&mut store, &hub)? as u64;
-        }
-    } else {
-        println!(
-            "interrupted during backfill — committed progress retained for resume, shutting down"
-        );
-    }
-
-    let _ = shutdown_tx.send(true);
-    match tokio_runtime.block_on(server) {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(format!("server: {error}")),
-        Err(error) => return Err(format!("server task: {error}")),
-    }
-    for (identity, runner, _) in &runners {
-        let report = runner.report();
-        println!(
-            "{}: {} ticks — {} events, {} polls, {} rows live",
-            identity_name(identity),
-            report.ticks,
-            report.events,
-            report.polls,
-            report.stream.stats.messages_inserted,
-        );
-    }
-    acknowledge_search(&mut store, &search_worker)?;
-    search_worker.stop();
-    println!("hub: {absorbed} live items fanned out");
-    if flags.profile {
-        println!("\n== profile ==\n{}", instrument.report());
-    }
-    Ok(())
+    Ok(announcement)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1171,6 +564,8 @@ fn run_resumed_fresh_serve(
     started: Instant,
     control: &ColdControl,
     retain_view: bool,
+    turn: &turn::Turn,
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<(Store, u64), String> {
     let cold_cancel = control.cancel();
     let restoring_hub = Hub::new(HubConfig::default(), now_ms() as u64);
@@ -1230,7 +625,7 @@ fn run_resumed_fresh_serve(
         // Hints queue while sealed generations rebuild into the fresh RAM view.
         let watcher = NotifyEvents::watch_with_wake(&target.root, &wake)
             .map_err(|error| error.to_string())?;
-        let runtime = target.enabled_runtime();
+        let runtime = named::persisted_runtime(target, opts);
         let ledger_dir = ledger_dir(&stage_root, &runtime);
         let baseline = instrument.snapshot();
         health.ingest_stream(&runtime.id, counter_source(instrument, baseline));
@@ -1378,7 +773,7 @@ fn run_resumed_fresh_serve(
             .filter(|session| session.runtime_id == runtime.id)
             .map(|session| session.id)
             .collect::<Vec<_>>();
-        hub.invalidate_sessions(session_ids.iter().map(String::as_str), now_ms());
+        named::invalidate(hub, session_ids.iter().map(String::as_str), now_ms());
         // Done on the board only once public, which is at publication here.
         done.extend(
             session_ids
@@ -1446,19 +841,20 @@ fn run_resumed_fresh_serve(
     let hub = public_hub;
     // Lift the barrier as the fresh path does: re-read what it shaped and
     // announce a library it withheld (RO-35), then re-read the rest.
-    hub.reveal_pending(store.conn())
-        .map_err(|error| error.to_string())?;
-    hub.rewarm(store.conn())
-        .map_err(|error| error.to_string())?;
+    named::reveal_pending(hub, store.conn()).map_err(|error| error.to_string())?;
+    named::rewarm(hub, store.conn()).map_err(|error| error.to_string())?;
     health.ingest_metadata_ready(now_ms());
     let sessions =
         queries::session_list(store.conn(), None, i64::MAX).map_err(|error| error.to_string())?;
-    hub.invalidate_sessions(sessions.iter().map(|row| row.id.as_str()), now_ms());
+    named::invalidate(hub, sessions.iter().map(|row| row.id.as_str()), now_ms());
     control.succeeded()?;
     println!(
-        "milestone: canonical-ready elapsed_s={:.2}",
-        started.elapsed().as_secs_f64()
+        "milestone: canonical-ready elapsed_s={:.2}{}",
+        started.elapsed().as_secs_f64(),
+        named::milestone_tail(),
     );
+    // Published: the next store's build may read.
+    turn.release();
     crate::ingest_metrics::after_canonical_ready(started, instrument);
     // The detached build's first outcome prints without anything waiting.
     crate::ingest_metrics::observe_first_search(started, search_worker.first_sync());
@@ -1499,6 +895,7 @@ fn run_resumed_fresh_serve(
         search_worker,
         search,
         stop,
+        reselects,
     )?;
     Ok((store, absorbed))
 }
@@ -1542,6 +939,8 @@ fn run_fresh_fast_serve(
     stop: &Arc<AtomicBool>,
     started: Instant,
     control: &ColdControl,
+    turn: &turn::Turn,
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<(Store, u64), String> {
     let cold_cancel = control.cancel();
     store
@@ -1587,7 +986,10 @@ fn run_fresh_fast_serve(
             },
         });
     }
-    if requests.is_empty() {
+    // A store of a record may hold no source, or none that is there: it
+    // publishes an empty projection and serves it. A daemon of one store
+    // with nothing to read stays an error, as it always was.
+    if requests.is_empty() && opts.selections.is_none() {
         return Err("nothing to serve: no enrolled runtimes".to_string());
     }
 
@@ -1603,20 +1005,24 @@ fn run_fresh_fast_serve(
     let status_board = board.clone();
     health.ingest_project_source(Arc::new(move || status_board.snapshot()));
     let mut failures = Vec::new();
-    let mut applied = crate::cold_stream::build_streamed(
-        requests,
-        crate::cold_stream::StreamedCold {
-            flags,
-            store: &mut store,
-            instrument,
-            hub,
-            health,
-            board: &board,
-            stop: &cold_cancel,
-            started,
-        },
-        &mut failures,
-    )?;
+    let mut applied = if requests.is_empty() {
+        Vec::new()
+    } else {
+        crate::cold_stream::build_streamed(
+            requests,
+            crate::cold_stream::StreamedCold {
+                flags,
+                store: &mut store,
+                instrument,
+                hub,
+                health,
+                board: &board,
+                stop: &cold_cancel,
+                started,
+            },
+            &mut failures,
+        )?
+    };
     if !failures.is_empty() {
         return Err(failures.join("; "));
     }
@@ -1652,13 +1058,15 @@ fn run_fresh_fast_serve(
         stop,
         None,
     )?;
-    hub.reveal_pending(store.conn())
-        .map_err(|error| error.to_string())?;
+    named::reveal_pending(hub, store.conn()).map_err(|error| error.to_string())?;
     control.succeeded()?;
     println!(
-        "milestone: canonical-ready elapsed_s={:.2}",
-        started.elapsed().as_secs_f64()
+        "milestone: canonical-ready elapsed_s={:.2}{}",
+        started.elapsed().as_secs_f64(),
+        named::milestone_tail(),
     );
+    // Published: the next store's build may read.
+    turn.release();
     crate::ingest_metrics::after_canonical_ready(started, instrument);
     // The detached build's first outcome prints without anything waiting.
     crate::ingest_metrics::observe_first_search(started, search_worker.first_sync());
@@ -1707,12 +1115,13 @@ fn run_fresh_fast_serve(
         search_worker,
         search,
         stop,
+        reselects,
     )?;
     Ok((store, absorbed))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_warm_live_serve(
+pub(crate) fn run_warm_live_serve(
     flags: &Flags,
     targets: &[RuntimeTarget],
     consented: &BTreeSet<String>,
@@ -1726,32 +1135,79 @@ fn run_warm_live_serve(
     search_worker: &Fts5SearchWorker,
     search: &Fts5SidecarSearch,
     stop: &Arc<AtomicBool>,
+    // A store's engine takes a reload's new selection here once it is live;
+    // a daemon of one store passes none.
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<(Store, u64), String> {
     let wake = SourceWake::default();
     let mut runners = Vec::new();
     let mut metadata_complete = true;
     let mut first_readings = BTreeSet::new();
+
+    // THE FIRST TAIL. Every runtime's inventory reads the head and tail of
+    // every file it has, which on a large history is most of a restart. A
+    // line appended while the daemon was down to a session the projection
+    // already holds needs none of that: each runtime's runner is built from
+    // the known sources of its newest transcripts and caught up on them
+    // first, and its rows are published, before any runtime's inventory
+    // starts. That work is bounded, whatever the history's size.
+    let mut early_published = 0;
+    let mut tailing = Vec::new();
     for target in consented_targets(targets, consented) {
-        let adapter = target.adapter;
-        let name = target.name();
         if !target.active() {
             eprintln!(
-                "{name}: enrolled data root is unavailable; standing canonical data remains public"
+                "{}: enrolled data root is unavailable; standing canonical data remains public",
+                target.name()
             );
             continue;
         }
         if stop.load(Ordering::SeqCst) {
+            return Ok((store, 0));
+        }
+        let started = Instant::now();
+        let before = instrument.snapshot();
+        let tailed = warm_tail(
+            target,
+            opts,
+            live,
+            instrument,
+            &mut store,
+            public_ledgers,
+            hub,
+            &wake,
+            stop,
+        )?;
+        let Some(runner) = tailed.filter(|_| !stop.load(Ordering::SeqCst)) else {
+            return Ok((store, 0));
+        };
+        early_published += absorb_effects(&mut store, hub)? as u64;
+        search_worker.wake();
+        if flags.json && flags.profile {
+            crate::bench::emit_command_stage_profile(
+                "serve",
+                "warm-tail",
+                Some(target.kind()),
+                started,
+                &before,
+                instrument,
+            );
+        }
+        tailing.push((target, runner));
+        #[cfg(test)]
+        tests::after_first_tail(stop);
+    }
+
+    // THE INVENTORY, per runtime as before, into the runner that tailed it.
+    for (target, mut runner) in tailing {
+        let adapter = target.adapter;
+        let name = target.name();
+        if stop.load(Ordering::SeqCst) {
             metadata_complete = false;
             break;
         }
-
-        // Watch before the bounded current inventory is skimmed. The forced
-        // catch-up below then combines queued hints with cursor-relative stat
-        // evidence, closing both the offline and scan/watch races.
-        let watcher = NotifyEvents::watch_with_wake(&target.root, &wake)
-            .map_err(|error| error.to_string())?;
-        let runtime = target.enabled_runtime();
-        let mut ledger = open_runtime_ledger(public_ledgers, &runtime)?;
+        let started = Instant::now();
+        let before = instrument.snapshot();
+        let runtime = named::persisted_runtime(target, opts);
         let (meta, roster) = match meta_ingest_inventory_into(
             adapter,
             &runtime,
@@ -1761,12 +1217,21 @@ fn run_warm_live_serve(
             target.census.walk_truncated,
             opts,
             instrument,
-            Some(&mut ledger),
+            runner.ledger_mut(),
         ) {
             Ok(result) => result,
             Err(PipelineError::Cancelled) if stop.load(Ordering::SeqCst) => return Ok((store, 0)),
             Err(error) => return Err(format!("{name} warm metadata catch-up: {error}")),
         };
+        // A stop that arrived while the batch applied is honoured here, its
+        // rows committed: nothing below is owed to a daemon on its way out,
+        // least of all the mirror's refresh of what it just applied.
+        if stop.load(Ordering::SeqCst) {
+            return Ok((store, 0));
+        }
+        for note in meta.selection_notes(&name) {
+            eprintln!("{note}");
+        }
         if meta.walk_truncated
             || meta.files_unidentified > 0
             || meta.files_unfinished > 0
@@ -1791,17 +1256,17 @@ fn run_warm_live_serve(
         } else {
             health.ingest_done(&runtime.id, 0, 0);
         }
-        let runner = LiveRunner::resume_from_roster(
-            adapter,
-            runtime,
-            target.root.clone(),
-            Box::new(watcher),
-            roster,
-            opts.clone(),
-            live.clone(),
-            Some(ledger),
-        )
-        .with_admission_sources(meta.admission_sources);
+        runner.take_inventory(roster, meta.admission_sources);
+        if flags.json && flags.profile {
+            crate::bench::emit_command_stage_profile(
+                "serve",
+                "warm-skim",
+                Some(target.kind()),
+                started,
+                &before,
+                instrument,
+            );
+        }
         runners.push((target.identity(), runner));
     }
 
@@ -1809,7 +1274,10 @@ fn run_warm_live_serve(
     // inventory pass has its own process-local boundary. Publish its metadata
     // before recording it. A start that owes no first reading reopens no cold
     // phase and no progress meter.
-    let metadata_absorbed = absorb_effects(&mut store, hub)? as u64;
+    if stop.load(Ordering::SeqCst) {
+        return Ok((store, 0));
+    }
+    let metadata_absorbed = early_published + absorb_effects(&mut store, hub)? as u64;
     if metadata_complete {
         health.ingest_metadata_ready(now_ms());
     }
@@ -1894,8 +1362,71 @@ fn run_warm_live_serve(
         search_worker,
         search,
         stop,
+        reselects,
     )?;
     Ok((store, metadata_absorbed + first_absorbed + absorbed))
+}
+
+/// One runtime's first tail at a warm start, before any inventory: arm its
+/// watcher, open its ledger, build its runner from the sources the projection
+/// already holds among the census's newest transcripts (one store read of a
+/// bounded number of paths, never every cursor of the runtime) and catch
+/// those up. The rows are committed; the caller publishes them. `None` when a
+/// stop arrived.
+#[allow(clippy::too_many_arguments)]
+fn warm_tail(
+    target: &RuntimeTarget,
+    opts: &IngestOptions,
+    live: &LiveOptions,
+    instrument: &Instrument,
+    store: &mut Store,
+    public_ledgers: &Path,
+    hub: &Hub,
+    wake: &SourceWake,
+    stop: &AtomicBool,
+) -> Result<Option<LiveRunner<'static>>, String> {
+    let name = target.name();
+    // Watch before anything is tailed or skimmed: both passes are scans after
+    // the watch. The forced catch-up after the inventory combines queued
+    // hints with cursor-relative stat evidence, closing the offline and
+    // scan/watch races for whatever the first tail leaves.
+    let watcher =
+        NotifyEvents::watch_with_wake(&target.root, wake).map_err(|error| error.to_string())?;
+    let runtime = named::persisted_runtime(target, opts);
+    let ledger = open_runtime_ledger(public_ledgers, &runtime)?;
+    let newest = LiveRunner::first_tail_paths(
+        target.adapter,
+        &target.census.inventory,
+        LiveRunner::FIRST_TAIL_SOURCES,
+    );
+    let known = instrument
+        .time(Metric::LivePollCheckpointNanos, || {
+            queries::known_sources(store.conn(), &runtime.id, &newest, false)
+        })
+        .map_err(|error| format!("{name} known sources: {error:?}"))?;
+    let mut runner = match LiveRunner::from_known_sources(
+        target.adapter,
+        runtime,
+        target.root.clone(),
+        Box::new(watcher),
+        known,
+        &target.census.inventory,
+        opts.clone(),
+        live.clone(),
+        Some(ledger),
+        instrument,
+    ) {
+        Ok(runner) => runner,
+        Err(PipelineError::Cancelled) if stop.load(Ordering::SeqCst) => return Ok(None),
+        Err(error) => return Err(format!("{name} warm tail: {error}")),
+    };
+    // A reader may already hold one of these sessions open. Its rows reach
+    // the hub as the cold paths' do: scoped to the sessions readers watch,
+    // so nothing else is held for nobody until the live loop widens it.
+    store.observe_effects_watched(hub.watched_sessions());
+    live_step(runner.catch_up(store, instrument), stop)
+        .map_err(|error| format!("{name} warm tail: {error}"))?;
+    Ok(Some(runner))
 }
 
 /// A startup catch-up shorter than this is routine repair, not an import
@@ -1948,7 +1479,13 @@ fn drive_live_runners(
     search_worker: &Fts5SearchWorker,
     search: &Fts5SidecarSearch,
     stop: &AtomicBool,
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<u64, String> {
+    // A stop that arrived on the way here is honoured before the mirror
+    // absorbs whatever the caller last committed.
+    if stop.load(Ordering::SeqCst) {
+        return Ok(0);
+    }
     store.observe_meta_effects();
     store.observe_effects();
     health.ingest_live();
@@ -2036,6 +1573,13 @@ fn drive_live_runners(
             wake.wait(idle_wait);
         }
         more_hints = false;
+        // A reload's new selection for this store, taken in at once.
+        while let Some(request) = crate::stores::reselect::take(reselects) {
+            let runners = runners
+                .iter_mut()
+                .map(|(identity, runner)| (&*identity, runner));
+            crate::stores::reselect::answer(request, runners, store, instrument, health, hub)?;
+        }
         for (identity, runner) in runners.iter_mut() {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -2066,7 +1610,7 @@ fn drive_live_runners(
 
 /// Live ingestion stops between durable batches. Its published database and
 /// ledger must take the normal orderly-close path when the host requests it.
-fn live_step<T: Default>(
+pub(crate) fn live_step<T: Default>(
     result: Result<T, PipelineError>,
     stop: &AtomicBool,
 ) -> Result<T, PipelineError> {
@@ -2076,7 +1620,11 @@ fn live_step<T: Default>(
     }
 }
 
-fn update_live_health(health: &DaemonHealth, identity: &RuntimeIdentity, runner: &LiveRunner<'_>) {
+pub(crate) fn update_live_health(
+    health: &DaemonHealth,
+    identity: &RuntimeIdentity,
+    runner: &LiveRunner<'_>,
+) {
     let report = runner.report();
     health.update(
         identity,

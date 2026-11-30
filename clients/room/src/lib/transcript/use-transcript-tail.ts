@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { TimelineEntry } from "@vibefield/rosetta-protocol";
 import { REDUCED_MOTION_QUERY, SETTLE_EASING } from "../motion";
-import { TailArrivals } from "./tail-state";
+import { TailArrivals, countedArrivals } from "./tail-state";
 import { TailScroll } from "./tail-scroll";
 import type { TailState } from "./tail-scroll";
 
@@ -22,6 +22,12 @@ export interface TimelineLayout {
 }
 
 const EMPTY: TailState = { away: false, unseen: 0 };
+
+/** Whether a row with this id is drawn, read from the foot, where a row that just arrived is. */
+function drawnFromEnd(rows: readonly TimelineEntry[], id: string): boolean {
+  for (let index = rows.length - 1; index >= 0; index -= 1) if (rows[index]!.timeline_id === id) return true;
+  return false;
+}
 
 export function useTranscriptTail(
   scrollerRef: { current: HTMLElement | null },
@@ -66,8 +72,15 @@ export function useTranscriptTail(
         scroll.update(false, 0);
         return;
       }
-      const displayed = new Set(next.rows.map(row => row.timeline_id));
-      const fresh = arrivals.update(next.observedRows ?? next.rows).filter(row => displayed.has(row.timeline_id));
+      const arrived = arrivals.update(next.observedRows ?? next.rows);
+      // Only the arrived rows are looked up, so a set of every drawn row is made
+      // only when many arrive at once (2026-11-29, the reader's arrival cost).
+      const displayed = arrived.length === 0
+        ? new Set<string>()
+        : arrived.length > 8
+          ? new Set(next.rows.map(row => row.timeline_id))
+          : new Set(arrived.filter(row => drawnFromEnd(next.rows, row.timeline_id)).map(row => row.timeline_id));
+      const fresh = countedArrivals(arrived, displayed);
       for (const id of next.readySessionIds) arrivals.prime(id);
       scroll.update(true, fresh.length, openingRef.current);
       if (openingRef.current || fresh.length === 0 || preference.matches) return;

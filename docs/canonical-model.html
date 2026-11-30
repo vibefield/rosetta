@@ -723,8 +723,9 @@
       <tr>
         <td class="rt">notice</td>
         <td>a closed lifecycle union: compaction · truncation · model/mode change · permission
-        decision · handoff · runtime error; no arbitrary system text</td>
-        <td><span class="native">copilot session.* events · grok auto_compact_* · pi compaction · claude-code system(subtype)</span></td>
+        decision · handoff · runtime error · turn end (finished · failed · stopped, with the agent's
+        own reason); no arbitrary system text</td>
+        <td><span class="native">copilot session.* events · grok auto_compact_* · pi compaction · claude-code system(subtype) · turn end: claude-code terminal stop reason, isApiErrorMessage, interruption record · codex task_complete, turn_aborted</span></td>
       </tr>
       <tr>
         <td class="rt">summary</td>
@@ -869,8 +870,26 @@ enum Notice {
               status: ToolStatus, summary: Option&lt;String&gt;,
               duration_ms: Option&lt;u64&gt; },       <span class="comment">// orphaned machine callback, never human prose</span>
   RuntimeError { kind: RuntimeErrorKind, summary: String }, <span class="comment">// summary ≤ 512 bytes</span>
+  TurnEnded { outcome: TurnEndOutcome, reason: Option&lt;String&gt; }, <span class="comment">// reason ≤ 512 bytes; the last end of a turn stands</span>
 }
+enum TurnEndOutcome { Finished, Failed, Stopped }
 enum SummaryPurpose { Compaction, Branch, Handoff, Session }</pre>
+
+  <p class="small"><b>A turn's end (2026-11-28).</b> <span class="mono">turn_ended</span> is a notice row an
+  adapter writes after a turn's last row, from what the agent already records: Claude Code's terminal stop
+  reason (<span class="mono">end_turn</span>, <span class="mono">max_tokens</span>,
+  <span class="mono">stop_sequence</span>, <span class="mono">refusal</span>) is <i>finished</i>, keyed by the
+  response so a response persisted as several records ends its turn once; its API-error record in place of
+  a reply is <i>failed</i> with its text as the reason, and is no longer a reply; its interruption record is
+  <i>stopped</i> and opens no turn. Codex's <span class="mono">task_complete</span> is <i>finished</i> and
+  <span class="mono">turn_aborted</span> <i>stopped</i> (with Codex's reason unless it is
+  <span class="mono">interrupted</span>); Codex records no failed turn. An agent that records no end writes
+  none: the read by turns then says <i>open</i>, <i>cut_off</i> or <i>unknown</i>, never a guess. A turn's end
+  is never a part of the turn: it is the turn's outcome.</p>
+  <p class="small"><b>MCP calls.</b> A tool of an MCP server keeps its native name and carries
+  <span class="mono">namespace: "mcp"</span> with the server's name as <span class="mono">provider</span>
+  (Claude Code's <span class="mono">mcp__&lt;server&gt;__&lt;tool&gt;</span> first). The read by turns counts a
+  run's MCP calls by server from those two fields alone.</p>
 
   <p class="small"><b>Content invariant:</b> prose is human-readable text, never serialized JSON. A user
   row has text or at least one attachment; an agent row has text, an attachment, or a citation. This
@@ -2013,6 +2032,16 @@ ORDER BY tokens DESC;   <span class="c">-- or cost_pusd · commits · edits · l
       </div>
     </div>
   </div>
+
+  <p class="small"><b>Read by turns, and stores (2026-11-28).</b> A conversation read by turns is a read
+  model, like <span class="mono">timeline_meta</span>: <span class="mono">rosetta_store::turn_read</span> folds
+  the <span class="mono">message</span> rows at read time (a turn runs from an opener, a
+  <span class="mono">user</span> row or a row of a <span class="mono">human_turn</span> or
+  <span class="mono">parent_invocation</span> group, to the row before the next), and no table, column,
+  index or schema version was added for it. Each statement of the read is held to one index seek over
+  <span class="mono">(session_id, ordinal)</span>. A daemon may now serve several stores, each its own
+  projection and ledger in a folder of its own under one data root; every store carries exactly this
+  model, and nothing in it names a store.</p>
 
   <footer class="note">
     Iron rule 4 holds throughout, one level further than usual: the in-process hot tier rebuilds from

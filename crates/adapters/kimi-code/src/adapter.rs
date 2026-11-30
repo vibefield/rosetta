@@ -3,7 +3,8 @@
 use std::any::Any;
 
 use rosetta_adapter_support::{
-    AgentAdapter, FileStat, GroundTruthDoc, LineOutcome, NormalizeCtx, SkimResult, StreamDriver,
+    AgentAdapter, FileStat, FolderIndex, GroundTruthDoc, LineOutcome, NamedPath, NormalizeCtx,
+    ProjectTakeIn, SkimResult, StreamDriver,
 };
 use rosetta_core::rows::{Ms, SessionRole, TitleKind};
 use serde_json::Value;
@@ -46,6 +47,29 @@ impl AgentAdapter for KimiCodeAdapter {
         // valid, so re-streaming every source is not worth it; a rebuild
         // converts them (docs/ARCHITECTURE.md).
         15
+    }
+
+    /// Every file of a session, its subagents' included, is in the folder
+    /// named after it (see [`crate::names`]), so a pass that reads chosen
+    /// sessions picks their files by name and opens no other session's.
+    fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+        crate::names::named_path(relative_path)
+    }
+
+    /// A session's workspace folder stands for the working folder it ran
+    /// in, and Kimi Code's own indexes say which.
+    fn project_take_in(&self) -> ProjectTakeIn {
+        ProjectTakeIn::Names
+    }
+
+    /// `workspaces.json` and `session_index.jsonl`, read whole by a pass
+    /// that takes in projects, for the folders alone.
+    fn folder_index_paths(&self, names: &[&str]) -> Vec<String> {
+        crate::names::folder_index_paths(names)
+    }
+
+    fn folder_of_path(&self, relative_path: &str, index: &FolderIndex) -> Option<String> {
+        crate::names::folder_of_path(relative_path, index)
     }
 
     fn init_state(&self) -> Option<Box<dyn Any + Send>> {

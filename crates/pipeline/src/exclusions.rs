@@ -32,6 +32,12 @@ impl CwdExclusions {
         self.roots.is_empty()
     }
 
+    /// The folders as stored: normalized, without duplicates, in their
+    /// stored (sorted) order.
+    pub fn roots(&self) -> impl Iterator<Item = &str> {
+        self.roots.iter().map(String::as_str)
+    }
+
     /// Component boundaries matter: `/work/client` does not match
     /// `/work/client-other`. No case folding or symlink resolution is done.
     pub fn excludes(&self, cwd: &str) -> bool {
@@ -151,6 +157,26 @@ mod tests {
         let root = CwdExclusions::new(["/".into()]).unwrap();
         assert!(root.excludes("/anything"));
         assert!(!root.excludes("relative"));
+    }
+
+    #[test]
+    fn roots_are_what_was_given_normalized() {
+        let policy = CwdExclusions::new([
+            "/work/old/../client//./".into(),
+            "/b/x/".into(),
+            "/work/client".into(),
+            "/a".into(),
+            "/".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            policy.roots().collect::<Vec<_>>(),
+            ["/", "/a", "/b/x", "/work/client"]
+        );
+        assert_eq!(CwdExclusions::default().roots().count(), 0);
+        // What a list reads back builds the same policy again.
+        let again = CwdExclusions::new(policy.roots().map(str::to_owned)).unwrap();
+        assert_eq!(again, policy);
     }
 
     #[test]

@@ -118,7 +118,8 @@ async function run() {
     assert.equal(await check(() => document.querySelectorAll('.ah-image-gallery__thumb').length), 2, 'Agent replies use their own image row');
     await key('Right'); await image(320); await close();
 
-    const activity = '.tr-activity:has([data-timeline-id="image-read"])';
+    // A closed run mounts none of its rows: it is found by its rail.
+    const activity = '.tr-activity:has(> .tr-attachments figure[data-attachment-id^="s1:image-read:"])';
     await show(activity);
     await until(() => document.querySelector('.tr-activity > .tr-attachments button.tr-att__tile'), 'Tool thumbnail did not load');
     const before = await check(async () => (await fetch('/test/image-reads')).json());

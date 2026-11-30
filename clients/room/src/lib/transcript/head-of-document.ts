@@ -156,10 +156,16 @@ export function useHeadOfDocument(
     anchorRef.current = measureAnchor(scroller);
   }, [landSeq, scrollerRef]);
 
-  // Keep the anchor fresh: every commit, and every scroll frame below.
+  // Keep the anchor fresh: every commit, and every scroll frame below. Only a
+  // page landing above reads it, and with the conversation's start loaded
+  // (`none`) no page is left to land, so a commit measures nothing: a reader at
+  // the foot of a long document would read the box of every row on every
+  // arrival (2026-11-29, the reader's arrival cost). A page lands only from a
+  // held one, so the commit before any landing measured.
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
-    if (scroller !== null) anchorRef.current = measureAnchor(scroller);
+    if (scroller === null) return;
+    anchorRef.current = feedRef.current.earlier.kind === "none" ? null : measureAnchor(scroller);
   });
 
   // ── the receipt ───────────────────────────────────────────────────────────

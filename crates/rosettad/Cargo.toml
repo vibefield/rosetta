@@ -18,6 +18,7 @@ rosetta-capture = { path = "../capture" }
 rosetta-core = { path = "../core" }
 rosetta-media = { path = "../media" }
 rosetta-pipeline = { path = "../pipeline" }
+rosetta-protocol = { path = "../protocol" }
 rosetta-search = { path = "../search" }
 rosetta-server = { path = "../server" }
 rosetta-store = { path = "../store" }

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rosetta_core::timeline::SearchLane;
 use rosetta_store::queries::{self, ProjectionState, SearchDocument};
 use rosetta_store::{StoreError, assets};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, InterruptHandle, OpenFlags, params};
 
 use crate::SearchError;
 use crate::sidecar::{
@@ -26,12 +26,24 @@ use crate::sidecar::{
 
 const WORKER_POLL: Duration = Duration::from_millis(200);
 const STOP_CHECK_ROWS: u64 = 1_024;
+/// The private build commits after every this many documents, and each
+/// commit pushes its part to the disk (a plain fsync, `synchronous =
+/// NORMAL`), so no commit writes more than a few megabytes and no more than
+/// one part is ever waiting to be written. A commit cannot be interrupted:
+/// one that wrote the whole generation at once kept a stop (the daemon's, or
+/// a store's delete) waiting for seconds on a slow disk, and so did a final
+/// full sync of a generation written only to the cache, which held up every
+/// other open and sync on the volume meanwhile. The generation is private
+/// until it is published, so a part committed early is never read.
+const COMMIT_EVERY_DOCUMENTS: u64 = 4 * STOP_CHECK_ROWS;
+/// How often a running build looks at its stop flag to interrupt the
+/// statement under way.
+const STOP_WATCH: Duration = Duration::from_millis(10);
 /// Pager cache of the private build connection, in KiB. It holds a whole
 /// generation (about 200 MB for 160k documents) with room to grow, so the
-/// insert transaction never spills pages to the file and the index, check
-/// and commit that follow never read them back. Demand-allocated and freed
-/// when the connection closes; query and repair connections keep SQLite's
-/// default.
+/// pages each commit writes stay cached and the index and check that follow
+/// never read them back. Demand-allocated and freed when the connection
+/// closes; query and repair connections keep SQLite's default.
 const BUILD_CACHE_KIB: i64 = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +152,84 @@ fn remove_preview(lane: &mut String, preview: &str) {
     }
 }
 
+fn interrupted() -> SearchError {
+    backend("search build interrupted")
+}
+
+/// Run `build` while a watcher interrupts the private build connection once
+/// `stop` is raised: an insert, the index or the check under way then ends
+/// with SQLITE_INTERRUPT instead of running to its end, and the build ends
+/// within a few milliseconds whatever the generation's size. An interrupt
+/// while no statement runs does nothing, so it is repeated until the build
+/// returns. A watcher that cannot start leaves the stop checks between the
+/// build's steps.
+fn interrupted_on_stop<T>(
+    interrupt: &InterruptHandle,
+    stop: &AtomicBool,
+    build: impl FnOnce() -> T,
+) -> T {
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _watcher = std::thread::Builder::new()
+            .name("rosetta-search-stop".into())
+            .spawn_scoped(scope, || {
+                while !finished.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::SeqCst) {
+                        interrupt.interrupt();
+                    }
+                    std::thread::sleep(STOP_WATCH);
+                }
+            });
+        let built = build();
+        finished.store(true, Ordering::SeqCst);
+        built
+    })
+}
+
+/// Sync the private generation at `path`, on a helper thread, and wait for
+/// it or for the stop. An fsync cannot be interrupted, and this one takes as
+/// long as the disk needs to write the whole generation (seconds on a slow
+/// disk): on a stop the build ends at once and the helper finishes alone. It
+/// holds only the open file, which the stopped build discards.
+fn synced_unless_stopped(path: &Path, stop: &AtomicBool) -> Result<(), SearchError> {
+    if stop.load(Ordering::SeqCst) {
+        return Err(interrupted());
+    }
+    let file = File::open(path)
+        .map_err(|error| backend(format!("opening private search generation: {error}")))?;
+    let (done, synced) = std::sync::mpsc::channel();
+    let helper = std::thread::Builder::new()
+        .name("rosetta-search-sync".into())
+        .spawn(move || {
+            let _ = done.send(file.sync_all());
+        });
+    if helper.is_err() {
+        // No helper: the sync runs here, and a stop waits for it.
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| backend(format!("syncing private search generation: {error}")))?;
+        return Ok(());
+    }
+    loop {
+        match synced.recv_timeout(STOP_WATCH) {
+            Ok(outcome) => {
+                return outcome.map_err(|error| {
+                    backend(format!("syncing private search generation: {error}"))
+                });
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if stop.load(Ordering::SeqCst) => {
+                return Err(interrupted());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(backend(
+                    "the private search generation's sync ended unanswered",
+                ));
+            }
+        }
+    }
+}
+
 fn finish_private_generation(
     conn: &mut Connection,
     state: &ProjectionState,
@@ -149,19 +239,25 @@ fn finish_private_generation(
     progress: &crate::progress::BuildProgress,
 ) -> Result<u64, SearchError> {
     // This connection owns an unpublished generation and closes after the
-    // build, taking its pager cache with it.
+    // build, taking its pager cache with it. It keeps no rollback journal:
+    // the file is private, and a build that fails or stops is discarded
+    // whole, so nothing is ever rolled back into it. A build that fails or
+    // stops leaves its last transaction open, and closing the connection
+    // writes nothing (playing a journal back rewrites every journaled page,
+    // and on a slow disk each of those writes waits behind the parts
+    // already committed). The caller removes the private file.
     conn.execute_batch(&format!(
-        "PRAGMA journal_mode = MEMORY;
-         PRAGMA synchronous = OFF;
+        "PRAGMA journal_mode = OFF;
+         PRAGMA synchronous = NORMAL;
          PRAGMA cache_size = -{BUILD_CACHE_KIB};"
     ))
     .map_err(|error| backend(format!("configuring private search build: {error}")))?;
     conn.execute_batch(SEARCH_DDL)
         .map_err(|error| backend(format!("creating private search schema: {error}")))?;
-    let tx = conn
-        .transaction()
+    let conn: &Connection = conn;
+    conn.execute_batch("BEGIN")
         .map_err(|error| backend(format!("starting private search build: {error}")))?;
-    let mut metadata = tx
+    let mut metadata = conn
         .prepare(
             "INSERT INTO search_document
                (id, timeline_id, session_id, runtime_id, agent, project_id,
@@ -169,7 +265,7 @@ fn finish_private_generation(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .map_err(|error| backend(format!("preparing search metadata insert: {error}")))?;
-    let mut fts = tx
+    let mut fts = conn
         .prepare(
             "INSERT INTO message_fts(rowid, prose, target, intent, change, tool)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -186,13 +282,20 @@ fn finish_private_generation(
                 message: "search build interrupted".into(),
             });
         }
-        insert_document(canonical_path, document, &mut metadata, &mut fts)
+        insert_document(canonical_path, document, &mut metadata, &mut fts)?;
+        if documents.is_multiple_of(COMMIT_EVERY_DOCUMENTS) {
+            conn.execute_batch("COMMIT; BEGIN")?;
+        }
+        Ok(())
     })
     .map_err(|error| backend(format!("building search documents: {error}")))?;
     progress.documents(documents);
     drop(fts);
     drop(metadata);
-    tx.execute(
+    if stop.load(Ordering::SeqCst) {
+        return Err(interrupted());
+    }
+    conn.execute(
         "INSERT INTO search_state
            (singleton, search_schema, projection_epoch, revision)
          VALUES (1, ?1, ?2, ?3)",
@@ -205,11 +308,14 @@ fn finish_private_generation(
     )
     .map_err(|error| backend(format!("recording private search state: {error}")))?;
     progress.stage(crate::SearchBuildStage::Optimizing);
-    tx.execute_batch(SEARCH_INDEXES)
+    conn.execute_batch(SEARCH_INDEXES)
         .map_err(|error| backend(format!("building search metadata indexes: {error}")))?;
     progress.stage(crate::SearchBuildStage::Validating);
-    tx.commit()
+    conn.execute_batch("COMMIT")
         .map_err(|error| backend(format!("committing private search build: {error}")))?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(interrupted());
+    }
     validate_private_generation(conn)?;
     conn.execute_batch(
         "PRAGMA journal_mode = DELETE;
@@ -280,22 +386,23 @@ fn full_build(
     let documents = queries::search_document_count(canonical)
         .map_err(|error| backend(format!("counting search work: {error}")))?;
     search.progress.start(&state.projection_epoch, documents);
-    finish_private_generation(
-        &mut conn,
-        state,
-        canonical,
-        search.canonical_path(),
-        stop,
-        &search.progress,
-    )?;
+    let interrupt = conn.get_interrupt_handle();
+    interrupted_on_stop(&interrupt, stop, || {
+        finish_private_generation(
+            &mut conn,
+            state,
+            canonical,
+            search.canonical_path(),
+            stop,
+            &search.progress,
+        )
+    })?;
     search.progress.stage(crate::SearchBuildStage::Publishing);
     drop(conn);
     if stop.load(Ordering::SeqCst) {
-        return Err(backend("search build interrupted"));
+        return Err(interrupted());
     }
-    File::open(&temporary)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| backend(format!("syncing private search generation: {error}")))?;
+    synced_unless_stopped(&temporary, stop)?;
     let generation = generation_name(&state.projection_epoch, state.search_revision);
     let destination = search.layout.generations.join(&generation);
     temporary
@@ -697,5 +804,193 @@ mod tests {
         .unwrap();
         let error = validate_private_generation(&conn).unwrap_err();
         assert!(error.to_string().contains("CHECK constraint"), "{error}");
+    }
+
+    /// A canonical projection of one session with `messages` messages.
+    fn canonical(dir: &tempfile::TempDir, messages: i64) -> std::path::PathBuf {
+        use rosetta_core::IngestOp;
+        use rosetta_core::rows::{
+            MessageKind, MessageRow, RuntimeRow, SessionRole, SessionRow, StreamState,
+        };
+        let path = dir.path().join("projection.sqlite");
+        let mut store = rosetta_store::Store::open(&path).unwrap();
+        let mut ops = vec![
+            IngestOp::Runtime(RuntimeRow {
+                id: "rt1".into(),
+                kind: "codex".into(),
+                data_root: "/agent".into(),
+                enabled: true,
+                account: None,
+                config: None,
+                skills: None,
+                versions_seen: None,
+                discovered_at: 1,
+                label: None,
+                provenance: Default::default(),
+            }),
+            IngestOp::SessionMeta(SessionRow {
+                id: "s1".into(),
+                native_session_id: "s1".into(),
+                runtime_id: "rt1".into(),
+                project_id: None,
+                cwd: None,
+                parent_session_id: None,
+                delegation: None,
+                root_session_id: "s1".into(),
+                role: SessionRole::Main,
+                title: None,
+                summary: None,
+                started_at: 1,
+                updated_at: 2,
+                activity: None,
+                stream_state: StreamState::Indexed,
+            }),
+        ];
+        for ordinal in 0..messages {
+            ops.extend(IngestOp::project_message(MessageRow {
+                timeline_id: format!("m{ordinal}"),
+                session_id: "s1".into(),
+                ordinal,
+                kind: MessageKind::Agent,
+                subtype: None,
+                uuid: None,
+                parent_uuid: None,
+                ts: Some(1_000 + ordinal),
+                model: None,
+                effort: None,
+                content: Some(format!("alpha reply number {ordinal} beta")),
+                tool: None,
+                attachments: Vec::new(),
+                citations: Vec::new(),
+                group: None,
+                response: None,
+                block_index: None,
+                branch_tool_id: None,
+                usage: None,
+                agent_version: None,
+                src_cursor: None,
+                src_offset: None,
+            }));
+        }
+        store
+            .apply(&rosetta_store::Batch {
+                ops,
+                ..rosetta_store::Batch::default()
+            })
+            .unwrap();
+        path
+    }
+
+    /// Build a private generation of the projection at `path` into `dir`.
+    fn build(
+        dir: &tempfile::TempDir,
+        path: &Path,
+        stop: &AtomicBool,
+    ) -> (Result<u64, SearchError>, Connection) {
+        let (canonical, state) = canonical_snapshot(path).unwrap();
+        let mut conn = Connection::open(dir.path().join("private.sqlite")).unwrap();
+        let built = finish_private_generation(
+            &mut conn,
+            &state,
+            &canonical,
+            path,
+            stop,
+            &crate::progress::BuildProgress::default(),
+        );
+        (built, conn)
+    }
+
+    #[test]
+    fn a_build_whose_stop_is_raised_neither_commits_nor_checks_its_generation() {
+        // Fewer documents than the visit's own stop check counts: the stop is
+        // seen only after the last one. The commit and the check that follow
+        // each take time in proportion to the generation, and a store's
+        // delete and the daemon's stop wait for this build to end.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = canonical(&dir, 10);
+        let (built, conn) = build(&dir, &path, &AtomicBool::new(true));
+        let error = built.unwrap_err();
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        let states: i64 = conn
+            .query_row("SELECT count(*) FROM search_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(states, 0, "an interrupted build records no search state");
+    }
+
+    #[test]
+    fn a_build_committed_in_parts_holds_every_document_and_passes_its_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let messages = 2 * COMMIT_EVERY_DOCUMENTS as i64 + 3;
+        let path = canonical(&dir, messages);
+        let (built, conn) = build(&dir, &path, &AtomicBool::new(false));
+        assert_eq!(built.unwrap(), messages as u64);
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM search_document"), messages);
+        assert_eq!(count("SELECT count(*) FROM message_fts"), messages);
+        assert_eq!(count("SELECT count(*) FROM search_state"), 1);
+        assert_eq!(
+            count("SELECT count(*) FROM message_fts WHERE message_fts MATCH 'reply'"),
+            messages
+        );
+        let autocommit = conn.is_autocommit();
+        assert!(autocommit, "the build leaves no transaction open");
+        validate_private_generation(&conn).unwrap();
+    }
+
+    #[test]
+    fn a_statement_under_way_ends_once_the_stop_is_raised() {
+        // Two billion rows: minutes of work for one statement, which ends at
+        // once only if the raised stop interrupts it.
+        let conn = Connection::open_in_memory().unwrap();
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let counted = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                stop.store(true, Ordering::SeqCst);
+            });
+            interrupted_on_stop(&conn.get_interrupt_handle(), &stop, || {
+                conn.query_row(
+                    "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 2000000000)
+                     SELECT count(*) FROM n",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+        });
+        let error = counted.unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_watcher_with_no_stop_leaves_the_build_alone() {
+        let conn = Connection::open_in_memory().unwrap();
+        let sql = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 200000)
+                   SELECT count(*) FROM n";
+        let stop = AtomicBool::new(false);
+        let counted = interrupted_on_stop(&conn.get_interrupt_handle(), &stop, || {
+            conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+        });
+        assert_eq!(counted.unwrap(), 200_000);
+    }
+
+    #[test]
+    fn a_generation_is_synced_unless_the_stop_is_raised() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("private.sqlite");
+        std::fs::write(&path, b"generation").unwrap();
+        synced_unless_stopped(&path, &AtomicBool::new(false)).unwrap();
+        let error = synced_unless_stopped(&path, &AtomicBool::new(true)).unwrap_err();
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"generation");
     }
 }

@@ -2,10 +2,10 @@
 
 use std::any::Any;
 
-use rosetta_adapter_support::GroundTruthDoc;
 use rosetta_adapter_support::adapter::{
     AgentAdapter, FileStat, LineOutcome, NormalizeCtx, ProjectHint, SkimResult, StreamDriver,
 };
+use rosetta_adapter_support::{FolderIndex, GroundTruthDoc, NamedPath, ProjectTakeIn};
 use rosetta_core::rows::{SessionRole, TitleKind};
 use serde_json::Value;
 
@@ -53,6 +53,28 @@ impl AgentAdapter for GrokAdapter {
         // valid, so re-streaming every source is not worth it; a rebuild
         // converts them (docs/ARCHITECTURE.md).
         13
+    }
+
+    /// Every file of a session is in a folder named after it, and a
+    /// subagent's record is in its parent's (see [`crate::names`]), so a pass
+    /// that reads chosen sessions picks their files, and their subagents', by
+    /// name and opens no other session's.
+    fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+        crate::names::named_path(relative_path)
+    }
+
+    /// A session's folder is named after the working folder it ran in.
+    fn project_take_in(&self) -> ProjectTakeIn {
+        ProjectTakeIn::Names
+    }
+
+    /// The `.cwd` markers of folders whose encoded name would be too long.
+    fn folder_index_paths(&self, names: &[&str]) -> Vec<String> {
+        crate::names::folder_index_paths(names)
+    }
+
+    fn folder_of_path(&self, relative_path: &str, index: &FolderIndex) -> Option<String> {
+        crate::names::folder_of_path(relative_path, index)
     }
 
     fn init_state(&self) -> Option<Box<dyn Any + Send>> {

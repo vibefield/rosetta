@@ -1,5 +1,6 @@
 // The hand-written wire types against the Rust crate's own golden: every frame, mutation, page and row it pins
-// decodes here, a row comes back whole, and the protocol version is the crate's.
+// decodes here (the turn read's page, outline and frames among them), a row comes back whole, and the protocol version
+// is the crate's.
 
 import Foundation
 import Testing
@@ -153,6 +154,95 @@ struct WireGoldenTests {
     var fields = golden("timeline_entry")["entry"]!.objectValue!
     fields["timeline_id"] = nil
     #expect(throws: DecodingError.self) { try decode(TimelineEntry.self, .object(fields)) }
+  }
+
+  @Test("the turn read's shapes decode as the Rust crate wrote them; a turn's rows re-encode to the objects sent")
+  func turnShapes() throws {
+    let sent = try #require(golden("turn_page")["turns"]?.arrayValue?.first)
+    let page = try decode(TurnPage.self, golden("turn_page"))
+    #expect(page.sessionId == "s1" && page.watermark == "3.9.120" && page.moreBefore && !page.withheld)
+    let turn = try #require(page.turns.first)
+    #expect(turn.json == sent, "the whole turn travels as sent")
+    #expect(turn.key == "t-41" && turn.sessionId == "s1" && turn.firstOrdinal == 812 && turn.lastOrdinal == 847)
+    #expect(turn.json["tools"] == .int(9) && turn.json["mcp"] == sent["mcp"], "the counts are the turn's JSON")
+    #expect(turn.outcome == TurnOutcome(state: .finished, reason: nil, at: 1_764_100_000_000))
+    let prompt = try #require(turn.prompt)
+    #expect(try reencoded(prompt) == sent["prompt"])
+    #expect(turn.parts.count == 2)
+    guard case .run(let run) = turn.parts[0], case .reply(let reply) = turn.parts[1] else {
+      Issue.record("the golden turn is a run, then a reply: \(turn.parts)")
+      return
+    }
+    #expect(run == sent["parts"]?.arrayValue?[0]["run"])
+    #expect(try reencoded(reply) == sent["parts"]?.arrayValue?[1]["row"])
+
+    let outline = try decode(TurnOutline.self, golden("turn_outline"))
+    #expect(outline.sessionId == "s1" && outline.watermark == "3.9.120" && !outline.withheld)
+    #expect(
+      outline.turns.first
+        == TurnMark(
+          key: "t-38", firstOrdinal: 790, lastOrdinal: 811, firstAt: 1_764_099_000_000, lastAt: 1_764_099_900_000,
+          preview: "Read the failing test", state: .cutOff, media: 1))
+    #expect(outline.turns.map(\.state) == [.cutOff, .finished, .open])
+  }
+
+  @Test("the turns view's frames decode to their own cases, and are not among the frames the session socket pins")
+  func turnFrames() throws {
+    let frames = try golden("turn_frames").arrayValue!.map { try decode(ServerFrame.self, $0) }
+    #expect(frames.count == 2)
+    guard
+      case .turnsSnapshot(let stamp, let sessionId, let turns, let watermark, let moreBefore, let withheld) = frames[0]
+    else {
+      Issue.record("the first turn frame is the snapshot: \(frames[0])")
+      return
+    }
+    #expect(stamp == Stamp(epoch: 9, seq: 3) && sessionId == "s1" && watermark == "3.9.120")
+    #expect(moreBefore && !withheld)
+    #expect(turns.map(\.key) == ["t-41"])
+    #expect(turns.first?.json == golden("turn_page")["turns"]?.arrayValue?.first)
+    guard case .turnChanged(let changed, let turn) = frames[1] else {
+      Issue.record("the second turn frame is a changed turn: \(frames[1])")
+      return
+    }
+    #expect(changed == Stamp(epoch: 9, seq: 3))
+    #expect(turn.key == "t-48" && turn.outcome == TurnOutcome(state: .open, reason: nil, at: nil))
+    #expect(golden("frames").arrayValue?.count == 10, "the session socket's frames are unchanged")
+  }
+
+  @Test("an unknown state, an unknown part kind and an added field pass; a turn without its key is refused")
+  func turnTolerance() throws {
+    var turn = try #require(golden("turn_page")["turns"]?.arrayValue?.first?.objectValue)
+    let prompt = try #require(turn["prompt"])
+    turn["outcome"] = .object(["state": .string("paused"), "reason": .string("held"), "at": .int(7)])
+    var parts = try #require(turn["parts"]?.arrayValue)
+    parts.append(.object(["kind": .string("request"), "row": prompt]))
+    parts.append(.object(["kind": .string("compaction"), "row": prompt]))
+    parts.append(.object(["kind": .string("vote"), "ballot": .int(1)]))
+    turn["parts"] = .array(parts)
+    turn["novel"] = .string("kept")
+    let read = try decode(ConversationTurn.self, .object(turn))
+    #expect(read.outcome == TurnOutcome(state: .other("paused"), reason: "held", at: 7))
+    let promptRow = try decode(TimelineEntry.self, prompt)
+    #expect(Array(read.parts.suffix(3)) == [.request(promptRow), .compaction(promptRow), .other(kind: "vote")])
+    #expect(read.json["novel"] == .string("kept"))
+
+    var mark = try #require(golden("turn_outline")["turns"]?.arrayValue?.first?.objectValue)
+    mark["state"] = .string("paused")
+    mark["novel"] = .int(1)
+    #expect(try decode(TurnMark.self, .object(mark)).state == .other("paused"))
+    for state in ["finished", "failed", "stopped", "cut_off", "open", "unknown"] {
+      #expect(TurnState(rawValue: state).rawValue == state)
+      #expect(TurnState(rawValue: state) != .other(state), "\(state) is a state this build names")
+    }
+
+    turn["key"] = nil
+    #expect(throws: DecodingError.self) { try decode(ConversationTurn.self, .object(turn)) }
+    #expect(try decode(ServerFrame.self, .object(["frame": .string("turns_future")])) == .other(frame: "turns_future"))
+  }
+
+  /// A row as this client encodes it, read back as JSON.
+  private func reencoded(_ row: TimelineEntry) throws -> JSONValue {
+    try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(row))
   }
 
   @Test("a work index list a daemon omits reads empty, as the TypeScript client's normalizeTimelineMeta")

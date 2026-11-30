@@ -5,9 +5,9 @@
     "session_id": "119d6c776f362a782e0a7fa851b39732de5f4c936c77174151932e128f69e620",
     "ordinal": 2,
     "group": {
-      "id": "a8b03180ba824e18f7fb8eef363c359afabad4423adb0a9d8cdaa0d96335da1b",
-      "kind": "synthetic",
-      "derivation": "synthetic"
+      "id": "msg_01a036c5-6e44-7e00-9255-568c73327085",
+      "kind": "human_turn",
+      "derivation": "native"
     },
     "response": null,
     "block_index": null,
@@ -51,9 +51,9 @@
     "session_id": "119d6c776f362a782e0a7fa851b39732de5f4c936c77174151932e128f69e620",
     "ordinal": 3,
     "group": {
-      "id": "2dbd4653c558ce1a9ba02a4c8c4cc777bd35bd85156fa224eb7673978ad30f61",
-      "kind": "synthetic",
-      "derivation": "synthetic"
+      "id": "01a036c5-6e2e-7fe1-b4f4-17f604d6f88d",
+      "kind": "agent_cycle",
+      "derivation": "native"
     },
     "response": null,
     "block_index": null,
@@ -111,6 +111,52 @@
       "billed_pico_usd": null,
       "scope": "request",
       "requests": null
+    }
+  },
+  {
+    "op": "message",
+    "timeline_id": "2be957bcbc2bf210e3c987fa2bb1ef7c2622369376be35f18a7f513d5c14ed15",
+    "session_id": "119d6c776f362a782e0a7fa851b39732de5f4c936c77174151932e128f69e620",
+    "ordinal": 4,
+    "group": {
+      "id": "01a036c5-6e2e-7fe1-b4f4-17f604d6f88d#turn-end",
+      "kind": "system_cycle",
+      "derivation": "native"
+    },
+    "response": null,
+    "block_index": null,
+    "native_id": null,
+    "parent_native_id": null,
+    "at": 1787625303633,
+    "model": null,
+    "effort": null,
+    "body": {
+      "type": "notice",
+      "notice": {
+        "type": "turn_ended",
+        "outcome": "finished",
+        "reason": null
+      }
+    },
+    "parent_tool_native_id": null,
+    "usage": {
+      "input": null,
+      "output": null,
+      "cache_read": null,
+      "cache_write": null,
+      "thinking": null,
+      "cache_write_1h": null,
+      "web_searches": null,
+      "service_tier": null,
+      "route": null,
+      "billed_pico_usd": null,
+      "scope": "request",
+      "requests": null
+    },
+    "provenance": {
+      "agent_version": "0.149.1",
+      "src_cursor": 12,
+      "src_offset": 33471
     }
   }
 ]

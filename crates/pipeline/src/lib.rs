@@ -38,6 +38,7 @@ pub mod progress;
 mod project;
 pub mod replay;
 pub mod sched;
+mod selection;
 mod skim;
 mod snapshot;
 pub mod stream;
@@ -75,6 +76,9 @@ pub use replay::{
     rebuild_runtime_with_options,
 };
 pub use sched::{ColdLane, ColdSchedule, order_runtime_roster};
+pub use selection::{
+    EffectiveSelection, FilterSet, SelectionFor, Selections, SourceFilters, TakeIn,
+};
 pub use stream::{
     StreamReport, reserve_unsealed_generation, stream_backfill, stream_backfill_into,
     stream_backfill_withholding_health,
@@ -239,6 +243,11 @@ pub struct IngestOptions {
     /// `false` leaves every such file a path reference and writes no media
     /// frame; it exists for frozen before/after pairs.
     pub observe_presented_media: bool,
+    /// What each runtime's enrollment source selects, by runtime id.
+    /// `None` — the default, and every format-1 enrollment — reads each
+    /// runtime exactly as before: whole, less `exclude_cwds`. `Some`: a
+    /// runtime absent from the map reads nothing ([`IngestOptions::selection`]).
+    pub selections: Option<Arc<Selections>>,
 }
 
 impl IngestOptions {
@@ -252,6 +261,32 @@ impl IngestOptions {
         } else {
             Ok(())
         }
+    }
+
+    /// How a pass reads `runtime_id`. With no selections, [`SelectionFor::Plain`].
+    /// A runtime in the map is `Plain` when its selection
+    /// [`is_plain`](EffectiveSelection::is_plain), `Whole` when it is a
+    /// [`whole_pass`](EffectiveSelection::whole_pass), and `Selected`
+    /// otherwise. A runtime missing from the map is
+    /// [`SelectionFor::Nothing`]: a selection fails closed.
+    pub fn selection(&self, runtime_id: &str) -> SelectionFor {
+        let Some(selections) = &self.selections else {
+            return SelectionFor::Plain;
+        };
+        match selections.get(runtime_id) {
+            None => SelectionFor::Nothing,
+            Some(selection) if selection.is_plain() => SelectionFor::Plain,
+            Some(selection) if selection.whole_pass() => SelectionFor::Whole(Arc::clone(selection)),
+            Some(selection) => SelectionFor::Selected(Arc::clone(selection)),
+        }
+    }
+
+    /// No folder or session policy applies to `runtime_id`: nothing is left
+    /// out by `exclude_cwds`, and its selection is [`SelectionFor::Plain`].
+    /// A shortcut that skips the admission filter for a runtime is sound
+    /// only when this holds.
+    pub fn folder_policy_is_empty(&self, runtime_id: &str) -> bool {
+        self.exclude_cwds.is_empty() && matches!(self.selection(runtime_id), SelectionFor::Plain)
     }
 }
 
@@ -274,6 +309,7 @@ impl Default for IngestOptions {
             cancel: None,
             progress: None,
             observe_presented_media: true,
+            selections: None,
         }
     }
 }

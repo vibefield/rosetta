@@ -54,4 +54,10 @@ records: number,
  * predates it and for serve paths without a cold attempt (warm start,
  * disk-progressive): a client then falls back to what it can infer.
  */
-admission_course?: AdmissionCourse | null, };
+admission_course?: AdmissionCourse | null, 
+/**
+ * The store this row reads for (2026-11-26). One runtime appears once per
+ * store with a source over it, so a reader keys rows by (store, runtime
+ * id). Absent from a daemon that serves one store.
+ */
+store?: string | null, };

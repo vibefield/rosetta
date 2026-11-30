@@ -203,6 +203,15 @@ CREATE TABLE IF NOT EXISTS ingest_cursor (
   updated_at  INTEGER,
   UNIQUE (runtime_id, path)
 );
+-- Every timeline read binds its session's commit watermark
+-- (`queries::session_watermark`), which reads that session's cursors. Without
+-- this index each read scans every cursor: tens of milliseconds per read at
+-- tens of thousands of sources, and seconds on a cold page cache. A cursor
+-- row is written once per source batch, so the index is kept during cold
+-- loads too. It needs no version bump: every writer's open runs this DDL, so
+-- a projection of this schema gains it there, and a build without it reads
+-- a projection that holds it.
+CREATE INDEX IF NOT EXISTS ingest_cursor_session ON ingest_cursor(session_id);
 
 CREATE TABLE IF NOT EXISTS message (
   id             INTEGER PRIMARY KEY,

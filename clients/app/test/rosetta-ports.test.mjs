@@ -94,3 +94,15 @@ test("assets keep the daemon's own addresses, and an attachment names only that 
   assert.equal(assets.attachmentAssetUrl({ ...asset, url: "https://example.com/abc.webp" }), null);
   assert.equal(sameOriginAssetUrl({ baseUrl: "not a url" }, asset), null);
 });
+
+test("a video is played from the daemon's own address, for an mp4 or a mov member and nothing else", () => {
+  const client = new RosettaClient({ baseUrl: "http://127.0.0.1:4640" });
+  const assets = assetsOver(client);
+  const member = (name, media_type) => ({ url: `/api/assets/${"c".repeat(64)}.${name}`, digest: "c".repeat(64), media_type, byte_len: 9 });
+  assert.equal(assets.mediaAssetUrl(member("mp4", "video/mp4")), `http://127.0.0.1:4640/api/assets/${"c".repeat(64)}.mp4`);
+  assert.equal(assets.mediaAssetUrl(member("mov", "video/quicktime")), `http://127.0.0.1:4640/api/assets/${"c".repeat(64)}.mov`);
+  assert.equal(assets.mediaAssetUrl(member("png", "image/png")), null, "a picture is no video");
+  assert.equal(assets.mediaAssetUrl(member("webm", "video/webm")), null, "a type the daemon's tile does not play");
+  assert.equal(assets.mediaAssetUrl({ ...member("mp4", "video/mp4"), url: "https://example.com/c.mp4" }), null, "only that daemon");
+  assert.equal(assets.mediaAssetUrl(member("mp4", "video/mp4")), client.mediaAssetUrl(member("mp4", "video/mp4")), "the client's own answer");
+});

@@ -12,3 +12,8 @@ serde_json.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true
 zstd.workspace = true
+
+[features]
+# A test aid for the adapters' tests: what a statement's plan scans and which
+# columns it reads (`audit_statement`). It needs SQLite's authorizer.
+statement-audit = ["rusqlite/hooks"]

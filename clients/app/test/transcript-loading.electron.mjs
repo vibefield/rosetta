@@ -96,7 +96,13 @@ async function run() {
     await check(() => window.loadingFixture.releaseTeam());
     await until(opened, 'complete team history did not open');
     assert.equal(await check(atBottom), true);
-    assert.equal(await check(() => Boolean(document.querySelector('[data-timeline-id="worker-report"]'))), true);
+    // A closed run mounts none of its rows: the report's run is found by its
+    // line, opened, read and closed again.
+    const reportRun = await check(() => [...document.querySelectorAll('.tr-activity__head')].findIndex(head => head.getAttribute('aria-label').includes('1 team message')));
+    assert.ok(reportRun >= 0, 'the team report joins a run');
+    await check(index => document.querySelectorAll('.tr-activity__head')[index].click(), reportRun);
+    await until(() => Boolean(document.querySelector('[data-timeline-id="worker-report"]')), 'the team report is in its run');
+    await check(index => document.querySelectorAll('.tr-activity__head')[index].click(), reportRun);
     await check(() => window.loadingFixture.addTeam());
     await until(() => window.loadingFixture.teams.has('second-worker'), 'new team subscription missing');
     assert.equal(await check(loading), false, 'roster growth must not cover an already open document');

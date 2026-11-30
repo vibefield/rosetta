@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8"><title>Rosetta · The conversation view's bench</title>
+    <style>html, body, #root { margin: 0; height: 100%; } body { background: var(--vf-canvas-bg, #0e1116); }</style>
+    <script>
+      // React's commit hook, installed before React loads: it counts the turn
+      // components each commit renders. A fiber that is the same object as at the
+      // last commit was not visited; one visited and flagged with performed work ran.
+      (() => {
+        const PERFORMED_WORK = 1;
+        const previousByRoot = new WeakMap();
+        const counts = { turns: 0, commits: 0 };
+        window.convRenders = {
+          reset() { counts.turns = 0; counts.commits = 0; },
+          read() { return { ...counts }; },
+        };
+        window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+          supportsFiber: true,
+          isDisabled: false,
+          renderers: new Map(),
+          inject: () => 1,
+          checkDCE() {},
+          onCommitFiberUnmount() {},
+          onPostCommitFiberRoot() {},
+          onCommitFiberRoot(_renderer, root) {
+            const previous = previousByRoot.get(root) ?? new Set();
+            const current = new Set();
+            const stack = [root.current];
+            counts.commits += 1;
+            while (stack.length > 0) {
+              const fiber = stack.pop();
+              if (typeof fiber.type === "function" && fiber.type.name === "ConversationTurnView") {
+                current.add(fiber);
+                if (!previous.has(fiber) && (fiber.flags & PERFORMED_WORK) !== 0) counts.turns += 1;
+              }
+              if (fiber.sibling !== null) stack.push(fiber.sibling);
+              if (fiber.child !== null) stack.push(fiber.child);
+            }
+            previousByRoot.set(root, current);
+          },
+        };
+      })();
+    </script>
+  </head>
+  <body><div id="root"></div><script type="module" src="./conversation-bench.fixture.jsx"></script></body>
+</html>

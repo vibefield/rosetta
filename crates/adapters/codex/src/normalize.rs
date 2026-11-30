@@ -144,6 +144,11 @@ pub struct CodexState {
     /// hundreds of meaningless transcript rows themselves.
     #[serde(default)]
     running_processes: BTreeMap<String, CanonicalCall>,
+    /// The open turn's id, from `task_started` or the turn's `turn_context`,
+    /// until its `task_complete` or `turn_aborted` (crate::turns). A
+    /// checkpoint taken mid-turn keeps it, so a resumed suffix joins the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) turn: Option<String>,
 }
 
 /// Ingest one rollout line. `stream_id` names the layout stream for drift
@@ -220,6 +225,11 @@ pub fn ingest_line(
     }
 
     let status = project(ctx, state, stream_id, &record, ts, &mut ops);
+    crate::turns::group_rows(
+        state,
+        record_discriminator(&record, ctx).as_deref(),
+        &mut ops,
+    );
     if state.shared_history && state.origin_thread != state.thread_id {
         ops.retain(|op| {
             !matches!(
@@ -389,6 +399,7 @@ pub(crate) fn turn_context(state: &mut CodexState, turn: &TurnContext) {
     if let Some(cwd) = turn.cwd.as_deref() {
         state.tool_cwd = Some(cwd.to_owned());
     }
+    crate::turns::open(state, turn.turn_id.as_deref());
 }
 
 /// Conversation items — the timeline rows.
@@ -1273,6 +1284,21 @@ fn event_msg(
             LineStatus::Parsed
         }
         "item_completed" => item_completed(ctx, stream_id, event, ts, ops),
+        // A turn's bounds (crate::turns).
+        "task_started" => {
+            crate::turns::open(state, event.turn_id.as_deref());
+            LineStatus::Parsed
+        }
+        "task_complete" | "turn_aborted" => {
+            let discriminator = ordinal
+                .map(|ordinal| format!("rollout#{ordinal}"))
+                .or_else(|| {
+                    ctx.src_offset
+                        .map(|offset| format!("rollout-offset#{offset}"))
+                });
+            crate::turns::end(ctx, state, event, discriminator.as_deref(), ts, ops);
+            LineStatus::Parsed
+        }
         _ => undeclared(
             ctx,
             stream_id,

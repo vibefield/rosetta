@@ -17,6 +17,7 @@ import { useMemo } from "react";
 import type { SessionRow, TimelineEntry } from "@vibefield/rosetta-protocol";
 import type { DayEntry, DocumentOptions, Sitting, Turn } from "../../lib/transcript";
 import { calendarDayKey, dayList, documentTurns, sittings } from "../../lib/transcript";
+import { drawsNoMarker } from "../../lib/transcript/turns";
 import type { PlannedSitting } from "./document-plan";
 import { documentPlan } from "./document-plan";
 
@@ -66,16 +67,41 @@ function buildRepresentatives(turns: readonly Turn[]): Map<string, string> {
   return map;
 }
 
-function buildGaps(rows: readonly TimelineEntry[]): Map<string, number> {
-  const gaps = new Map<string, number>();
-  const previousBySession = new Map<string, number>();
-  for (const row of rows) {
+/** What the model reads off the rows in one pass, in order: the rows drawn, and the gaps. */
+interface RowsRead {
+  /** A copy: a caller may grow its own array after a call. */
+  readonly rows: readonly TimelineEntry[];
+  /** The rows drawn (a finished end is not), which the sittings are cut over. */
+  readonly drawn: readonly TimelineEntry[];
+  readonly gaps: ReadonlyMap<string, number>;
+  /** Each session's last ordinal. */
+  readonly previous: ReadonlyMap<string, number>;
+}
+
+/** The last read of each conversation's rows, by its first row (2026-11-29, the reader's arrival cost). */
+const rowsRead = new WeakMap<TimelineEntry, RowsRead>();
+
+/** The rows drawn and the gaps. Both are read in order and carry nothing back,
+ * so rows that extend the rows read last read only the rows that arrived. */
+function readRows(rows: readonly TimelineEntry[]): RowsRead {
+  const head = rows[0];
+  const held = head === undefined ? undefined : rowsRead.get(head);
+  const resumes = held !== undefined && held.rows.length <= rows.length &&
+    held.rows.every((row, index) => row === rows[index]);
+  const drawn = resumes ? held.drawn.slice() : [];
+  const gaps = new Map(resumes ? held.gaps : []);
+  const previousBySession = new Map(resumes ? held.previous : []);
+  for (let index = resumes ? held.rows.length : 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (!drawsNoMarker(row)) drawn.push(row);
     const previous = previousBySession.get(row.session_id);
     const missing = previous === undefined ? 0 : row.ordinal - previous - 1;
     if (missing > 0) gaps.set(row.timeline_id, missing);
     previousBySession.set(row.session_id, row.ordinal);
   }
-  return gaps;
+  const read: RowsRead = { rows: rows.slice(), drawn, gaps, previous: previousBySession };
+  if (head !== undefined) rowsRead.set(head, read);
+  return read;
 }
 
 export function transcriptModel(
@@ -86,9 +112,13 @@ export function transcriptModel(
   options: DocumentOptions = {},
 ): TranscriptModel {
   // Sittings first: a run never straddles a pill, so the turns are cut at
-  // every sitting's first row (`cutBefore`) before they are folded.
-  const list = sittings(rows, now);
-  const gaps = buildGaps(rows);
+  // every sitting's first row (`cutBefore`) before they are folded. They are
+  // cut over the rows the reader draws: a turn that finished draws nothing,
+  // so it opens no sitting, is counted in none and is no day's target, and a
+  // pause is measured from the last row drawn before it.
+  const read = readRows(rows);
+  const list = sittings(read.drawn, now);
+  const gaps = new Map(read.gaps);
   const cutBefore = new Set(
     [...(options.cutBefore ?? gaps.keys()), ...list
       .slice(1)
@@ -105,9 +135,34 @@ export function transcriptModel(
     sittings: list,
     days: dayList(list),
     plan: documentPlan(turns, list),
-    representatives: buildRepresentatives(turns),
+    representatives: new DrawnBy(() => buildRepresentatives(turns)),
     gaps,
   };
+}
+
+/** The representative map, built the first time it is read (2026-11-29, the
+ * reader's arrival cost). Only a landing reads it (a search hit, a meta link, a
+ * team message), so an arriving row derives no map over every row of the
+ * document; the first landing pays for it once per document. */
+class DrawnBy implements ReadonlyMap<string, string> {
+  #built: Map<string, string> | null = null;
+  readonly #build: () => Map<string, string>;
+  constructor(build: () => Map<string, string>) {
+    this.#build = build;
+  }
+  get #map(): Map<string, string> {
+    return (this.#built ??= this.#build());
+  }
+  get size(): number { return this.#map.size; }
+  get(key: string): string | undefined { return this.#map.get(key); }
+  has(key: string): boolean { return this.#map.has(key); }
+  forEach(each: (value: string, key: string, map: ReadonlyMap<string, string>) => void, self?: unknown): void {
+    this.#map.forEach((value, key) => each.call(self, value, key, this));
+  }
+  entries(): MapIterator<[string, string]> { return this.#map.entries(); }
+  keys(): MapIterator<string> { return this.#map.keys(); }
+  values(): MapIterator<string> { return this.#map.values(); }
+  [Symbol.iterator](): MapIterator<[string, string]> { return this.#map[Symbol.iterator](); }
 }
 
 export function useTranscriptModel(

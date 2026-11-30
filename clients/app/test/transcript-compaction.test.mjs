@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import fs from "node:fs";
 import ts from "typescript";
 import * as transcript from "../../room/src/lib/transcript/index.ts";
+import * as turns from "../../room/src/lib/transcript/turns.ts";
 import { documentPlan } from "../../room/src/components/transcript/document-plan.ts";
 import { entry, inline, shell } from "./support/ledger-fixtures.mjs";
 
@@ -14,6 +15,7 @@ const exports = {};
 new Function("require", "exports", outputText)((name) => {
   if (name === "react") return {};
   if (name === "../../lib/transcript") return transcript;
+  if (name === "../../lib/transcript/turns") return turns;
   if (name === "./document-plan") return { documentPlan };
   throw new Error(`Unexpected dependency: ${name}`);
 }, exports);

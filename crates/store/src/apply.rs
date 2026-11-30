@@ -288,6 +288,7 @@ pub(crate) use bulk_reconcile::{
 pub use bulk_reconcile::{ResolvedSession, WithheldFacts};
 pub(crate) use drift::DriftCache;
 use drift::apply_drift;
+pub(crate) use metadata::retain_changing_metadata;
 use metadata::{apply_project, apply_runtime, apply_session, apply_session_title};
 pub(crate) use ram_reconcile::RamReconciliationBuffer;
 pub(crate) use rows::{BULK_MAINTENANCE, LIVE_MAINTENANCE, Maintenance};

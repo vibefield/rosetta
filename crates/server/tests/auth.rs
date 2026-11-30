@@ -1002,6 +1002,7 @@ async fn every_allow_listed_route_is_a_real_route_a_grant_opens() {
             .replace("{timeline_id}", "t1")
             .replace("{revision}", "1")
             .replace("{publication_id}", "missing")
+            .replace("{key}", "k1")
             .replace("{name}", "00.png");
         // Past the credential check: the handler answers (200, 404, or a
         // plain GET on an upgrade route), never 401.
@@ -1062,14 +1063,27 @@ async fn without_a_key_grants_are_refused_and_without_a_token_nothing_changes() 
     }
     let (mut socket, _) = open.ws("/ws/meta", &[]).await.unwrap();
     assert_greets(&mut socket).await;
-    // CORS is byte-for-byte what it was.
+    // CORS exposes the protocol header and a member's ranged answer, and
+    // nothing of the bearer's: no refusal reason, no challenge.
     let app = open
         .get("/api/status", &[("origin", "rosetta://app")])
         .await;
     assert_eq!(app.status, 200);
+    let exposed = app
+        .header("access-control-expose-headers")
+        .unwrap()
+        .to_ascii_lowercase();
+    let mut names: Vec<&str> = exposed.split(',').map(str::trim).collect();
+    names.sort_unstable();
     assert_eq!(
-        app.header("access-control-expose-headers"),
-        Some("x-rosetta-protocol-version")
+        names,
+        [
+            "accept-ranges",
+            "content-range",
+            "etag",
+            "x-rosetta-protocol-version",
+        ],
+        "{exposed}"
     );
     // The Origin rule without extra origins: the VibeField shell is foreign.
     for origin in [SHELL, FOREIGN, "null"] {

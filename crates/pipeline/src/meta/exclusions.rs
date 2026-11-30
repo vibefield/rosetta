@@ -14,13 +14,16 @@ use crate::{CwdExclusions, PipelineError};
 /// Older disk cold loads can already hold an unfinished source when a new
 /// start excludes it. Retain its rows/fence, but stop waiting for its capture
 /// at publication. Sources absent from today's walk use retained metadata.
+///
+/// `excluded` are the sessions this pass withheld, by a folder policy or by
+/// a selection alike: an unfinished source of any of them is retired too.
 pub(super) fn retire_interrupted_sources(
     runtime_id: &str,
     store: &mut Store,
     policy: &CwdExclusions,
     excluded: &BTreeSet<String>,
 ) -> Result<(), PipelineError> {
-    if policy.is_empty() {
+    if policy.is_empty() && excluded.is_empty() {
         return Ok(());
     }
     for (cursor, session, checkpoint) in queries::incomplete_cursors(store.conn(), runtime_id)? {
@@ -39,6 +42,10 @@ pub(super) fn retire_interrupted_sources(
 #[derive(Debug, Default)]
 pub(super) struct CwdAdmission {
     policy: CwdExclusions,
+    /// A selection applies to the pass. No folder may be excluded, and each
+    /// source's links are learned all the same: a selection judges a session
+    /// by its root.
+    selecting: bool,
     excluded: BTreeSet<String>,
     pub(super) parents: BTreeMap<String, BTreeSet<String>>,
 }
@@ -51,8 +58,17 @@ impl CwdAdmission {
         }
     }
 
+    /// Learn every source's parent and root links, whatever the folder
+    /// policy: the pass is under a selection.
+    pub(super) fn selecting(mut self) -> Self {
+        self.selecting = true;
+        self
+    }
+
+    /// Neither a folder policy nor a selection applies: nothing is withheld
+    /// from the pass, and nothing needs learning.
     pub(super) fn is_empty(&self) -> bool {
-        self.policy.is_empty()
+        self.policy.is_empty() && !self.selecting
     }
 
     pub(super) fn excludes_cwd(&self, cwd: Option<&str>) -> bool {
@@ -98,7 +114,7 @@ impl CwdAdmission {
         output: &mut MetaOutput,
         store: &Store,
     ) -> Result<BTreeSet<String>, PipelineError> {
-        if self.is_empty() {
+        if self.policy.is_empty() {
             return Ok(BTreeSet::new());
         }
         for row in &output.sessions {
@@ -138,41 +154,55 @@ impl CwdAdmission {
         if self.excluded.is_empty() {
             return Ok(self.excluded.clone());
         }
-
-        output
-            .files
-            .retain(|file| !self.excluded.contains(&file.session_id));
-
-        // Keep placeholders only when an admitted public source needs them.
-        // An excluded child must not leave a phantom parent/project behind.
-        let mut needed = BTreeSet::new();
-        let mut pending: Vec<_> = output
-            .files
-            .iter()
-            .filter(|file| !file.ledger_only)
-            .map(|file| file.session_id.clone())
-            .collect();
-        while let Some(id) = pending.pop() {
-            if self.excluded.contains(&id) || !needed.insert(id.clone()) {
-                continue;
-            }
-            if let Some(parents) = self.parents.get(&id) {
-                pending.extend(parents.iter().cloned());
-            }
-        }
-        output.sessions.retain(|row| needed.contains(&row.id));
-        output.session_positions = output
-            .sessions
-            .iter()
-            .enumerate()
-            .map(|(index, row)| (row.id.clone(), index))
-            .collect();
-        output.project_hints.retain(|id, _| needed.contains(id));
-        output
-            .ops
-            .retain(|(owner, _)| owner.as_ref().is_none_or(|id| needed.contains(id)));
-        // Store and ledger rows are intentionally untouched. This is retirement
-        // of capture; archived history remains readable and rebuildable.
+        withhold(output, &self.excluded, &self.parents);
         Ok(self.excluded.clone())
     }
+}
+
+/// Drop from an unpublished pass everything of the sessions in `withheld`:
+/// their sources, their rows, their project hints and their ops. `parents`
+/// are each session's parent and root links, by session id.
+///
+/// Whatever withholds a session from a pass goes through this one drop, so a
+/// withheld session never leaves a source to capture, a row, or a row made
+/// only to stand in for its ancestor.
+pub(super) fn withhold(
+    output: &mut MetaOutput,
+    withheld: &BTreeSet<String>,
+    parents: &BTreeMap<String, BTreeSet<String>>,
+) {
+    output
+        .files
+        .retain(|file| !withheld.contains(&file.session_id));
+
+    // Keep placeholders only when an admitted public source needs them.
+    // A withheld child must not leave a phantom parent/project behind.
+    let mut needed = BTreeSet::new();
+    let mut pending: Vec<_> = output
+        .files
+        .iter()
+        .filter(|file| !file.ledger_only)
+        .map(|file| file.session_id.clone())
+        .collect();
+    while let Some(id) = pending.pop() {
+        if withheld.contains(&id) || !needed.insert(id.clone()) {
+            continue;
+        }
+        if let Some(parents) = parents.get(&id) {
+            pending.extend(parents.iter().cloned());
+        }
+    }
+    output.sessions.retain(|row| needed.contains(&row.id));
+    output.session_positions = output
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (row.id.clone(), index))
+        .collect();
+    output.project_hints.retain(|id, _| needed.contains(id));
+    output
+        .ops
+        .retain(|(owner, _)| owner.as_ref().is_none_or(|id| needed.contains(id)));
+    // Store and ledger rows are intentionally untouched. This is retirement
+    // of capture; archived history remains readable and rebuildable.
 }

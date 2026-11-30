@@ -13,6 +13,7 @@
 //! @atlas layer agents · domain normalize
 
 pub mod adapter;
+mod bound;
 pub mod normalize;
 pub mod raw;
 pub mod spec;

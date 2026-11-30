@@ -439,10 +439,14 @@ function SessionTranscript({
   }, [targetTimelineId, targetIsMeta, metaFocus, session, feed, model, onFocusConsumed, onReceipt, reader]);
 
   // The pill pins while the reader is inside its day, and returns to its
-  // hairline the moment that day scrolls back into view.
+  // hairline the moment that day scrolls back into view. The pills are stamped
+  // again when the sittings drawn change, and as the column scrolls: a row that
+  // arrives inside the last sitting moves no pill, so it reads none of them
+  // (2026-11-29, the reader's arrival cost).
+  const pillKeys = model.plan.map((entry) => entry.sitting.key).join("\u0000");
   useEffect(() => {
     markStuckPills(scrollRef.current);
-  }, [model.plan]);
+  }, [pillKeys]);
 
   // A session the import has not reached has no messages to count and no
   // activity to range over yet: the head says so instead.

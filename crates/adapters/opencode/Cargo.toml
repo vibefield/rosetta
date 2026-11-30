@@ -10,5 +10,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+rosetta-capture = { path = "../../capture", features = ["statement-audit"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile.workspace = true
 walkdir.workspace = true

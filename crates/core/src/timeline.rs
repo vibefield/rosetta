@@ -311,6 +311,14 @@ wire_enum!(RuntimeErrorKind {
     Tool,
     Unknown,
 });
+// How one turn ended, as the agent's own record says it: the reply was
+// complete, the turn failed (an API error in place of a reply), or the person
+// stopped it. A turn that recorded no end has no such notice.
+wire_enum!(TurnEndOutcome {
+    Finished,
+    Failed,
+    Stopped
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -714,6 +722,14 @@ pub enum Notice {
         kind: RuntimeErrorKind,
         summary: String,
     },
+    /// The end of a turn, projected from what the agent already writes: a
+    /// `system` row after the turn's last row. `reason` is the agent's own
+    /// words for a failure or a stop, at most [`FAILURE_SUMMARY_MAX_BYTES`].
+    /// When a turn records several ends, the last one stands.
+    TurnEnded {
+        outcome: TurnEndOutcome,
+        reason: Option<String>,
+    },
 }
 
 impl Notice {
@@ -760,6 +776,13 @@ impl Notice {
             }
             Self::RuntimeError { summary, .. } => {
                 required_bounded("runtime error summary", summary, FAILURE_SUMMARY_MAX_BYTES)?;
+            }
+            Self::TurnEnded { reason, .. } => {
+                bounded_option(
+                    "turn end reason",
+                    reason.as_deref(),
+                    FAILURE_SUMMARY_MAX_BYTES,
+                )?;
             }
         }
         Ok(())
@@ -5650,6 +5673,76 @@ mod tests {
         assert!(lanes.target.contains("w2-docs"));
         assert!(lanes.target.contains("refinement"));
         assert!(lanes.target.contains("task-22"));
+    }
+
+    fn turn_ended(outcome: TurnEndOutcome, reason: Option<&str>) -> Notice {
+        Notice::TurnEnded {
+            outcome,
+            reason: reason.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_turn_end_is_a_notice_with_its_outcome_and_reason() {
+        for (notice, json) in [
+            (
+                turn_ended(TurnEndOutcome::Finished, None),
+                r#"{"type":"turn_ended","outcome":"finished","reason":null}"#,
+            ),
+            (
+                turn_ended(TurnEndOutcome::Failed, Some("API Error: 529 Overloaded")),
+                r#"{"type":"turn_ended","outcome":"failed","reason":"API Error: 529 Overloaded"}"#,
+            ),
+            (
+                turn_ended(TurnEndOutcome::Stopped, None),
+                r#"{"type":"turn_ended","outcome":"stopped","reason":null}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&notice).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Notice>(json).unwrap(), notice);
+            assert!(notice.validate().is_ok());
+        }
+
+        let row = base(TimelineBody::Notice {
+            notice: turn_ended(TurnEndOutcome::Failed, Some("API Error: 529 Overloaded")),
+        });
+        let wire = serde_json::to_string(&row).unwrap();
+        assert!(wire.contains(
+            r#""body":{"type":"notice","notice":{"type":"turn_ended","outcome":"failed","reason":"API Error: 529 Overloaded"}}"#
+        ));
+        assert_eq!(serde_json::from_str::<TimelineEntry>(&wire).unwrap(), row);
+        assert!(row.validate().is_ok());
+        assert_eq!(
+            row.search_lanes(),
+            SearchLanes::default(),
+            "a turn's end is a marker, never searchable prose"
+        );
+    }
+
+    #[test]
+    fn a_turn_end_reason_is_bounded_like_a_failure_summary() {
+        let kept = "a".repeat(FAILURE_SUMMARY_MAX_BYTES);
+        assert!(
+            turn_ended(TurnEndOutcome::Failed, Some(&kept))
+                .validate()
+                .is_ok()
+        );
+        let refused = "a".repeat(FAILURE_SUMMARY_MAX_BYTES + 1);
+        assert_eq!(refused.len(), 513);
+        let notice = turn_ended(TurnEndOutcome::Failed, Some(&refused));
+        assert!(matches!(
+            notice.validate(),
+            Err(CanonicalError::Overflow {
+                bytes: 513,
+                limit: 512,
+                ..
+            })
+        ));
+        assert!(
+            base(TimelineBody::Notice { notice }).validate().is_err(),
+            "a row carrying the notice is refused with it"
+        );
+        assert!(turn_ended(TurnEndOutcome::Stopped, None).validate().is_ok());
     }
 
     #[test]

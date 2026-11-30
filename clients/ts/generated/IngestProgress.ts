@@ -7,12 +7,12 @@ import type { RuntimeBackfill } from "./RuntimeBackfill";
 /**
  * The ingest block on [`DaemonStatus`]: phase, first-pass boundary, and meters.
  */
-export type IngestProgress = { phase: IngestPhase,
+export type IngestProgress = { phase: IngestPhase, 
 /**
  * Cold-run controls and execution state, independent of work phase.
  * Absent on older daemons, static readers, and metadata-audit mode.
  */
-run?: Ingestion | null,
+run?: Ingestion | null, 
 /**
  * Unix milliseconds when this process finished publishing the first
  * bounded metadata pass for all active runtimes. Sessions and projects
@@ -22,11 +22,11 @@ run?: Ingestion | null,
  * metadata pass, including on warm starts. Null until that boundary;
  * older daemons omit the field, which means the boundary is unknown.
  */
-metadata_ready_at?: number | null,
+metadata_ready_at?: number | null, 
 /**
  * Installed runtimes in serve order.
  */
-runtimes: Array<RuntimeBackfill>,
+runtimes: Array<RuntimeBackfill>, 
 /**
  * The ProgressBoard's per-project fold, largest plans first. Empty
  * until the skims settle the plan, and absent from daemons that

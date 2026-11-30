@@ -1,7 +1,8 @@
 //! A fresh RAM import into an existing `.assets` (the user deleted only the
-//! `.sqlite`) prunes the image members and rendition caches its new rows do
-//! not name, right after publication and before live work; everything else
-//! in the directory, every member those rows name and their caches stay.
+//! `.sqlite`) prunes the members of every kind and the rendition caches its
+//! new rows do not name, right after publication and before live work; every
+//! member those rows name, their caches and every file that is not a member
+//! stay.
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -50,7 +51,7 @@ fn fresh_serve(home: &Path, db: &Path) -> String {
         "stdout:\n{}\nstderr:\n{stderr}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(!stderr.contains("image cache cleanup deferred"), "{stderr}");
+    assert!(!stderr.contains("member cleanup deferred"), "{stderr}");
     stderr
 }
 
@@ -149,14 +150,22 @@ fn a_fresh_import_prunes_what_the_deleted_projection_left() {
     let assets = rosetta_store::assets::asset_root(&db);
     std::fs::create_dir_all(assets.join(".live-images-v1/abc")).unwrap();
     let digest = |seed: char| seed.to_string().repeat(64);
+    // A member of any kind its rows do not name goes: since every member is
+    // swept, a text, a video, a PDF, a page and a document go with the
+    // pictures.
     let stale = [
         format!("{}.webp", digest('a')),
         format!("{}.png", digest('b')),
         format!("{}.image-v1-tile.webp", digest('a')),
         format!("{}.image-v0-rail.webp", digest('c')),
+        format!("{}.txt", digest('d')),
+        format!("{}.mp4", digest('e')),
+        format!("{}.pdf", digest('f')),
+        format!("{}.html", digest('9')),
+        format!("{}.json", digest('8')),
     ];
     let kept = [
-        format!("{}.txt", digest('d')),
+        format!("{}.webm", digest('7')),
         ".image-in-flight".to_string(),
         ".live-images-v1/abc/tile.webp".to_string(),
     ];

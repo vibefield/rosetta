@@ -30,7 +30,10 @@ try {
   assert.equal(await check(() => document.querySelectorAll('.tr-activity__head').length), 1);
   assert.equal(await check(() => document.querySelector('.tr-activity__head').textContent.includes('Loading team activity')), true);
   await check(() => window.historyFixture.releaseTeam());
-  await until(() => document.querySelector('[data-timeline-id="recent-team"]'), 'covered team message');
+  // A closed fold mounts none of its rows: the team is seen arriving by the
+  // fold's words and by its rail, whose figures name the row each came from.
+  await until(() => !document.querySelector('.tr-activity__head').textContent.includes('Loading team activity')
+    && document.querySelector('.tr-activity > .tr-attachments figure[data-attachment-id^="worker:recent-team:"]') !== null, 'covered team message');
   assert.equal(await check(() => Boolean(document.querySelector('[data-timeline-id="old-team"]'))), false, 'no earlier team-only fold');
   assert.equal(await check(() => Boolean(document.querySelector('.tr-sub__head'))), false, 'no older worker disclosure before its surrounding chat');
   assert.equal(await check(() => document.querySelectorAll('.tr-activity > .tr-attachments').length), 1, 'images remain outside closed fold');
@@ -50,6 +53,8 @@ try {
   assert.equal(await check(() => document.activeElement === window.originalGroup.querySelector('.tr-activity__head')), true, 'keyboard focus survives prepend');
   assert.equal(await check(() => window.originalGroup.querySelector('.tr-activity__head').getAttribute('aria-expanded')), 'true');
   assert.equal(await check(() => Boolean(document.querySelector('[data-timeline-id="old-team"]'))), false);
+  assert.equal(await check(() => Boolean(document.querySelector('[data-timeline-id="recent-team"]'))), true, 'covered team message, the fold open');
+  assert.equal(await check(() => Boolean(document.querySelector('.tr-sub__head'))), false, 'no older worker disclosure before its surrounding conversation, the fold open');
 
   // An out-of-window team search loads its surrounding conversation before landing.
   await check(() => window.historyFixture.seek('old-team'));

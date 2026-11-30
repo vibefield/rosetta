@@ -14,6 +14,8 @@ let package = Package(
   targets: [
     .target(name: "RosettaClient", path: "clients/swift/Sources/RosettaClient"),
     .testTarget(
-      name: "RosettaClientTests", dependencies: ["RosettaClient"], path: "clients/swift/Tests/RosettaClientTests"),
+      name: "RosettaClientTests", dependencies: ["RosettaClient"], path: "clients/swift/Tests/RosettaClientTests",
+      // The tests read their fixtures where they are committed, by path: nothing is bundled.
+      exclude: ["Fixtures"]),
   ]
 )

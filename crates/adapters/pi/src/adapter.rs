@@ -4,7 +4,7 @@ use std::any::Any;
 
 use rosetta_adapter_support::GroundTruthDoc;
 use rosetta_adapter_support::adapter::{
-    AgentAdapter, FileStat, LineOutcome, NormalizeCtx, SkimResult, StreamDriver,
+    AgentAdapter, FileStat, LineOutcome, NamedPath, NormalizeCtx, SkimResult, StreamDriver,
 };
 use rosetta_core::rows::{SessionRole, TitleKind};
 use serde_json::Value;
@@ -147,6 +147,32 @@ impl AgentAdapter for PiAdapter {
         ctx.state = Some(state);
         outcome
     }
+
+    /// A session's file is named for it:
+    /// `agent/sessions/<dir>/<timestamp>_<id>.jsonl`. The name gives the
+    /// session's own id and no tree: a fork names its parent only inside its
+    /// header, so a fork is never found from its parent's name. Folders are
+    /// not named (the `<dir>` spelling of a working folder is lossy).
+    fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+        let id = session_path_id(relative_path)?;
+        Some(NamedPath {
+            owner: id.to_owned(),
+            session: Some(id.to_owned()),
+            confirm: false,
+        })
+    }
+}
+
+/// The id a session file's own path gives, for a path of the session stream's
+/// shape alone (`agent/sessions/<dir>/<file>.jsonl`).
+fn session_path_id(relative_path: &str) -> Option<&str> {
+    let mut parts = relative_path.split('/');
+    let shape = parts.next()? == "agent"
+        && parts.next()? == "sessions"
+        && !parts.next()?.is_empty()
+        && parts.next()?.ends_with(".jsonl")
+        && parts.next().is_none();
+    shape.then(|| native_id_from_session_path(relative_path))?
 }
 
 fn parse_known(line: &[u8]) -> Option<KnownRecord> {
@@ -293,5 +319,32 @@ mod tests {
         let text = header("header-id");
         let skim = PiAdapter.skim("settings", &stat(text.len()), text.as_bytes(), b"");
         assert_empty(&skim);
+    }
+
+    #[test]
+    fn a_session_file_is_named_for_its_own_session_alone() {
+        use rosetta_adapter_support::adapter::{NamedPath, ProjectTakeIn};
+        assert_eq!(
+            PiAdapter.named_path(PATH),
+            Some(NamedPath {
+                owner: "path-id".into(),
+                session: Some("path-id".into()),
+                confirm: false,
+            })
+        );
+        // A fork's name says nothing of its parent: it is its own tree.
+        let fork = "agent/sessions/--work--/2026-08-25T05-29-07Z_fork-id.jsonl";
+        assert_eq!(PiAdapter.named_path(fork).unwrap().owner, "fork-id");
+        for unnamed in [
+            "agent/settings.json",
+            "agent/sessions/--work--/no-id.jsonl",
+            "agent/sessions/--work--/2026-08-25T05-29-06Z_.jsonl",
+            "agent/sessions/2026-08-25T05-29-06Z_flat.jsonl",
+            "agent/sessions/--work--/deeper/2026-08-25T05-29-06Z_deep.jsonl",
+            "elsewhere/sessions/--work--/2026-08-25T05-29-06Z_x.jsonl",
+        ] {
+            assert_eq!(PiAdapter.named_path(unnamed), None, "{unnamed}");
+        }
+        assert_eq!(PiAdapter.project_take_in(), ProjectTakeIn::None);
     }
 }

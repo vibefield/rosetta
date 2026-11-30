@@ -2,11 +2,12 @@
 //! metadata skimming, and normalization routing lives here.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 
 use rosetta_adapter_support::GroundTruthDoc;
 use rosetta_adapter_support::adapter::{
-    AgentAdapter, FileStat, LineOutcome, NormalizeCtx, SkimResult, SnapshotPlan, SnapshotQuery,
-    StreamDriver,
+    AgentAdapter, BoundPlan, FileStat, LineOutcome, NamedPath, NormalizeCtx, SkimResult,
+    SnapshotPlan, SnapshotQuery, StreamDriver,
 };
 use rosetta_core::rows::{SessionRole, TitleKind};
 use serde_json::Value;
@@ -198,6 +199,32 @@ impl AgentAdapter for CopilotAdapter {
         ctx.state = Some(state);
         outcome
     }
+
+    /// A session's folder is named for it: `session-state/<id>/events.jsonl`
+    /// and `session-state/<id>/workspace.yaml`. The name gives the session's
+    /// own id and no tree: a detached child names its parent only inside its
+    /// events, so it is never found from its parent's name. Folders are not
+    /// named: nothing on disk is keyed by a working folder.
+    fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+        let id = session_from_path(relative_path)?;
+        Some(NamedPath {
+            owner: id.to_owned(),
+            session: Some(id.to_owned()),
+            confirm: false,
+        })
+    }
+
+    /// The session store is shared by every session: a pass that opens only
+    /// chosen sessions lists the store's sessions among the chosen ids alone,
+    /// through the usage table's session index. It names no parent and no
+    /// working folder, so it has no children or folder statement.
+    fn bound_plan(&self, stream_id: &str, _tables: &BTreeSet<String>) -> Option<BoundPlan> {
+        (stream_id == spec::SESSION_STORE).then(|| BoundPlan {
+            sessions_sql: USAGE_SESSIONS_BOUND_SQL.to_owned(),
+            children_sql: None,
+            folders_sql: None,
+        })
+    }
 }
 
 /// Only GitHub-metered sessions are listed: an unmetered (BYOK) session's
@@ -209,6 +236,18 @@ const USAGE_SESSIONS_SQL: &str = "\
            MAX(created_at) AS last_at \
     FROM assistant_usage_events \
     WHERE total_nano_aiu > 0 \
+    GROUP BY session_id \
+    ORDER BY session_id";
+
+/// [`USAGE_SESSIONS_SQL`] for the ids in `?1` alone: the same columns,
+/// aliases, filter and order.
+const USAGE_SESSIONS_BOUND_SQL: &str = "\
+    SELECT session_id AS native_session_id, \
+           MIN(created_at) AS first_at, \
+           MAX(created_at) AS last_at \
+    FROM assistant_usage_events \
+    WHERE session_id IN (SELECT value FROM json_each(?1)) \
+      AND total_nano_aiu > 0 \
     GROUP BY session_id \
     ORDER BY session_id";
 

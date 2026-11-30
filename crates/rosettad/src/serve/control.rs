@@ -7,11 +7,10 @@ use super::*;
 use rosetta_server::ingestion::{IngestionControl, IngestionPhase, IngestionState};
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run_fresh(
+pub(crate) fn run_fresh(
     flags: &Flags,
     db: &Path,
-    adapters: &[&'static dyn rosetta_adapter_support::AgentAdapter],
-    enrollment: Option<&Enrollment>,
+    census: crate::stores::sources::Census<'_>,
     targets: &[RuntimeTarget],
     consented: &BTreeSet<String>,
     generation_consented: &BTreeSet<String>,
@@ -30,6 +29,8 @@ pub(super) fn run_fresh(
     started: Instant,
     control: &ColdControl,
     commands: &commands::LedgerCommandReader,
+    turn: &super::turn::Turn,
+    reselects: Option<&crate::stores::reselect::Inbox>,
 ) -> Result<(Store, u64), String> {
     let public_ledgers = ledger_root(flags, db);
     let mut next_store = Some((store, temp));
@@ -72,6 +73,8 @@ pub(super) fn run_fresh(
                 started,
                 control,
                 attempt > 0,
+                turn,
+                reselects,
             )
         } else {
             run_fresh_fast_serve(
@@ -93,6 +96,8 @@ pub(super) fn run_fresh(
                 stop,
                 started,
                 control,
+                turn,
+                reselects,
             )
         };
         match outcome {
@@ -138,13 +143,7 @@ pub(super) fn run_fresh(
         recovering = true;
         // Rewalk on every resume; the saved watcher queue is not a source
         // inventory. Enrollment itself is still this process's loaded policy.
-        refreshed = Some(resolve_targets(
-            adapters,
-            &flags.home,
-            enrollment,
-            opts,
-            instrument,
-        )?);
+        refreshed = Some(census.targets(&flags.home, opts, instrument)?);
         health.ingest_reset_progress();
         for target in consented_targets(refreshed.as_ref().unwrap(), consented) {
             health.ingest_register(

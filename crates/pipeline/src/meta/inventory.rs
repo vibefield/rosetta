@@ -52,12 +52,16 @@ fn classify<'a>(
     }
 }
 
+/// `db` is what the databases answered the pick of a pass that opens only
+/// chosen sessions; such a pass reads of a database exactly what it opened
+/// then.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_inventory(
     adapter: &dyn AgentAdapter,
     runtime: &RuntimeRow,
     root: &Path,
     inventory: &[rosetta_capture::ScannedFile],
+    db: Option<&super::bound_db::DbSelection>,
     opts: &IngestOptions,
     instrument: &Instrument,
     threads: usize,
@@ -92,6 +96,9 @@ pub(super) fn read_inventory(
         },
         |next| -> Result<(), PipelineError> {
             for (file, entry) in inventory.iter().zip(&entries) {
+                // A stop ends the pass here, between two sources; the pool
+                // stops claiming sources once this returns.
+                opts.check_cancelled()?;
                 let (stream, driver) = match *entry {
                     Entry::Unclaimed => continue,
                     Entry::InventoryOnly => {
@@ -142,6 +149,7 @@ pub(super) fn read_inventory(
                             &file.relative_path,
                             file.size,
                             file.modified_ms,
+                            db,
                             report,
                             output,
                             instrument,
@@ -209,6 +217,14 @@ pub(super) fn read_inventory(
 /// sessions via the adapter's declared plan and admit each as a VIRTUAL
 /// source (`<db-path>#<native-id>`) — its own cursor, its own generation
 /// swaps, its own ledger entries, exactly like a file.
+///
+/// A pass that opens only chosen sessions (`output.take_in`) never copies
+/// the database: it reads it in place, a shared database by its bound
+/// session statement over exactly the sessions it opened when the pick asked
+/// it (`db`), a database of a session's own whole, refused, by its member's
+/// own key (`<db-path>#<owner>`), when it lists another session than its
+/// name gives ([`super::bound_db::taken_in_rows`]). Every other pass copies
+/// it whole, as always.
 #[allow(clippy::too_many_arguments)]
 fn admit_database(
     adapter: &dyn AgentAdapter,
@@ -219,6 +235,7 @@ fn admit_database(
     db_relative: &str,
     size: u64,
     modified_ms: i64,
+    db: Option<&super::bound_db::DbSelection>,
     report: &mut MetaReport,
     output: &mut MetaOutput,
     instrument: &Instrument,
@@ -230,22 +247,80 @@ fn admit_database(
             stream.id
         )));
     };
-    let outcome = instrument.time(Metric::SkimNanos, || {
-        rosetta_capture::snapshot_db(&root.join(db_relative))
-    })?;
-    let snapshot = match outcome {
-        rosetta_capture::SnapshotOutcome::Ready(snapshot) => snapshot,
-        // A racing writer or vanished db is the stream phase's problem.
-        rosetta_capture::SnapshotOutcome::Missing | rosetta_capture::SnapshotOutcome::Unstable => {
-            report.files_vanished += 1;
-            instrument.add(Metric::FilesVanished, 1);
-            return Ok(());
+    let rows = match &output.take_in {
+        Some(_) => {
+            use super::bound_db::TakenIn;
+            // Picked ids come with the databases' answer to the pick. Without
+            // it, nothing of the database is read.
+            let Some(db) = db else {
+                report.files_inventory_only += 1;
+                return Ok(());
+            };
+            match super::bound_db::taken_in_rows(
+                adapter,
+                root,
+                &stream.id,
+                db_relative,
+                db,
+                instrument,
+            )? {
+                TakenIn::Rows(rows) => rows,
+                // A racing writer or vanished db is the stream phase's
+                // problem, as for a copy.
+                TakenIn::Missing | TakenIn::Busy => {
+                    report.files_vanished += 1;
+                    instrument.add(Metric::FilesVanished, 1);
+                    return Ok(());
+                }
+                TakenIn::Unread => {
+                    report.files_inventory_only += 1;
+                    return Ok(());
+                }
+                // Read by its name and refused for what it holds, as a
+                // transcript whose content names another session is. It is
+                // refused by the key its member is rostered by, never by the
+                // database's own path: that key is what a later pass holds
+                // for it.
+                TakenIn::Refused(native) => {
+                    report.files_skimmed += 1;
+                    instrument.add(Metric::FilesSkimmed, 1);
+                    let key = adapter.database_owner(&stream.id, db_relative).map_or_else(
+                        || db_relative.to_owned(),
+                        |owner| format!("{db_relative}#{owner}"),
+                    );
+                    output
+                        .refused
+                        .push((key, ids::session_id(&runtime.id, &native)));
+                    return Ok(());
+                }
+            }
+        }
+        None => {
+            let outcome = instrument.time(Metric::SkimNanos, || {
+                rosetta_capture::snapshot_db(&root.join(db_relative))
+            })?;
+            let snapshot = match outcome {
+                rosetta_capture::SnapshotOutcome::Ready(snapshot) => snapshot,
+                // A racing writer or vanished db is the stream phase's problem.
+                rosetta_capture::SnapshotOutcome::Missing
+                | rosetta_capture::SnapshotOutcome::Unstable => {
+                    report.files_vanished += 1;
+                    instrument.add(Metric::FilesVanished, 1);
+                    return Ok(());
+                }
+            };
+            instrument.add(Metric::SqliteCopies, 1);
+            // The plan follows the tables of the copy it runs on.
+            let plan = adapter
+                .snapshot_plan_for_tables(&stream.id, &snapshot.tables()?)
+                .unwrap_or(plan);
+            snapshot.query_rows(&plan.sessions_sql, None)?
         }
     };
     report.files_skimmed += 1;
     instrument.add(Metric::FilesSkimmed, 1);
 
-    for row in snapshot.query_rows(&plan.sessions_sql, None)? {
+    for row in rows {
         let value: serde_json::Value = serde_json::from_str(&row).map_err(|error| {
             PipelineError::Config(format!("sessions_sql row is not an object: {error}"))
         })?;

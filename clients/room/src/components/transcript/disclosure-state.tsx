@@ -28,8 +28,12 @@ export function useRowDisclosure(key: string, initial = false): [boolean, (value
   return [open, setOpen];
 }
 
+/** A run's own override. It subscribes to that run's answer, not to the
+ * store's version, so one run's press re-renders that run alone. */
 export function useGroupDisclosure(keys: readonly string[], revision: number): [boolean | undefined, (open: boolean) => void] {
   const store = useContext(DisclosureContext);
-  useSyncExternalStore(store?.subscribe ?? subscribeNothing, store?.version ?? (() => 0), () => 0);
-  return [store?.group(keys, revision), (open) => store?.setGroup(keys, open, revision)];
+  const read = useCallback(() => store?.group(keys, revision), [store, keys, revision]);
+  const open = useSyncExternalStore(store?.subscribe ?? subscribeNothing, read, read);
+  const setOpen = useCallback((value: boolean) => store?.setGroup(keys, value, revision), [store, keys, revision]);
+  return [open, setOpen];
 }

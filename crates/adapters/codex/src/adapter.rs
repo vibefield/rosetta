@@ -1,11 +1,12 @@
 //! The `AgentAdapter` implementation — all codex knowledge stops here.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 
-use rosetta_adapter_support::GroundTruthDoc;
 use rosetta_adapter_support::adapter::{
     AgentAdapter, FileStat, LineOutcome, NormalizeCtx, SkimResult, SnapshotPlan, StreamDriver,
 };
+use rosetta_adapter_support::{BoundPlan, GroundTruthDoc, NamedPath, ProjectTakeIn};
 use rosetta_core::rows::{SessionRole, TitleKind};
 use serde_json::Value;
 
@@ -103,7 +104,14 @@ impl AgentAdapter for CodexAdapter {
         // renditions made after import (2026-11-01): legacy bundle refs stay
         // valid, so re-streaming every source is not worth it; a rebuild
         // converts them (docs/ARCHITECTURE.md).
-        22
+        // 23: rows are grouped by the turn Codex names (`task_started`,
+        // `turn_context`): a prompt `human_turn`, every other row the turn's
+        // `agent_cycle`; `task_complete` ends the turn finished and
+        // `turn_aborted` stopped, as a `turn_ended` row (crate::turns).
+        // Bumped, though it re-streams every source once: a turn read derives
+        // "cut off" from a LATER turn's end, so an appended rollout whose
+        // older turns were normalized without ends would read them wrongly.
+        23
     }
 
     fn html_artifact_hints(
@@ -144,6 +152,30 @@ impl AgentAdapter for CodexAdapter {
                 sql: "SELECT * FROM threads WHERE id = ?1".into(),
             }],
         })
+    }
+
+    /// The state database is read bound to chosen threads (`state_db`). A
+    /// rollout is never a database.
+    fn bound_plan(&self, stream_id: &str, tables: &BTreeSet<String>) -> Option<BoundPlan> {
+        (stream_id == spec::STATE_DB)
+            .then(|| crate::state_db::bound_plan(tables))
+            .flatten()
+    }
+
+    /// A rollout is its own thread's, whatever its form, by its name.
+    fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+        crate::storage::named_path(relative_path)
+    }
+
+    /// The source id a rollout's name carries: a later rollout continues an
+    /// earlier one it names by it.
+    fn transcript_source_id(&self, relative_path: &str) -> Option<String> {
+        crate::storage::source_id(relative_path)
+    }
+
+    /// A thread's working folder is a column of the state database.
+    fn project_take_in(&self) -> ProjectTakeIn {
+        ProjectTakeIn::Columns
     }
 
     fn snapshot_session(&self, stream_id: &str, row: &Value) -> SkimResult {

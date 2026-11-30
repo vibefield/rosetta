@@ -1,7 +1,14 @@
-//! Order-independent upserts for bounded runtime, project, and session facts.
+//! Order-independent upserts for bounded runtime, project, and session facts,
+//! and the judgement of which of them would change nothing
+//! ([`retain_changing_metadata`]), kept beside the SQL it must agree with.
 
-use rosetta_core::rows::{ProjectRow, RuntimeRow, SessionRow, SessionTitleRow, TitleKind};
-use rusqlite::{OptionalExtension, Transaction, params};
+use std::collections::{HashMap, HashSet};
+
+use rosetta_core::IngestOp;
+use rosetta_core::rows::{
+    Ms, ProjectRow, RuntimeRow, SessionDelegation, SessionRow, SessionTitleRow, TitleKind,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::StoreError;
 
@@ -185,4 +192,221 @@ fn select_session_title(
         src_cursor,
     ])?;
     Ok(())
+}
+
+/// The selected title as [`select_session_title`] meets it.
+struct StandingTitle {
+    title: Option<String>,
+    rank: i64,
+    at: Option<Ms>,
+    src_cursor: Option<i64>,
+}
+
+impl StandingTitle {
+    /// Whether [`select_session_title`] would replace this title with the
+    /// candidate: its UPDATE's condition, clause for clause. SQLite compares
+    /// the two texts bytewise (the column's BINARY collation), as `str` does.
+    fn yields_to(&self, title: &str, rank: i64, at: Ms, src_cursor: Option<i64>) -> bool {
+        let Some(current) = self.title.as_deref() else {
+            return true;
+        };
+        if rank != self.rank {
+            return rank > self.rank;
+        }
+        let Some(current_at) = self.at else {
+            return true;
+        };
+        at > current_at
+            || (at == current_at && title < current)
+            || (at == current_at
+                && title == current
+                && self.src_cursor.is_some()
+                && src_cursor.is_none())
+    }
+}
+
+/// One session row as [`apply_session`] meets it.
+struct StandingSession {
+    project_id: Option<String>,
+    cwd: Option<String>,
+    parent_session_id: Option<String>,
+    delegation: Option<String>,
+    root_session_id: String,
+    role: String,
+    summary: Option<String>,
+    started_at: Ms,
+    updated_at: Ms,
+    stream_state: String,
+    title: StandingTitle,
+}
+
+impl StandingSession {
+    /// Whether [`apply_session`] would leave this row exactly as it stands.
+    /// Each column its upsert sets is merged from the standing value and the
+    /// new one, and every merge gives the standing value back when the two are
+    /// equal; the new row's own title is a candidate for
+    /// [`select_session_title`]. Equality is asked of every column, so a row
+    /// that would also merge to nothing with some unequal value is still
+    /// applied: that costs a write, never a fact. The delegation is compared
+    /// as the value readers parse, which its `json_patch` merge preserves.
+    fn unchanged_by(&self, row: &SessionRow) -> bool {
+        let delegation = match (&self.delegation, &row.delegation) {
+            (None, None) => true,
+            (Some(standing), Some(new)) => serde_json::from_str::<SessionDelegation>(standing)
+                .is_ok_and(|standing| &standing == new),
+            _ => false,
+        };
+        delegation
+            && self.project_id == row.project_id
+            && self.cwd == row.cwd
+            && self.parent_session_id == row.parent_session_id
+            && self.root_session_id == row.root_session_id
+            && self.role == row.role.as_str()
+            && self.summary == row.summary
+            && self.started_at == row.started_at
+            && self.updated_at == row.updated_at
+            && self.stream_state == row.stream_state.as_str()
+            && row.title.as_deref().is_none_or(|title| {
+                !self
+                    .title
+                    .yields_to(title, TitleKind::Explicit.rank(), row.updated_at, None)
+            })
+    }
+}
+
+/// Every session row of one runtime, in one statement.
+fn standing_sessions(
+    conn: &Connection,
+    runtime_id: &str,
+) -> Result<HashMap<String, StandingSession>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT id, project_id, cwd, parent_session_id, delegation, root_session_id, role,
+                summary, started_at, updated_at, stream_state,
+                title, title_rank, title_at, title_src_cursor
+         FROM session WHERE runtime_id = ?1",
+    )?;
+    let rows = statement.query_map([runtime_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            StandingSession {
+                project_id: row.get(1)?,
+                cwd: row.get(2)?,
+                parent_session_id: row.get(3)?,
+                delegation: row.get(4)?,
+                root_session_id: row.get(5)?,
+                role: row.get(6)?,
+                summary: row.get(7)?,
+                started_at: row.get(8)?,
+                updated_at: row.get(9)?,
+                stream_state: row.get(10)?,
+                title: StandingTitle {
+                    title: row.get(11)?,
+                    rank: row.get(12)?,
+                    at: row.get(13)?,
+                    src_cursor: row.get(14)?,
+                },
+            },
+        ))
+    })?;
+    let mut standing = HashMap::new();
+    for row in rows {
+        let (id, session) = row?;
+        standing.insert(id, session);
+    }
+    Ok(standing)
+}
+
+/// Whether [`apply_project`] would leave the standing row exactly as it
+/// stands: its own merge, worked on the row it would read.
+fn project_unchanged(conn: &Connection, row: &ProjectRow) -> Result<bool, StoreError> {
+    let Some((name, root_paths, git_repo)) = conn
+        .prepare_cached("SELECT name, root_paths, git_repo FROM project WHERE id = ?1")?
+        .query_row(params![row.id], |record| {
+            Ok((
+                record.get::<_, String>(0)?,
+                record.get::<_, String>(1)?,
+                record.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let mut roots = row.root_paths.clone();
+    roots.extend(serde_json::from_str::<Vec<String>>(&root_paths)?);
+    roots.sort();
+    roots.dedup();
+    // `name = MIN(project.name, excluded.name)`, and the `git_repo` CASE.
+    let git_repo_stands = match (&git_repo, &row.git_repo) {
+        (None, new) => new.is_none(),
+        (Some(_), None) => true,
+        (Some(standing), Some(new)) => standing <= new,
+    };
+    Ok(serde_json::to_string(&roots)? == root_paths && name <= row.name && git_repo_stands)
+}
+
+/// Leave out of a metadata batch the upserts that would leave their rows
+/// exactly as they stand, and return how many it left out: the sessions of
+/// `runtime_id` with their title candidates, and the projects. The runtime's
+/// own row and every other op stay.
+///
+/// A re-skim plans every session of its runtime again. Over a projection that
+/// already holds them nearly every upsert changes nothing, yet each one
+/// rewrites its row and indexes and is noted for the mirror, which then
+/// re-reads every session. The ops are judged against this connection's rows,
+/// so only a batch applied to this same projection, next, may be trimmed.
+///
+/// A session keeps all its ops once any one of them is kept, and a project
+/// named twice keeps both: each op left out is then judged against the very
+/// row it would have met.
+pub(crate) fn retain_changing_metadata(
+    conn: &Connection,
+    runtime_id: &str,
+    ops: &mut Vec<IngestOp>,
+) -> Result<usize, StoreError> {
+    let standing = standing_sessions(conn, runtime_id)?;
+    let mut projects_named: HashMap<&str, usize> = HashMap::new();
+    let mut moving: HashSet<String> = HashSet::new();
+    for op in ops.iter() {
+        match op {
+            IngestOp::Project(row) => *projects_named.entry(&row.id).or_default() += 1,
+            IngestOp::SessionMeta(row)
+                if !standing
+                    .get(&row.id)
+                    .is_some_and(|session| session.unchanged_by(row)) =>
+            {
+                moving.insert(row.id.clone());
+            }
+            _ => {}
+        }
+    }
+    for op in ops.iter() {
+        if let IngestOp::SessionTitle(row) = op
+            && !moving.contains(&row.session_id)
+            && standing.get(&row.session_id).is_none_or(|session| {
+                session
+                    .title
+                    .yields_to(&row.title, row.kind.rank(), row.at, None)
+            })
+        {
+            moving.insert(row.session_id.clone());
+        }
+    }
+    let mut standing_projects = HashSet::new();
+    for op in ops.iter() {
+        if let IngestOp::Project(row) = op
+            && projects_named.get(row.id.as_str()) == Some(&1)
+            && project_unchanged(conn, row)?
+        {
+            standing_projects.insert(row.id.clone());
+        }
+    }
+    let before = ops.len();
+    ops.retain(|op| match op {
+        IngestOp::Project(row) => !standing_projects.contains(&row.id),
+        IngestOp::SessionMeta(row) => moving.contains(&row.id),
+        IngestOp::SessionTitle(row) => moving.contains(&row.session_id),
+        _ => true,
+    });
+    Ok(before - ops.len())
 }

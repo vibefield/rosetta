@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { TailArrivals, tailStep } from "../../room/src/lib/transcript/tail-state.ts";
+import { TailArrivals, countedArrivals, tailStep } from "../../room/src/lib/transcript/tail-state.ts";
 import { TailScroll } from "../../room/src/lib/transcript/tail-scroll.ts";
 
 const row = (ordinal, session_id = "root") => ({
@@ -30,6 +30,27 @@ test("merged team chronology uses per-session baselines, including empty snapsho
   assert.deepEqual(arrivals.update([row(0, "empty")]), [row(0, "empty")]);
   arrivals.reset();
   assert.deepEqual(arrivals.update([row(999)]), []);
+});
+
+test("a turn that finished arrives as nothing new; a failed or a stopped end is one message", () => {
+  const body = (type, extra = {}) => ({ type, text: null, attachments: [], ...extra });
+  const end = (ordinal, outcome) => ({ ...row(ordinal), body: { type: "notice", notice: { type: "turn_ended", outcome, reason: null } } });
+  const prompt = { ...row(1), body: body("user") };
+  const reply = { ...row(2), body: body("agent", { citations: [] }) };
+  for (const [outcome, counted] of [["finished", 0], ["failed", 1], ["stopped", 1]]) {
+    const arrivals = new TailArrivals();
+    arrivals.update([prompt, reply]);
+    const rows = [prompt, reply, end(3, outcome)];
+    const fresh = arrivals.update(rows);
+    assert.equal(fresh.length, 1, "the end is appended");
+    assert.equal(countedArrivals(fresh, new Set(rows.map(item => item.timeline_id))).length, counted, outcome);
+  }
+});
+
+test("an arrival the document does not show is not counted", () => {
+  const shown = { ...row(5), body: { type: "agent", text: null, attachments: [], citations: [] } };
+  const hidden = { ...row(6), body: { type: "agent", text: null, attachments: [], citations: [] } };
+  assert.deepEqual(countedArrivals([shown, hidden], new Set([shown.timeline_id])), [shown]);
 });
 
 test("tail easing is refresh-rate independent and never overshoots", () => {

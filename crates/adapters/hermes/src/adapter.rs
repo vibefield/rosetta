@@ -3,15 +3,16 @@
 //! store and every named profile's store share one plan.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 
 use rosetta_adapter_support::GroundTruthDoc;
 use rosetta_adapter_support::adapter::{
-    AgentAdapter, FileStat, LineOutcome, NormalizeCtx, SkimResult, SnapshotPlan, SnapshotQuery,
-    StreamDriver,
+    AgentAdapter, BoundPlan, FileStat, LineOutcome, NormalizeCtx, ProjectTakeIn, SkimResult,
+    SnapshotPlan, SnapshotQuery, StreamDriver,
 };
 
 use crate::state::HermesState;
-use crate::{normalize, spec};
+use crate::{bound, normalize, spec};
 
 pub struct HermesAdapter;
 
@@ -39,6 +40,19 @@ impl AgentAdapter for HermesAdapter {
 
     fn snapshot_plan(&self, stream_id: &str) -> Option<SnapshotPlan> {
         spec::is_state_stream(stream_id).then(snapshot_plan)
+    }
+
+    /// A session store holds every session of its profile, so a pass that
+    /// opens only chosen sessions reads it by statements bound to them
+    /// (`bound.rs`). One schema serves every release this adapter reads.
+    fn bound_plan(&self, stream_id: &str, _tables: &BTreeSet<String>) -> Option<BoundPlan> {
+        spec::is_state_stream(stream_id).then(bound::bound_plan)
+    }
+
+    /// `sessions.cwd` is each session's working folder, read with its id
+    /// alone (`BoundPlan::folders_sql`).
+    fn project_take_in(&self) -> ProjectTakeIn {
+        ProjectTakeIn::Columns
     }
 
     fn init_state(&self) -> Option<Box<dyn Any + Send>> {

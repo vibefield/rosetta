@@ -4,6 +4,7 @@ import type { TimelineEntry } from "@vibefield/rosetta-protocol";
 import type { LedgerLine } from "../../lib/transcript/ledger";
 import { runSummary } from "../../lib/transcript/ledger";
 import type { Prompt, ResponseHead, Segment } from "../../lib/transcript/turns";
+import { drawsNoMarker } from "../../lib/transcript/turns";
 import { collaborationStamp } from "../../lib/transcript/collaboration";
 import { noticeText } from "../../lib/transcript/vocabulary";
 import type { PlannedSitting } from "./document-plan";
@@ -42,10 +43,48 @@ function eventAt(row: TimelineEntry): number | null {
   return row.body.type === "collaboration" ? collaborationStamp(row).at : row.at;
 }
 
+/** A missing stretch with no drawn row after it: its rows' count, and the first
+ * row past the stretch (the block's key and time). */
+export interface TrailingGap {
+  readonly count: number;
+  readonly row: TimelineEntry;
+}
+
+export interface ActivityCuts {
+  readonly gaps: ReadonlyMap<string, number>;
+  readonly watermarkId: string | null;
+  readonly cutBefore: ReadonlySet<string>;
+  readonly trailingGap: TrailingGap | null;
+}
+
+/** The last cuts made over each rows array (2026-11-29, the reader's arrival
+ * cost): the column and its document both cut the same rows at the same
+ * watermark, and the second is handed the first's. */
+const madeCuts = new WeakMap<readonly TimelineEntry[], {
+  readonly watermark: number | null;
+  /** What the arrays held then: a caller may grow its own array after a call. */
+  readonly rows: readonly TimelineEntry[];
+  readonly displayedRows: readonly TimelineEntry[] | null;
+  readonly cuts: ActivityCuts;
+}>();
+
+const sameEntries = (a: readonly TimelineEntry[], b: readonly TimelineEntry[]) =>
+  a.length === b.length && a.every((row, index) => row === b[index]);
+
 /** Tool lines must already have been cut at these boundaries before coalescing. */
-export function activityCuts(rows: readonly TimelineEntry[], watermark: number | null, displayedRows: readonly TimelineEntry[] = rows): {
-  gaps: Map<string, number>; watermarkId: string | null; cutBefore: Set<string>;
-} {
+export function activityCuts(rows: readonly TimelineEntry[], watermark: number | null, displayedRows: readonly TimelineEntry[] = rows): ActivityCuts {
+  const held = madeCuts.get(rows);
+  const displayed = displayedRows === rows ? null : displayedRows;
+  if (held !== undefined && held.watermark === watermark && sameEntries(held.rows, rows) &&
+    (held.displayedRows === null ? displayed === null : displayed !== null && sameEntries(held.displayedRows, displayed))) {
+    return held.cuts;
+  }
+  const cuts = displayed === null ? foldedCuts(rows, watermark) : cutsOf(rows, watermark, displayedRows);
+  madeCuts.set(rows, { watermark, rows: rows.slice(), displayedRows: displayed === null ? null : displayed.slice(), cuts });
+  return cuts;
+}
+
+function cutsOf(rows: readonly TimelineEntry[], watermark: number | null, displayedRows: readonly TimelineEntry[]): ActivityCuts {
   const gaps = new Map<string, number>();
   const previous = new Map<string, number>();
   let watermarkId: string | null = null;
@@ -55,36 +94,202 @@ export function activityCuts(rows: readonly TimelineEntry[], watermark: number |
     previous.set(row.session_id, row.ordinal);
     if (watermarkId === null && watermark !== null && row.ordinal > watermark) watermarkId = row.timeline_id;
   }
-  // A delivery copy may be removed by ownership reconciliation. Keep its
-  // paging boundary before the next surviving source event, never discard it.
-  if (displayedRows !== rows) {
-    const displayed = new Set(displayedRows.map(row => row.timeline_id));
-    let next: string | null = null;
-    // i walks rows from its last index down to 0.
-    const rowAt = (index: number): TimelineEntry => rows[index]!;
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      const id = rowAt(i).timeline_id;
-      if (displayed.has(id)) { next = id; continue; }
-      const gap = gaps.get(id);
-      if (gap !== undefined) {
-        gaps.delete(id);
-        if (next !== null) gaps.set(next, (gaps.get(next) ?? 0) + gap);
-      }
-      if (watermarkId === id) watermarkId = next;
+  // A delivery copy may be removed by ownership reconciliation, and a turn that
+  // finished is drawn as nothing (`drawsNoMarker`). Keep the paging boundary and
+  // the live line of either before the next drawn source event, never discard them.
+  // A gap with no drawn row after it trails the document (`activityPlan` draws it
+  // after the last turn); the live line waits for the next drawn row to arrive.
+  const displayed = displayedRows === rows ? null : new Set(displayedRows.map(row => row.timeline_id));
+  let next: string | null = null;
+  let trailingCount = 0;
+  let trailingRow: TimelineEntry | null = null;
+  // i walks rows from its last index down to 0.
+  const rowAt = (index: number): TimelineEntry => rows[index]!;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rowAt(i);
+    const id = row.timeline_id;
+    if ((displayed === null || displayed.has(id)) && !drawsNoMarker(row)) { next = id; continue; }
+    const gap = gaps.get(id);
+    if (gap !== undefined) {
+      gaps.delete(id);
+      if (next !== null) gaps.set(next, (gaps.get(next) ?? 0) + gap);
+      else { trailingCount += gap; trailingRow = row; }
     }
+    if (watermarkId === id) watermarkId = next;
   }
-  return { gaps, watermarkId, cutBefore: new Set([...gaps.keys(), ...(watermarkId === null ? [] : [watermarkId])]) };
+  return {
+    gaps, watermarkId, trailingGap: trailingRow === null ? null : { count: trailingCount, row: trailingRow },
+    cutBefore: new Set([...gaps.keys(), ...(watermarkId === null ? [] : [watermarkId])]),
+  };
 }
 
-export function activityPlan(plan: readonly PlannedSitting[], options: {
+/** One reading of a conversation's cuts with every row drawn but a finished end, and the state it ended in. */
+interface CutsFold {
+  /** A copy: a caller may grow its own array after a call. */
+  readonly rows: readonly TimelineEntry[];
+  readonly watermark: number | null;
+  /** Each session's last ordinal, and every stretch missing before a row, as the rows were read in order. */
+  readonly previous: ReadonlyMap<string, number>;
+  readonly missing: ReadonlyMap<string, number>;
+  /** The first row past the watermark, as read in order, and its index. */
+  readonly watermarkRow: { readonly id: string; readonly index: number } | null;
+  /** The last row drawn (-1 for none), and the cuts on the rows up to it. */
+  readonly lastDrawn: number;
+  readonly gaps: ReadonlyMap<string, number>;
+  /** The live line, when the first row past the watermark is at or before the last row drawn. */
+  readonly watermarkId: string | null;
+}
+
+/** The last reading of each conversation's cuts, by its first row (2026-11-29, the reader's arrival cost). */
+const cutFolds = new WeakMap<TimelineEntry, CutsFold>();
+
+/**
+ * `cutsOf` with every row drawn but a finished end, resumed. A gap and the
+ * live line are carried only forward, to the next drawn row, so the cuts on
+ * the rows up to the last one drawn are the same when rows arrive after them.
+ * Rows that extend the rows read before, under the same watermark, resume the
+ * forward pass where it ended and run the backward pass down to that last
+ * drawn row: one arriving row reads itself and the finished ends just before
+ * it, not the document (2026-11-29, the reader's arrival cost).
+ */
+function foldedCuts(rows: readonly TimelineEntry[], watermark: number | null): ActivityCuts {
+  const head = rows[0];
+  const held = head === undefined ? undefined : cutFolds.get(head);
+  const resumes = held !== undefined && held.watermark === watermark && held.rows.length <= rows.length &&
+    held.rows.every((row, index) => row === rows[index]);
+  const previous = new Map(resumes ? held.previous : []);
+  const missing = new Map(resumes ? held.missing : []);
+  let watermarkRow = resumes ? held.watermarkRow : null;
+  for (let index = resumes ? held.rows.length : 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    const ordinal = previous.get(row.session_id);
+    if (ordinal !== undefined && row.ordinal > ordinal + 1) missing.set(row.timeline_id, row.ordinal - ordinal - 1);
+    previous.set(row.session_id, row.ordinal);
+    if (watermarkRow === null && watermark !== null && row.ordinal > watermark) watermarkRow = { id: row.timeline_id, index };
+  }
+  // The rows whose cuts are not yet known: those after the last row drawn before.
+  const from = resumes ? held.lastDrawn + 1 : 0;
+  const gaps = new Map(resumes ? held.gaps : []);
+  let watermarkId = resumes ? held.watermarkId : null;
+  const watermarkAhead = watermarkRow !== null && watermarkRow.index >= from ? watermarkRow.id : null;
+  const carried = new Map<string, number>();
+  let next: string | null = null;
+  let trailingCount = 0;
+  let trailingRow: TimelineEntry | null = null;
+  let lastDrawn = from - 1;
+  // index walks rows from its last index down to `from`.
+  for (let index = rows.length - 1; index >= from; index -= 1) {
+    const row = rows[index]!;
+    const id = row.timeline_id;
+    const gap = missing.get(id);
+    if (!drawsNoMarker(row)) {
+      if (next === null) lastDrawn = index;
+      if (gap !== undefined) carried.set(id, (carried.get(id) ?? 0) + gap);
+      next = id;
+      if (watermarkAhead === id) watermarkId = id;
+      continue;
+    }
+    if (gap !== undefined) {
+      if (next !== null) carried.set(next, (carried.get(next) ?? 0) + gap);
+      else { trailingCount += gap; trailingRow = row; }
+    }
+    if (watermarkAhead === id) watermarkId = next;
+  }
+  for (const [id, gap] of [...carried].reverse()) gaps.set(id, gap);
+  if (head !== undefined) {
+    cutFolds.set(head, {
+      rows: rows.slice(), watermark, previous, missing, watermarkRow, lastDrawn, gaps,
+      watermarkId: watermarkRow !== null && watermarkRow.index <= lastDrawn ? watermarkId : null,
+    });
+  }
+  return {
+    gaps: new Map(gaps), watermarkId,
+    trailingGap: trailingRow === null ? null : { count: trailingCount, row: trailingRow },
+    cutBefore: new Set([...gaps.keys(), ...(watermarkId === null ? [] : [watermarkId])]),
+  };
+}
+
+export interface ActivityPlanOptions {
   readonly gaps: ReadonlyMap<string, number>;
   readonly watermarkId: string | null;
   readonly partial: boolean;
-}): ReadingSitting[] {
-  const headed = new Set<string>();
-  let firstContent = true;
-  const bounded = new Set<string>();
-  return plan.map(({ sitting, parts }) => {
+  /** Required: a caller that left it out would say nothing of a stretch missing at the end. */
+  readonly trailingGap: TrailingGap | null;
+}
+
+/**
+ * What the last plan was made from and what it made, sitting by sitting (2026-11-29, the reader's arrival cost). The
+ * plan carries three things from one sitting to the next: the turns whose head is drawn, the rows whose gap or live
+ * line is drawn, and whether the document's first content is still ahead. Each sitting records what it added and what
+ * it found, so a plan whose first sittings are the same objects, under the same options, hands their blocks back and
+ * makes only the sittings after them: one arriving row makes the last sitting, not the document.
+ */
+export interface ActivityPlanMemo {
+  plan: readonly PlannedSitting[];
+  options: ActivityPlanOptions | null;
+  made: ReadingSitting[];
+  headed: Set<string>;
+  bounded: Set<string>;
+  /** Per sitting: the turn keys and the row ids it added, and the first-content flag it began with. */
+  headedBy: string[][];
+  boundedBy: string[][];
+  firstBefore: boolean[];
+  firstAfter: boolean;
+}
+
+export function activityPlanMemo(): ActivityPlanMemo {
+  return { plan: [], options: null, made: [], headed: new Set(), bounded: new Set(), headedBy: [], boundedBy: [],
+    firstBefore: [], firstAfter: true };
+}
+
+function sameGaps(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [key, value] of a) if (b.get(key) !== value) return false;
+  return true;
+}
+
+function sameTrailing(a: TrailingGap | null, b: TrailingGap | null): boolean {
+  return a === b || (a !== null && b !== null && a.count === b.count && a.row === b.row);
+}
+
+export function activityPlan(plan: readonly PlannedSitting[], options: ActivityPlanOptions,
+  memo: ActivityPlanMemo = activityPlanMemo()): ReadingSitting[] {
+  // The sittings handed back: the same planned sitting at the same place, under the same options, and not the last
+  // sitting of either plan while a stretch is missing at the end (it is drawn after the last one).
+  const before = memo.options;
+  const comparable = before !== null && before.watermarkId === options.watermarkId &&
+    before.partial === options.partial && sameGaps(before.gaps, options.gaps);
+  const trailingBefore = before?.trailingGap ?? null;
+  // A stretch missing at the end, now or last time, is drawn in the last sitting: that sitting is made again
+  // unless the stretch and the number of sittings are both as they were.
+  const trailingMoves = (trailingBefore !== null || options.trailingGap !== null) &&
+    (!sameTrailing(trailingBefore, options.trailingGap) || plan.length !== memo.plan.length);
+  const drawsTrailing = (index: number) => index === plan.length - 1 || index === memo.plan.length - 1;
+  let kept = 0;
+  if (comparable) {
+    while (kept < plan.length && kept < memo.plan.length && plan[kept] === memo.plan[kept] &&
+      !(trailingMoves && drawsTrailing(kept))) kept += 1;
+  }
+  // What the sittings past the kept ones added is taken back, so the carried sets hold the kept sittings' alone.
+  const headed = kept === 0 ? new Set<string>() : memo.headed;
+  const bounded = kept === 0 ? new Set<string>() : memo.bounded;
+  if (kept > 0) {
+    for (let index = kept; index < memo.headedBy.length; index += 1) {
+      for (const key of memo.headedBy[index]!) headed.delete(key);
+      for (const key of memo.boundedBy[index]!) bounded.delete(key);
+    }
+  }
+  let firstContent = kept === 0 ? true : (memo.firstBefore[kept] ?? memo.firstAfter);
+  const made = memo.made.slice(0, kept);
+  const headedBy = memo.headedBy.slice(0, kept);
+  const boundedBy = memo.boundedBy.slice(0, kept);
+  const firstBefore = memo.firstBefore.slice(0, kept);
+  for (let index = kept; index < plan.length; index += 1) {
+    const { sitting, parts } = plan[index]!;
+    const headedHere: string[] = [];
+    const boundedHere: string[] = [];
+    firstBefore.push(firstContent);
     const blocks: ReadingBlock[] = [];
     let items: ActivityItem[] = [];
     let partial = false;
@@ -99,6 +304,7 @@ export function activityPlan(plan: readonly PlannedSitting[], options: {
       for (const row of rows) {
         if (bounded.has(row.timeline_id)) continue;
         bounded.add(row.timeline_id);
+        boundedHere.push(row.timeline_id);
         const gap = options.gaps.get(row.timeline_id);
         if (gap !== undefined) {
           flush();
@@ -160,7 +366,10 @@ export function activityPlan(plan: readonly PlannedSitting[], options: {
           flush();
           blocks.push({ kind: "reply", key: segment.key, segment,
             head: headed.has(part.turn.key) ? null : part.turn.head, at: segment.at });
-          headed.add(part.turn.key);
+          if (!headed.has(part.turn.key)) {
+            headed.add(part.turn.key);
+            headedHere.push(part.turn.key);
+          }
           firstContent = false;
         } else if (segment.kind === "ledger") {
           for (const member of segment.members) secondary(member.kind === "line"
@@ -169,8 +378,17 @@ export function activityPlan(plan: readonly PlannedSitting[], options: {
       }
     }
     flush();
-    return { sitting, blocks };
-  });
+    // A stretch missing after the last drawn row is still said, once, at the end.
+    const trailing = options.trailingGap;
+    if (trailing !== null && index === plan.length - 1) {
+      blocks.push({ kind: "gap", key: `gap:${activityRowKey(trailing.row)}`, count: trailing.count, at: eventAt(trailing.row) });
+    }
+    made.push({ sitting, blocks });
+    headedBy.push(headedHere);
+    boundedBy.push(boundedHere);
+  }
+  Object.assign(memo, { plan, options, made, headed, bounded, headedBy, boundedBy, firstBefore, firstAfter: firstContent });
+  return made.slice();
 }
 
 export interface ActivitySummary {

@@ -8,7 +8,12 @@
 //! by `stat` alone and redoes the rest.
 //!
 //! The sweep never writes SQLite: it reads its work list in short pages on a
-//! read-only connection that it closes before the first encode. It never
+//! read-only connection that it closes before the first encode. It reads that
+//! list at the thread's own priority and lowers itself to utility QoS only
+//! after: macOS throttles a utility thread's disk reads while a busier writer
+//! uses the same disk, so on a cold page cache one page's statement would wait
+//! as long as the live writer kept writing, its snapshot open all the while,
+//! and the writer's checkpoints could fold nothing behind it. It never
 //! waits on the codec pool (a refused slot parks and retries, so a stop is
 //! seen within [`ADMISSION_POLL`]) and it skips an image a viewer is making.
 //! A stop request is also checked between animation frames.
@@ -66,12 +71,13 @@ pub(crate) fn start_after_catch_up(
     }
 }
 
-/// Reclaim image members and rendition caches no row names, right after a
-/// fresh RAM projection is installed and before any live runner writes. A
-/// failure leaves everything for the next cleanup, as after a rebuild.
+/// Reclaim members of every kind and rendition caches no row names, right
+/// after a fresh RAM projection is installed and before any live runner
+/// writes. A failure leaves everything for the next cleanup, as after a
+/// rebuild.
 pub(crate) fn prune_after_publication(conn: &Connection, db: &Path) {
-    if let Err(error) = rosetta_store::assets::prune_unreferenced_images(conn, db) {
-        eprintln!("image cache cleanup deferred: {error}");
+    if let Err(error) = rosetta_store::assets::prune_unreferenced_members(conn, db) {
+        eprintln!("member cleanup deferred: {error}");
     }
 }
 
@@ -85,7 +91,6 @@ impl BackgroundRenditions {
         let thread = thread::Builder::new()
             .name("rosetta-image-renditions".into())
             .spawn(move || {
-                lower_priority("image renditions");
                 let mut pace = Pace::new(stopped.clone(), CPU_PERCENT, ready);
                 sweep(
                     &db,
@@ -113,12 +118,16 @@ impl Drop for BackgroundRenditions {
     }
 }
 
-/// Where the sweep yields: CPU pacing, the readiness gate and stop.
+/// Where the sweep yields: CPU pacing, the readiness gate and stop, and the
+/// priority it encodes at.
 trait Checkpoint {
     /// Errs once the sweep must stop.
     fn checkpoint(&mut self) -> io::Result<()>;
     /// Time spent waiting is not CPU credit for the next image.
     fn idle(&mut self);
+    /// Lower the thread to maintenance priority: once, after the work list is
+    /// read and before anything else (see the module doc).
+    fn lower(&mut self);
 }
 
 impl<F: Fn() -> bool> Checkpoint for Pace<F> {
@@ -128,6 +137,10 @@ impl<F: Fn() -> bool> Checkpoint for Pace<F> {
 
     fn idle(&mut self) {
         self.reset_window();
+    }
+
+    fn lower(&mut self) {
+        lower_priority("image renditions");
     }
 }
 
@@ -183,6 +196,7 @@ fn sweep(
             return "deferred";
         }
     };
+    pace.lower();
     tally.bases = work.len() as u64;
     let mut pending = Vec::new();
     for item in work {

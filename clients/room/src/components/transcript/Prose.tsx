@@ -18,8 +18,9 @@ import { attachmentMentions } from "../../lib/transcript";
 import { parseMarkdown } from "../file-viewer/markdown";
 import type { Block } from "../file-viewer/markdown";
 import { MarkdownBlocks } from "../file-viewer/markdown/render";
+import type { MarkdownLinks } from "../file-viewer/markdown/render";
 import { highlight, languageFor, PLAIN_TEXT } from "../file-viewer/syntax";
-import { useCopyText } from "../../room-context";
+import { useCopyText } from "../../parts-context";
 import { markTerms, useMatchTerms } from "./reader-context";
 
 /** The hover acts. Today the room has exactly one honest act on a segment —
@@ -137,6 +138,9 @@ export interface ProseProps {
   readonly onOpenAttachment?: (fact: AttachmentFact) => void;
   /** An excerpt may end inside a fence; do not offer to copy partial code. */
   readonly excerpt?: boolean;
+  /** What a link draws: `"open"` (the default) a link the shell opens,
+   * `"inert"` the link's words alone. */
+  readonly links?: MarkdownLinks | undefined;
 }
 
 function linkedAttachments(
@@ -176,6 +180,7 @@ export function Prose({
   imageMarkerSource = text,
   onOpenAttachment,
   excerpt = false,
+  links = "open",
 }: ProseProps) {
   const trackSource = imageAttachments?.some(fact => fact.ref?.message_ranges?.length) ?? false;
   const parts = useMemo(() => partition(parseMarkdown(text, trackSource)), [text, trackSource]);
@@ -197,7 +202,7 @@ export function Prose({
     <>
       {parts.map((part, at) =>
         Array.isArray(part) ? (
-          <MarkdownBlocks key={at} blocks={part} renderText={renderText} />
+          <MarkdownBlocks key={at} blocks={part} renderText={renderText} links={links} />
         ) : (
           <CodeBar
             key={at}

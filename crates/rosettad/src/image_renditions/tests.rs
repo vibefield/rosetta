@@ -187,6 +187,23 @@ impl Checkpoint for Ungated {
         }
     }
     fn idle(&mut self) {}
+    fn lower(&mut self) {}
+}
+
+/// Never paces, never gates; says in `trace` when it is asked to yield
+/// (`checkpoint`) and to lower the thread (`lower`).
+struct Traced<'a> {
+    trace: &'a std::cell::RefCell<Vec<&'static str>>,
+}
+impl Checkpoint for Traced<'_> {
+    fn checkpoint(&mut self) -> io::Result<()> {
+        self.trace.borrow_mut().push("checkpoint");
+        Ok(())
+    }
+    fn idle(&mut self) {}
+    fn lower(&mut self) {
+        self.trace.borrow_mut().push("lower");
+    }
 }
 
 fn run(db: &Path, allowed: Option<usize>) -> (&'static str, Vec<Value>) {
@@ -331,6 +348,45 @@ fn missing_and_undecodable_bases_are_counted_and_skipped() {
     // The next start retries what failed, and only that.
     let (_, events) = run(&db, None);
     assert_eq!(tally(&events[1])[..6], [3, 1, 0, 0, 1, 1]);
+}
+
+/// The work list is read at the thread's own priority, and the sweep lowers
+/// itself once, after the list and before its first image: a page read at
+/// utility priority is throttled behind a busy writer on the same disk, and
+/// its snapshot would hold back the writer's checkpoints all that time.
+#[test]
+fn the_work_list_is_read_before_the_sweep_lowers_its_priority() {
+    let _codec = CODEC.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let db = projection(
+        dir.path(),
+        &[("s", 1, vec![png(50, 50, 21), png(50, 50, 22)])],
+    );
+    let trace = std::cell::RefCell::new(Vec::new());
+    // Polled before every page of the work list, and between bases after.
+    let stopped = || {
+        trace.borrow_mut().push("poll");
+        false
+    };
+    let state = sweep(&db, &mut Traced { trace: &trace }, &stopped, &mut |_| {});
+    assert_eq!(state, "finished");
+    let trace = trace.borrow().clone();
+    let lowered: Vec<_> = (0..trace.len()).filter(|&i| trace[i] == "lower").collect();
+    assert_eq!(lowered.len(), 1, "{trace:?}");
+    let lower = lowered[0];
+    // The gate, then the work list's pages, all at the thread's own priority.
+    assert_eq!(trace[0], "checkpoint", "{trace:?}");
+    assert!(lower > 1, "{trace:?}");
+    assert!(
+        trace[1..lower].iter().all(|step| *step == "poll"),
+        "{trace:?}"
+    );
+    // Both images after it.
+    let paced = trace[lower + 1..]
+        .iter()
+        .filter(|step| **step == "checkpoint")
+        .count();
+    assert_eq!(paced, 2, "{trace:?}");
 }
 
 #[test]

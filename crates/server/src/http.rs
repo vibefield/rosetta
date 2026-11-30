@@ -24,11 +24,9 @@ use serde_json::json;
 use rosetta_core::rows::StreamState;
 use rosetta_protocol::{
     ApiError, BoostRequest, BoostResponse, CollaborationTimeline, CommandResponse,
-    ContributionResponse, DayUsageResponse, DiscoveriesResponse, EnableRequest, EnableResponse,
-    ErrorCode, HeatmapResponse, PROTOCOL_VERSION, PricingResponse, PricingSource, ProjectsResponse,
-    RuntimesResponse, SearchRequest, SearchResponse, SessionResponse, SessionsResponse,
-    StatusResponse, TimelineCursor, TimelineEntryResponse, TimelinePage, UnpricedModel,
-    UsageResponse,
+    DiscoveriesResponse, EnableRequest, EnableResponse, ErrorCode, PROTOCOL_VERSION,
+    ProjectsResponse, RuntimesResponse, SearchRequest, SearchResponse, SessionResponse,
+    SessionsResponse, StatusResponse, TimelineCursor, TimelineEntryResponse, TimelinePage,
 };
 use rosetta_search::{
     Fts5SidecarSearch, SearchBackend, SearchError, SearchQuery, SearchState, TextQuery,
@@ -39,19 +37,21 @@ use rosetta_store::{assets, queries, timeline_meta};
 use crate::hub::Hub;
 
 mod activity;
+mod aggregates;
 mod artifacts;
-mod images;
+pub(crate) mod images;
 mod ingestions;
+mod library;
+pub mod members;
 mod shared_reads;
+pub(crate) mod stores;
+mod turns;
 
 pub use artifacts::ExportRoot;
 
 const DEFAULT_LIST_LIMIT: i64 = 100;
 const DEFAULT_SEARCH_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 1_000;
-/// Reserved transport id for the client-only bucket of sessions whose source
-/// format exposes no workspace. It is a query scope, never a canonical row.
-const UNASSIGNED_PROJECT_ID: &str = "__rosetta_unassigned__";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -60,6 +60,9 @@ pub struct AppState {
     /// detached search sidecar.
     pub db: Arc<PathBuf>,
     images: Arc<images::ImageCache>,
+    /// The media members whose content was checked against their names,
+    /// remembered by file stamp, so a ranged read hashes nothing again.
+    pub members: Arc<members::VerifiedMembers>,
     /// Canonical read target. A fresh daemon initially points this at its
     /// named in-memory cold projection, then atomically switches to `db`
     /// after the validated durable copy is installed.
@@ -86,6 +89,18 @@ pub struct AppState {
     /// Where the artifact export door may place a capture (`--export-root`,
     /// RO-32). Absent, the door answers `not_ready`.
     pub export_root: Option<Arc<ExportRoot>>,
+    /// Every store this daemon serves, in record order. A daemon whose
+    /// record names no store serves one, `_home`, over the fields above.
+    pub stores: Arc<crate::stores::StoreSet>,
+    /// The daemon's answers to the store routes. A daemon sets one whatever
+    /// its record: a daemon of stores, one store included, and a daemon of
+    /// format 1 (it lists `_home` and refuses a reload and a delete); `None`
+    /// where no daemon runs (a static reader).
+    pub control: Option<Arc<dyn crate::stores::StoreControl>>,
+    /// The state serves one store, `_home`, made of its own fields: a builder
+    /// that replaces one of them makes the store again, so the routes that
+    /// resolve a store read what the builder set.
+    home: bool,
 }
 
 pub trait RawCommandReader: Send + Sync {
@@ -102,6 +117,7 @@ impl AppState {
             hub,
             projection: Arc::new(ProjectionReader::file(db.clone())),
             images: Arc::new(images::ImageCache::new(&db)),
+            members: Arc::default(),
             db: Arc::new(db),
             search,
             health: None,
@@ -111,7 +127,11 @@ impl AppState {
             enrolled: Arc::default(),
             auth: Arc::default(),
             export_root: None,
+            stores: Arc::default(),
+            control: None,
+            home: true,
         }
+        .with_home_store()
     }
 
     /// Inject a backend while retaining the same canonical projection. Used
@@ -121,6 +141,7 @@ impl AppState {
             hub,
             projection: Arc::new(ProjectionReader::file(db.clone())),
             images: Arc::new(images::ImageCache::new(&db)),
+            members: Arc::default(),
             db: Arc::new(db),
             search,
             health: None,
@@ -130,7 +151,143 @@ impl AppState {
             enrolled: Arc::default(),
             auth: Arc::default(),
             export_root: None,
+            stores: Arc::default(),
+            control: None,
+            home: true,
         }
+        .with_home_store()
+    }
+
+    /// The state of a daemon that serves several stores: `stores` in record
+    /// order, the daemon's `control` of them, its home `db` path and the
+    /// search merged over every store. With no control, the single-store
+    /// fields (`projection`, `raw_commands`, `health`, `boost`, the
+    /// renditions) are the first store's in record order, and a file reader
+    /// over `db` when the set is empty. Under a control they are always the
+    /// latter: every read resolves its store from the set as it is now
+    /// (`current`, `stores::for_session`), so the state keeps nothing of a
+    /// store a reload or a delete takes out (a stopped first build's memory
+    /// generation among it).
+    pub fn with_stores(
+        hub: Arc<Hub>,
+        stores: Arc<crate::stores::StoreSet>,
+        control: Option<Arc<dyn crate::stores::StoreControl>>,
+        db: PathBuf,
+        search: Arc<dyn SearchBackend>,
+    ) -> Self {
+        let first = match control {
+            Some(_) => None,
+            None => stores.all().into_iter().next(),
+        };
+        let (projection, images) = match &first {
+            Some(store) => (store.projection.clone(), store.images.clone()),
+            None => (
+                Arc::new(ProjectionReader::file(db.clone())),
+                Arc::new(images::ImageCache::new(&db)),
+            ),
+        };
+        Self {
+            hub,
+            projection,
+            images,
+            members: Arc::default(),
+            db: Arc::new(db),
+            search,
+            health: first.as_ref().and_then(|store| store.health.clone()),
+            consent: None,
+            boost: first.as_ref().and_then(|store| store.boost.clone()),
+            raw_commands: first.as_ref().and_then(|store| store.raw_commands.clone()),
+            enrolled: Arc::default(),
+            auth: Arc::default(),
+            export_root: None,
+            stores,
+            control,
+            home: false,
+        }
+    }
+
+    /// The one store, `_home`, of a single-store state: its own `db`,
+    /// projection, search and renditions, shared as they are now. A later
+    /// builder that replaces one of them (`with_projection`) leaves the
+    /// store's copy as it was.
+    fn with_home_store(mut self) -> Self {
+        let mut home = crate::stores::StoreHandle::sharing(
+            crate::stores::HOME_STORE,
+            self.db.clone(),
+            self.projection.clone(),
+            self.search.clone(),
+            self.images.clone(),
+        );
+        home.raw_commands = self.raw_commands.clone();
+        home.health = self.health.clone();
+        home.boost = self.boost.clone();
+        self.stores = Arc::new(crate::stores::StoreSet::new(vec![Arc::new(home)]));
+        self
+    }
+
+    /// A one-store state's `_home`, made again from the fields a builder just
+    /// set. A state of several stores is left as it is.
+    fn refresh_home(self) -> Self {
+        if self.home {
+            self.with_home_store()
+        } else {
+            self
+        }
+    }
+
+    /// This state as one store answers it: that store's projection, search,
+    /// renditions, command reader, health and boost in place of the state's
+    /// own.
+    pub(crate) fn scoped(&self, store: &crate::stores::StoreHandle) -> Self {
+        let mut state = self.clone();
+        state.db = store.db.clone();
+        state.projection = store.projection.clone();
+        state.search = store.search.clone();
+        state.images = store.images.clone();
+        state.raw_commands = store.raw_commands.clone();
+        state.health = store.health.clone();
+        state.boost = store.boost.clone();
+        state
+    }
+
+    /// This state as a request reads it now. A daemon's state whose set holds
+    /// ONE store answers from that store as the set holds it at this moment:
+    /// a reload or a delete may have replaced or removed the store the state
+    /// was built with (a restarted engine's handle, the next generation of a
+    /// cleared store, the store left when the first is deleted). A daemon's
+    /// state whose set holds NONE answers as no store: no session is found,
+    /// search is ready and finds nothing, and there is no health, boost or
+    /// command reader. Any other state is read as it is.
+    pub(crate) fn current(&self) -> Self {
+        if self.home || self.control.is_none() {
+            return self.clone();
+        }
+        match self.stores.all().as_slice() {
+            [store] => self.scoped(store),
+            [] => self.without_store(),
+            _ => self.clone(),
+        }
+    }
+
+    /// Whether this is a daemon's state (a store control is set) whose set
+    /// serves no store at this moment: every store was deleted, or none could
+    /// be started.
+    pub(crate) fn serves_no_store(&self) -> bool {
+        !self.home && self.control.is_some() && self.stores.all().is_empty()
+    }
+
+    /// This state as a daemon of no store answers.
+    fn without_store(&self) -> Self {
+        let mut state = self.clone();
+        state.projection = Arc::new(ProjectionReader::absent());
+        state.search = Arc::new(rosetta_search::CompositeSearch::new(
+            Vec::new(),
+            Arc::new(|_: &str, _: &rosetta_search::SearchHit| true),
+        ));
+        state.raw_commands = None;
+        state.health = None;
+        state.boost = None;
+        state
     }
 
     /// Attach this start's enrolled-runtime presentation (the serve loop
@@ -156,7 +313,7 @@ impl AppState {
     /// Attach the daemon's health surface (the serve loop updates it).
     pub fn with_daemon_health(mut self, health: Arc<crate::health::DaemonHealth>) -> Self {
         self.health = Some(health);
-        self
+        self.refresh_home()
     }
 
     /// Attach the consent gate (the serve loop arms and awaits it).
@@ -168,21 +325,21 @@ impl AppState {
     /// Attach the boost ledger (the serve loop drains it between files).
     pub fn with_boost(mut self, boost: Arc<crate::consent::BoostLedger>) -> Self {
         self.boost = Some(boost);
-        self
+        self.refresh_home()
     }
 
     /// Attach the daemon's append-only-ledger reader. Static projection
     /// servers omit it and answer honestly that source expansion is absent.
     pub fn with_raw_commands(mut self, reader: Arc<dyn RawCommandReader>) -> Self {
         self.raw_commands = Some(reader);
-        self
+        self.refresh_home()
     }
 
     /// Override the canonical read target without changing where durable
     /// assets and detached search live. Used only by fresh cold serve.
     pub fn with_projection(mut self, projection: Arc<ProjectionReader>) -> Self {
         self.projection = projection;
-        self
+        self.refresh_home()
     }
 }
 
@@ -190,6 +347,9 @@ impl AppState {
 enum ProjectionTarget {
     File(Arc<PathBuf>),
     SharedMemory(Arc<SharedMemoryTarget>),
+    /// No store: a daemon whose set serves none. Every read answers not
+    /// found, as a store that holds no row would.
+    Absent,
 }
 
 /// Keeps a named in-memory SQLite database alive for every reader that
@@ -215,6 +375,15 @@ impl ProjectionReader {
     pub fn file(path: PathBuf) -> Self {
         Self {
             target: RwLock::new(ProjectionTarget::File(Arc::new(path))),
+            locks: None,
+        }
+    }
+
+    /// A reader of no projection: published (nothing is still saving), and
+    /// every read answers `not_found`.
+    pub(crate) fn absent() -> Self {
+        Self {
+            target: RwLock::new(ProjectionTarget::Absent),
             locks: None,
         }
     }
@@ -258,7 +427,7 @@ impl ProjectionReader {
     pub fn is_published(&self) -> bool {
         matches!(
             &*self.target.read().expect("projection reader poisoned"),
-            ProjectionTarget::File(_)
+            ProjectionTarget::File(_) | ProjectionTarget::Absent
         )
     }
 
@@ -276,6 +445,7 @@ impl ProjectionReader {
             ProjectionTarget::SharedMemory(memory) => open_shared_memory(&memory.uri)
                 .map(|conn| (conn, Some(memory.locks.clone())))
                 .map_err(|error| Failure::internal(format!("opening canonical RAM view: {error}"))),
+            ProjectionTarget::Absent => Err(Failure::not_found("no store serves this daemon")),
         }
     }
 }
@@ -305,6 +475,18 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(ingestions::resume).route_layer(origin_guard()),
         )
         .route("/api/discoveries", get(discoveries))
+        // The daemon's stores: bearer only (no grant lists them), and the two
+        // writes under the origin guard like every write.
+        .route("/api/stores", get(stores::list))
+        .route("/api/stores/{name}/sessions", get(stores::sessions))
+        .route(
+            "/api/enrollment/reload",
+            axum::routing::post(stores::reload).route_layer(origin_guard()),
+        )
+        .route(
+            "/api/stores/{name}/delete",
+            axum::routing::post(stores::delete).route_layer(origin_guard()),
+        )
         // The two writes a reader's intent can make. Both carry the same
         // origin guard the WS upgrades do: a browser page from a foreign
         // origin is refused outright, preflight or not.
@@ -318,11 +500,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/runtimes", get(runtimes))
         .route("/api/projects", get(projects))
-        .route("/api/projects/{id}/heatmap", get(heatmap))
-        .route("/api/projects/{id}/usage", get(usage))
-        .route("/api/projects/{id}/usage/day", get(day_usage))
-        .route("/api/projects/{id}/contribution", get(contribution))
-        .route("/api/pricing", get(pricing))
+        .route("/api/projects/{id}/heatmap", get(aggregates::heatmap))
+        .route("/api/projects/{id}/usage", get(aggregates::usage))
+        .route("/api/projects/{id}/usage/day", get(aggregates::day_usage))
+        .route(
+            "/api/projects/{id}/contribution",
+            get(aggregates::contribution),
+        )
+        .route("/api/pricing", get(aggregates::pricing))
         .route("/api/activity", get(activity::activity))
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{id}", get(session))
@@ -331,6 +516,9 @@ pub fn router(state: AppState) -> Router {
             get(collaboration_timeline),
         )
         .route("/api/sessions/{id}/timeline", get(timeline))
+        .route("/api/sessions/{id}/turns", get(turns::page))
+        .route("/api/sessions/{id}/turns/outline", get(turns::outline))
+        .route("/api/sessions/{id}/turns/{key}/rows", get(turns::rows))
         .route(
             "/api/sessions/{id}/timeline/{timeline_id}",
             get(timeline_entry),
@@ -406,10 +594,11 @@ pub fn router(state: AppState) -> Router {
 /// packaged Tauri/Electron shell, `--allow-origin`) may cross origins.
 /// Non-browser clients send no Origin and are unaffected.
 ///
-/// With a bearer configured, a preflight must admit `Authorization`, which
-/// the `*` wildcard never covers, so requested headers are mirrored; the
-/// refusal's reason and challenge headers are exposed to the page. Without
-/// one, the headers are exactly what they always were.
+/// Both branches expose the protocol header and a member's ranged answer
+/// (`Content-Range`, `Accept-Ranges`, `ETag`) to a page's fetch. With a
+/// bearer configured, a preflight must admit `Authorization`, which the `*`
+/// wildcard never covers, so requested headers are mirrored, and the
+/// refusal's reason and challenge headers are exposed too.
 fn cors_layer(auth: &Arc<crate::auth::AuthPolicy>) -> tower_http::cors::CorsLayer {
     use axum::http::HeaderName;
     use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
@@ -426,11 +615,19 @@ fn cors_layer(auth: &Arc<crate::auth::AuthPolicy>) -> tower_http::cors::CorsLaye
                 HeaderName::from_static("x-rosetta-protocol-version"),
                 HeaderName::from_static(crate::auth::REASON_HEADER),
                 header::WWW_AUTHENTICATE,
+                // A member's ranged answer, readable by a page's fetch.
+                header::CONTENT_RANGE,
+                header::ACCEPT_RANGES,
+                header::ETAG,
             ])
     } else {
-        layer
-            .allow_headers(tower_http::cors::Any)
-            .expose_headers([HeaderName::from_static("x-rosetta-protocol-version")])
+        layer.allow_headers(tower_http::cors::Any).expose_headers([
+            HeaderName::from_static("x-rosetta-protocol-version"),
+            // A member's ranged answer, readable by a page's fetch.
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::ETAG,
+        ])
     }
 }
 
@@ -531,25 +728,11 @@ fn store_err(error: StoreError) -> Failure {
     Failure::internal(format!("{error}"))
 }
 
-/// Global aggregates are deliberately outside the progressive RAM surface.
-/// A project/session/timeline read is bounded and useful while cold ingest
-/// advances; a heatmap or contribution fold scans cross-session derived data
-/// and can starve the sole shared-cache writer. Canonical publication is the
-/// exact seam where these reads become both stable and safe.
-fn require_canonical_aggregates(projection: &ProjectionReader) -> Result<(), Failure> {
-    if projection.is_published() {
-        Ok(())
-    } else {
-        Err(Failure::not_ready(
-            "global aggregates are available after canonical publication",
-        ))
-    }
-}
-
 async fn asset(
     State(state): State<AppState>,
     UrlPath(name): UrlPath<String>,
     Query(query): Query<images::ImageQuery>,
+    method: axum::http::Method,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Failure> {
     let media_type =
@@ -560,49 +743,28 @@ async fn asset(
         }
         let variant = query.variant()?;
         let retry = query.retry.is_some_and(|v| v > 0);
-        let response = images::asset_rendition(state.images.clone(), name, variant, retry).await?;
-        return Ok(images::conditional(response, &headers));
-    }
-    let db = state.db.clone();
-    let expected_digest = name[..64].to_owned();
-    let path_name = name.clone();
-    let bytes = tokio::task::spawn_blocking(move || {
-        let path = assets::asset_root(&db).join(path_name);
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Failure::not_found("no such projection asset")
-            } else {
-                Failure::internal(format!("stating projection asset: {error}"))
+        // A rendition is made by the store whose media folder holds the base,
+        // in its own cache: it lives and dies with that store's folder.
+        let cache = || match members::member_at(&state, &name) {
+            Some((_, Some(store))) => store.images.clone(),
+            _ => state.current().images.clone(),
+        };
+        let images = cache();
+        let mut answer =
+            images::asset_rendition(images.clone(), name.clone(), variant, retry).await;
+        // A store that closed while this was asked of it (it is being
+        // deleted) answers nothing of the picture: another store that holds
+        // the same picture does.
+        if answer.is_err() && images.is_closed() {
+            let other = cache();
+            if !other.is_closed() {
+                answer = images::asset_rendition(other, name, variant, retry).await;
             }
-        })?;
-        if !metadata.file_type().is_file() {
-            return Err(Failure::not_found("no such projection asset"));
         }
-        let bytes = std::fs::read(path)
-            .map_err(|error| Failure::internal(format!("reading projection asset: {error}")))?;
-        if blake3::hash(&bytes).to_hex().as_str() != expected_digest {
-            return Err(Failure::internal(
-                "projection asset failed its content hash",
-            ));
-        }
-        Ok(bytes)
-    })
-    .await
-    .map_err(|error| Failure::internal(format!("asset read task failed: {error}")))??;
-
-    let mut response = Response::new(Body::from(bytes));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(media_type));
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=31536000, immutable"),
-    );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    Ok(response)
+        return Ok(images::conditional(answer?, &headers));
+    }
+    // The member itself, whole or by one byte range (`http/members.rs`).
+    members::serve(&state, &name, media_type, &method, &headers).await
 }
 
 /// The file viewer's largest admitted payload. The UI performs its more
@@ -653,6 +815,7 @@ async fn read_plan_revision(
     State(state): State<AppState>,
     UrlPath((session_id, revision)): UrlPath<(String, i64)>,
 ) -> Result<Response, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     let document = with_read(state.projection.clone(), move |conn| {
         if behind_admission(conn, &session_id, hide_pending)? {
@@ -670,6 +833,7 @@ async fn read_timeline_plan(
     State(state): State<AppState>,
     UrlPath((session_id, timeline_id)): UrlPath<(String, String)>,
 ) -> Result<Response, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     let document = with_read(state.projection.clone(), move |conn| {
         if behind_admission(conn, &session_id, hide_pending)? {
@@ -689,6 +853,7 @@ async fn read_file_target(
     Query(query): Query<images::ImageQuery>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     // The path is looked up from the canonical row. There is intentionally no
     // path query parameter: the browser can ask for target 0, but it cannot
     // substitute a different file for the one the transcript recorded.
@@ -816,7 +981,16 @@ fn clamp_limit(limit: Option<i64>, default: i64) -> i64 {
 }
 
 async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
-    let search_state = state.search.state();
+    // Over several stores each store keeps a health of its own and the answer
+    // is their fold (`health::across`), and so is a daemon whose control names
+    // a store its set does not serve (one that failed, or is being rebuilt).
+    // One store answers as it always has, from the store the set holds now.
+    let rows = crate::health::store_rows(&state).await;
+    if !crate::health::answers_as_one_store(&state, rows.as_ref()) {
+        return Json(crate::health::status_across_stores(&state, rows).await);
+    }
+    let state = state.current();
+    let search_state = stores::search_backend(&state).state();
     let daemon = state
         .health
         .as_ref()
@@ -847,11 +1021,22 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         Ok((schema_version, canonical_ready, artifacts_revision))
     })
     .await;
+    // A store control speaks for the one store too: its row is not canonical
+    // while a reload that added or widened a source waits for that source's
+    // first inventory, as over several stores (`health::across`).
+    let row_ready = match (rows, state.stores.all().first()) {
+        (Some(rows), Some(store)) => rows
+            .stores
+            .into_iter()
+            .find(|row| row.name == store.name)
+            .is_none_or(|row| row.canonical_ready),
+        _ => true,
+    };
     let response = match projection {
         Ok((schema_version, canonical_ready, artifacts_revision)) => StatusResponse {
             protocol_version: PROTOCOL_VERSION,
             schema_version,
-            canonical_ready: canonical_ready && state.projection.is_published(),
+            canonical_ready: canonical_ready && row_ready && state.projection.is_published(),
             search: if schema_version == schema::SCHEMA_VERSION {
                 search_state
             } else {
@@ -921,6 +1106,8 @@ async fn boost(
     if request.session_id.is_empty() {
         return Err(Failure::bad_request("boost needs a session_id"));
     }
+    // The boost reorders the store that owns the session.
+    let state = stores::for_session(&state, &request.session_id).await;
     let Some(ledger) = state.boost.as_ref() else {
         // No backfill loop to reorder — nothing to do, honestly said.
         return Ok(Json(BoostResponse { queued: false }));
@@ -1038,6 +1225,7 @@ async fn timeline(
     UrlPath(id): UrlPath<String>,
     Query(query): Query<TimelineQuery>,
 ) -> Result<Json<TimelinePage>, Failure> {
+    let state = stores::for_session(&state, &id).await;
     let limit = clamp_limit(query.limit, DEFAULT_LIST_LIMIT);
     let hide_pending = !state.projection.is_published();
     let page = with_read(state.projection.clone(), move |conn| {
@@ -1104,6 +1292,7 @@ async fn collaboration_timeline(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<CollaborationTimeline>, Failure> {
+    let state = stores::for_session(&state, &id).await;
     let hide_pending = !state.projection.is_published();
     with_read(state.projection.clone(), move |conn| {
         let Some(state) = queries::session_stream_state(conn, &id).map_err(store_err)? else {
@@ -1129,6 +1318,7 @@ async fn timeline_entry(
     State(state): State<AppState>,
     UrlPath((session_id, timeline_id)): UrlPath<(String, String)>,
 ) -> Result<Json<TimelineEntryResponse>, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     with_read(state.projection.clone(), move |conn| {
         let Some(state) = queries::session_stream_state(conn, &session_id).map_err(store_err)?
@@ -1153,6 +1343,7 @@ async fn report_work(
     State(state): State<AppState>,
     UrlPath((session_id, timeline_id)): UrlPath<(String, String)>,
 ) -> Result<Json<Vec<rosetta_core::TimelineEntry>>, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     with_read(state.projection.clone(), move |conn| {
         queries::report_work(conn, &session_id, &timeline_id, hide_pending)
@@ -1171,6 +1362,7 @@ async fn command(
     State(state): State<AppState>,
     UrlPath((session_id, timeline_id)): UrlPath<(String, String)>,
 ) -> Result<Json<CommandResponse>, Failure> {
+    let state = stores::for_session(&state, &session_id).await;
     let hide_pending = !state.projection.is_published();
     let source = with_read(state.projection.clone(), {
         let session_id = session_id.clone();
@@ -1230,13 +1422,13 @@ async fn search(
         SearchError::InvalidQuery(message) => Failure::bad_request(message),
         SearchError::Backend(_) => unreachable!("validation cannot produce a backend error"),
     })?;
-    if !state.projection.is_published() {
+    if !stores::any_published(&state) {
         return Ok(Json(SearchResponse {
             state: SearchState::building(),
             hits: Vec::new(),
         }));
     }
-    let backend = state.search.clone();
+    let backend = stores::search_backend(&state);
     let output = tokio::task::spawn_blocking(move || backend.search(query))
         .await
         .map_err(|error| Failure::internal(format!("search task failed: {error}")))?
@@ -1250,160 +1442,6 @@ async fn search(
         state: output.state,
         hits: output.hits,
     }))
-}
-
-#[derive(serde::Deserialize)]
-struct HeatmapQuery {
-    since_ms: Option<i64>,
-    offset_minutes: Option<i32>,
-}
-
-async fn heatmap(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-    Query(query): Query<HeatmapQuery>,
-) -> Result<Json<HeatmapResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let response = with_read(state.projection.clone(), move |conn| {
-        let project_id = (id != UNASSIGNED_PROJECT_ID).then_some(id.as_str());
-        let days = queries::heatmap_days_in_timezone_for_scope(
-            conn,
-            project_id,
-            query.since_ms.unwrap_or(0),
-            query.offset_minutes.unwrap_or(0),
-        )
-        .map_err(store_err)?;
-        Ok(HeatmapResponse { days })
-    })
-    .await?;
-    Ok(Json(response))
-}
-
-/// The heatmap figure's decomposition: per-model days plus an hour-of-day
-/// profile, both over the same `since_ms` window in the same offset — so
-/// every number here sums back to a `/heatmap` figure exactly.
-async fn usage(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-    Query(query): Query<HeatmapQuery>,
-) -> Result<Json<UsageResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let response = with_read(state.projection.clone(), move |conn| {
-        let since_ms = query.since_ms.unwrap_or(0);
-        let offset_minutes = query.offset_minutes.unwrap_or(0);
-        let project_id = (id != UNASSIGNED_PROJECT_ID).then_some(id.as_str());
-        let models =
-            queries::model_days_in_timezone_for_scope(conn, project_id, since_ms, offset_minutes)
-                .map_err(store_err)?;
-        let hours =
-            queries::hour_profile_in_timezone_for_scope(conn, project_id, since_ms, offset_minutes)
-                .map_err(store_err)?;
-        Ok(UsageResponse { models, hours })
-    })
-    .await?;
-    Ok(Json(response))
-}
-
-#[derive(serde::Deserialize)]
-struct DayUsageQuery {
-    day: String,
-    offset_minutes: Option<i32>,
-}
-
-async fn day_usage(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-    Query(query): Query<DayUsageQuery>,
-) -> Result<Json<DayUsageResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let response = with_read(state.projection.clone(), move |conn| {
-        let offset = query.offset_minutes.unwrap_or(0);
-        let normalized: Option<String> = conn
-            .query_row("SELECT date(?1, '+0 days')", [&query.day], |row| row.get(0))
-            .map_err(|error| store_err(error.into()))?;
-        if query.day.len() != 10
-            || normalized.as_deref() != Some(query.day.as_str())
-            || !(-840..=840).contains(&offset)
-        {
-            return Err(Failure::bad_request(
-                "Expected a YYYY-MM-DD date and an offset between -840 and 840 minutes",
-            ));
-        }
-        let project_id = (id != UNASSIGNED_PROJECT_ID).then_some(id.as_str());
-        let models = queries::model_hours_for_day_in_timezone_for_scope(
-            conn, project_id, &query.day, offset,
-        )
-        .map_err(store_err)?;
-        Ok(DayUsageResponse {
-            day: query.day,
-            models,
-        })
-    })
-    .await?;
-    Ok(Json(response))
-}
-
-/// The price catalog behind every cost figure, and the pricing version the
-/// open projection's rollup was priced with. Its coverage report reads the
-/// same `usage_bucket` rollup the other aggregates do, which an unpublished
-/// RAM build has not folded yet, so it shares their gate.
-async fn pricing(State(state): State<AppState>) -> Result<Json<PricingResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let (projection_version, unpriced) = with_read(state.projection.clone(), |conn| {
-        let version = rosetta_store::pricing::stored_version(conn).map_err(store_err)?;
-        // The coverage report: a model the catalog cannot price shows up here
-        // the day it is first used.
-        let unpriced = queries::unpriced_models(conn)
-            .map_err(store_err)?
-            .into_iter()
-            .map(
-                |(model, tokens, first_hour_ms, last_hour_ms)| UnpricedModel {
-                    reason: if rosetta_pricing::resolve(&model).is_none() {
-                        "unknown_model".to_owned()
-                    } else {
-                        "unpriced".to_owned()
-                    },
-                    model,
-                    tokens,
-                    first_hour_ms,
-                    last_hour_ms,
-                },
-            )
-            .collect();
-        Ok((version, unpriced))
-    })
-    .await?;
-    Ok(Json(PricingResponse {
-        basis: "list_price_equivalent".to_owned(),
-        catalog_version: rosetta_pricing::pricing_version().to_owned(),
-        projection_version,
-        models: u32::try_from(rosetta_pricing::models().len()).unwrap_or(u32::MAX),
-        unpriced,
-        sources: rosetta_pricing::sources()
-            .iter()
-            .map(|source| PricingSource {
-                name: source.name.to_owned(),
-                url: source.url.to_owned(),
-                revision: source.revision.to_owned(),
-                sha256: source.sha256.to_owned(),
-                license: source.license.to_owned(),
-            })
-            .collect(),
-    }))
-}
-
-async fn contribution(
-    State(state): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-) -> Result<Json<ContributionResponse>, Failure> {
-    require_canonical_aggregates(&state.projection)?;
-    let response = with_read(state.projection.clone(), move |conn| {
-        let project_id = (id != UNASSIGNED_PROJECT_ID).then_some(id.as_str());
-        let rows = queries::contribution_for_scope(conn, project_id).map_err(store_err)?;
-        Ok(ContributionResponse { rows })
-    })
-    .await?;
-    Ok(Json(response))
 }
 
 #[cfg(test)]

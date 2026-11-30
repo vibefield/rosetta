@@ -184,6 +184,9 @@ export function teamSessionIds(
       .filter((child) => child.parent_session_id === parentSessionId)
       .map((child) => [child.id, child]),
   );
+  // A row names a team member only among the direct children: with none, no
+  // row is read (2026-11-29, the reader's arrival cost).
+  if (direct.size === 0) return [];
   const ids = new Set(
     directChildren
       .filter(
@@ -361,6 +364,14 @@ export function teamChronology(
   rowsBySession: ReadonlyMap<string, readonly TimelineEntry[]>,
   coverage?: { readonly hasEarlier: boolean; readonly ready: boolean },
 ): TeamChronology {
+  // No team row to merge and no delivered boundary among the parent's own rows:
+  // nothing below is merged or counted twice, so the rows are the parent's as
+  // they are, and one arriving row reads every row once, not into three maps
+  // (2026-11-29, the reader's arrival cost).
+  if (![...rowsBySession.values()].some((rows) => rows.length > 0) &&
+    !parentRows.some((row) => row.body.type === "collaboration" && row.body.event.delivery_id !== null)) {
+    return { rows: parentRows, duplicateRepresentatives: new Map() };
+  }
   const seenTimelineIds = new Set(parentRows.map((row) => row.timeline_id));
   const duplicateRepresentatives = new Map<string, string>();
 
@@ -501,38 +512,11 @@ export function workerThreadLinks(
   const childrenByRow = new Map<string, SessionRow[]>();
   const referencedChildIdsByRow = new Map<string, string[]>();
 
+  const candidates = childCandidates(parentSessionId, sessions, excludedSessionIds);
   for (const line of lines) {
     const rowId = line.rows[0]?.timeline_id;
     if (rowId === undefined) continue;
-    const childIds = new Set(line.rows.flatMap((row) => linkedChildSessionIds(row)));
-    const nativeToolIds = new Set(
-      line.rows.flatMap((row) =>
-        row.body.type === "tool_use"
-          ? [row.body.tool.correlation.key, row.body.tool.native.id].filter(
-              (value): value is string => value !== null,
-            )
-          : [],
-      ),
-    );
-    for (const child of sessions.values()) {
-      if (
-        child.parent_session_id === parentSessionId &&
-        !excludedSessionIds.has(child.id) &&
-        child.delegation?.parent_tool_native_id != null &&
-        nativeToolIds.has(child.delegation.parent_tool_native_id)
-      ) {
-        childIds.add(child.id);
-      }
-    }
-    for (const childId of childIds) {
-      const child = sessions.get(childId);
-      if (
-        child === undefined ||
-        child.parent_session_id !== parentSessionId ||
-        excludedSessionIds.has(child.id)
-      ) {
-        continue;
-      }
+    for (const child of lineChildren(line, candidates)) {
       const anchor = anchorRowByChild.get(child.id);
       if (anchor === undefined) {
         anchorRowByChild.set(child.id, rowId);
@@ -548,6 +532,62 @@ export function workerThreadLinks(
   }
 
   return { anchorRowByChild, childrenByRow, referencedChildIdsByRow };
+}
+
+/** The sessions a line of this document may link: the parent's own children that are not excluded, in the sessions'
+ * order, and by id. Kept as the same object while they are the same sessions, so each line's answer below is kept
+ * across a catalog that is made again with the same children (2026-11-29, the reader's arrival cost). */
+interface ChildCandidates {
+  readonly list: readonly SessionRow[];
+  readonly byId: ReadonlyMap<string, SessionRow>;
+}
+let lastCandidates: ChildCandidates = { list: [], byId: new Map() };
+
+function childCandidates(
+  parentSessionId: string,
+  sessions: ReadonlyMap<string, SessionRow>,
+  excludedSessionIds: ReadonlySet<string>,
+): ChildCandidates {
+  const list: SessionRow[] = [];
+  for (const child of sessions.values()) {
+    if (child.parent_session_id === parentSessionId && !excludedSessionIds.has(child.id)) list.push(child);
+  }
+  const held = lastCandidates;
+  if (held.list.length === list.length && held.list.every((child, index) => child === list[index])) return held;
+  lastCandidates = { list, byId: new Map(list.map((child) => [child.id, child])) };
+  return lastCandidates;
+}
+
+/** The children one line links, kept by the line for as long as the candidates are the same object: one arriving
+ * row reads the lines it changed, not every line's rows against every session. */
+const linkedByLine = new WeakMap<LedgerLine, { readonly candidates: ChildCandidates; readonly children: readonly SessionRow[] }>();
+
+function lineChildren(line: LedgerLine, candidates: ChildCandidates): readonly SessionRow[] {
+  const held = linkedByLine.get(line);
+  if (held !== undefined && held.candidates === candidates) return held.children;
+  const childIds = new Set(line.rows.flatMap((row) => linkedChildSessionIds(row)));
+  const nativeToolIds = new Set(
+    line.rows.flatMap((row) =>
+      row.body.type === "tool_use"
+        ? [row.body.tool.correlation.key, row.body.tool.native.id].filter(
+            (value): value is string => value !== null,
+          )
+        : [],
+    ),
+  );
+  for (const child of candidates.list) {
+    if (child.delegation?.parent_tool_native_id != null && nativeToolIds.has(child.delegation.parent_tool_native_id)) {
+      childIds.add(child.id);
+    }
+  }
+  // A linked id names a child of this document only when it is one of the candidates.
+  const children: SessionRow[] = [];
+  for (const childId of childIds) {
+    const child = candidates.byId.get(childId);
+    if (child !== undefined) children.push(child);
+  }
+  linkedByLine.set(line, { candidates, children });
+  return children;
 }
 
 /** Recover report work only when canonical evidence names the exact source

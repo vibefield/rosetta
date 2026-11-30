@@ -1,20 +1,20 @@
 //! The `AgentAdapter` implementation and stream admission boundary.
 
 use std::any::Any;
+use std::collections::BTreeSet;
 
 use rosetta_adapter_support::GroundTruthDoc;
 use rosetta_adapter_support::adapter::{
-    AgentAdapter, FileStat, LineOutcome, NormalizeCtx, SkimResult, SnapshotPlan, SnapshotQuery,
-    StreamDriver,
+    AgentAdapter, BoundPlan, FileStat, LineOutcome, NamedPath, NormalizeCtx, ProjectTakeIn,
+    SkimResult, SnapshotPlan, SnapshotQuery, StreamDriver,
 };
 use rosetta_core::rows::{SessionRole, TitleKind};
 use serde_json::Value;
 
 use crate::normalize::{self, AntigravityState};
 use crate::raw::conversation::{GEN_METADATA_QUERY, STEPS_QUERY};
-use crate::spec;
 use crate::time::rfc3339_ms;
-use crate::usage;
+use crate::{bound, spec, usage};
 
 pub struct AntigravityAdapter;
 
@@ -54,7 +54,7 @@ impl AgentAdapter for AntigravityAdapter {
     fn snapshot_plan(&self, stream_id: &str) -> Option<SnapshotPlan> {
         match stream_id {
             spec::CONVERSATION_SUMMARIES => Some(SnapshotPlan {
-                sessions_sql: SUMMARIES_SQL.to_owned(),
+                sessions_sql: summaries_sql("", ""),
                 // This database is metadata-only. The transcript remains the one
                 // authoritative timeline source.
                 record_queries: Vec::new(),
@@ -62,6 +62,40 @@ impl AgentAdapter for AntigravityAdapter {
             spec::CONVERSATION_DB => Some(conversation_plan()),
             _ => None,
         }
+    }
+
+    /// The summary index holds every conversation's row, so a pass that
+    /// opens only chosen conversations reads it by statements bound to them
+    /// (`bound.rs`). A conversation's own database is read whole: it is
+    /// that conversation's alone.
+    fn bound_plan(&self, stream_id: &str, _tables: &BTreeSet<String>) -> Option<BoundPlan> {
+        (stream_id == spec::CONVERSATION_SUMMARIES).then(bound::summaries_bound_plan)
+    }
+
+    /// `conversations/<id>.db` is conversation `<id>`'s own store.
+    fn database_owner(&self, stream_id: &str, relative_path: &str) -> Option<String> {
+        if stream_id != spec::CONVERSATION_DB {
+            return None;
+        }
+        bound::conversation_db_owner(relative_path).map(str::to_owned)
+    }
+
+    /// `brain/<id>/…` is conversation `<id>`'s folder. The name says the
+    /// conversation and not its root, and the transcript never repeats the
+    /// id, so the path is kept only once a database confirmed `<id>`.
+    fn named_path(&self, relative_path: &str) -> Option<NamedPath> {
+        let id = bound::brain_owner(relative_path)?;
+        Some(NamedPath {
+            owner: id.to_owned(),
+            session: Some(id.to_owned()),
+            confirm: true,
+        })
+    }
+
+    /// `workspace_uris` is each conversation's working folder, read with its
+    /// id alone (`BoundPlan::folders_sql`).
+    fn project_take_in(&self) -> ProjectTakeIn {
+        ProjectTakeIn::Columns
     }
 
     fn init_state(&self) -> Option<Box<dyn Any + Send>> {
@@ -203,18 +237,32 @@ fn conversation_plan() -> SnapshotPlan {
     }
 }
 
+/// A summary row's working folder. `workspace_uris` has been written both as
+/// a URI and as a JSON array across releases; accept either without inventing
+/// a cwd when the field is empty. `summary` is the row's alias.
+pub(crate) const SUMMARY_CWD: &str = r#"CASE
+        WHEN json_valid(summary.workspace_uris)
+          THEN NULLIF(REPLACE(json_extract(summary.workspace_uris, '$[0]'), 'file://', ''), '')
+        WHEN summary.workspace_uris LIKE 'file://%'
+          THEN NULLIF(SUBSTR(summary.workspace_uris, 8), '')
+        ELSE NULLIF(summary.workspace_uris, '')
+    END"#;
+
 /// Enumerate the summary index and resolve native parent chains. Empty strings
-/// are Antigravity's persisted null representation. `workspace_uris` has been
-/// written both as a URI and as a JSON array across releases; accept either
-/// without inventing a cwd when the field is empty.
-const SUMMARIES_SQL: &str = r#"
+/// are Antigravity's persisted null representation. `seed` filters the rows
+/// the walks start from and `filter` the rows listed: both empty for the whole
+/// plan, the chosen ids for the bound one (`bound.rs`); each row's walk is its
+/// own, so its root is the same either way.
+pub(crate) fn summaries_sql(seed: &str, filter: &str) -> String {
+    format!(
+        r#"
 WITH RECURSIVE lineage(native_session_id, ancestor_id, parent_id, depth) AS (
     SELECT
         conversation_id,
         conversation_id,
         NULLIF(parent_conversation_id, ''),
         0
-    FROM conversation_summaries
+    FROM conversation_summaries{seed}
     UNION ALL
     SELECT
         lineage.native_session_id,
@@ -230,13 +278,7 @@ SELECT
     summary.conversation_id AS native_session_id,
     NULLIF(summary.title, '') AS title,
     NULLIF(summary.preview, '') AS summary,
-    CASE
-        WHEN json_valid(summary.workspace_uris)
-          THEN NULLIF(REPLACE(json_extract(summary.workspace_uris, '$[0]'), 'file://', ''), '')
-        WHEN summary.workspace_uris LIKE 'file://%'
-          THEN NULLIF(SUBSTR(summary.workspace_uris, 8), '')
-        ELSE NULLIF(summary.workspace_uris, '')
-    END AS cwd,
+    {SUMMARY_CWD} AS cwd,
     CAST((julianday(summary.last_modified_time) - 2440587.5) * 86400000 AS INTEGER)
       AS started_at,
     CAST((julianday(summary.last_modified_time) - 2440587.5) * 86400000 AS INTEGER)
@@ -258,9 +300,11 @@ SELECT
         WHEN NULLIF(summary.parent_conversation_id, '') IS NULL THEN 'main'
         ELSE 'subagent'
     END AS role
-FROM conversation_summaries AS summary
+FROM conversation_summaries AS summary{filter}
 ORDER BY summary.conversation_id
-"#;
+"#
+    )
+}
 
 fn take_state(ctx: &mut NormalizeCtx) -> Box<AntigravityState> {
     match ctx.state.take() {

@@ -99,6 +99,92 @@ describe("conversation-first activity groups", () => {
     assert.deepEqual([...cuts.cutBefore], [rows[2].timeline_id]);
   });
 
+  it("draws the live line before the next prompt when it falls on a turn that finished", () => {
+    const finished = () => notice({ type: "turn_ended", outcome: "finished", reason: null });
+    const rows = sequence([human(), reply(), finished(), human("next"), reply("ok")]);
+    const result = blocks(rows, { watermark: 2 });
+    assert.deepEqual(result.map(block => block.kind), ["prompt", "reply", "watermark", "prompt", "reply"]);
+    assert.equal(result[2].key, `watermark:${rows[3].session_id}:${rows[3].timeline_id}`);
+    assert.equal(activityCuts(rows, 2).watermarkId, rows[3].timeline_id);
+  });
+
+  it("says a missing stretch that ends at a turn that finished, before the next prompt", () => {
+    const rows = sequence([human(), reply(), notice({ type: "turn_ended", outcome: "finished", reason: null }),
+      human("next"), reply("ok")]);
+    [1, 2, 6, 7, 8].forEach((ordinal, i) => { rows[i].ordinal = ordinal; });
+    const result = blocks(rows);
+    assert.deepEqual(result.map(block => block.kind), ["prompt", "reply", "gap", "prompt", "reply"]);
+    assert.equal(result.filter(block => block.kind === "gap").length, 1);
+    assert.equal(result[2].count, 3);
+    assert.deepEqual([...activityCuts(rows, null).gaps], [[rows[3].timeline_id, 3]]);
+  });
+
+  it("brings the live line back once a prompt arrives after a trailing turn that finished", () => {
+    const rows = sequence([human(), reply(), notice({ type: "turn_ended", outcome: "finished", reason: null })]);
+    assert.deepEqual(blocks(rows, { watermark: 2 }).map(block => block.kind), ["prompt", "reply"]);
+    assert.equal(activityCuts(rows, 2).watermarkId, null, "nothing drawn has arrived yet");
+    const later = sequence([...rows, human("next")]);
+    assert.deepEqual(blocks(later, { watermark: 2 }).map(block => block.kind), ["prompt", "reply", "watermark", "prompt"]);
+  });
+
+  it("keeps the live line and a gap on a failed or a stopped end, which are drawn", () => {
+    for (const outcome of ["failed", "stopped"]) {
+      const rows = sequence([human(), reply(), notice({ type: "turn_ended", outcome, reason: null }), human("next")]);
+      assert.deepEqual(blocks(rows, { watermark: 2 }).map(block => block.kind),
+        ["prompt", "reply", "watermark", "activity", "prompt"], outcome);
+      [1, 2, 6, 7].forEach((ordinal, i) => { rows[i].ordinal = ordinal; });
+      assert.deepEqual(blocks(rows).map(block => block.kind), ["prompt", "reply", "gap", "activity", "prompt"], outcome);
+    }
+  });
+
+  it("says a missing stretch that ends at a trailing turn that finished, after the last turn", () => {
+    const rows = sequence([human(), reply(), notice({ type: "turn_ended", outcome: "finished", reason: null })]);
+    [1, 2, 6].forEach((ordinal, i) => { rows[i].ordinal = ordinal; });
+    const result = blocks(rows);
+    assert.deepEqual(result.map(block => block.kind), ["prompt", "reply", "gap"]);
+    assert.equal(result[2].count, 3);
+    assert.equal(result[2].key, `gap:${rows[2].session_id}:${rows[2].timeline_id}`);
+    assert.equal(result[2].at, rows[2].at);
+    const cuts = activityCuts(rows, null);
+    assert.deepEqual([...cuts.gaps], [], "no drawn row follows it");
+    assert.deepEqual(cuts.trailingGap, { count: 3, row: rows[2] });
+    assert.ok(!cuts.cutBefore.has(rows[2].timeline_id));
+    // Once a drawn row arrives, the gap stands before it and nothing trails.
+    const later = sequence([...rows, human("next")]);
+    [1, 2, 6, 7].forEach((ordinal, i) => { later[i].ordinal = ordinal; });
+    assert.deepEqual(blocks(later).map(block => block.kind), ["prompt", "reply", "gap", "prompt"]);
+    assert.equal(activityCuts(later, null).trailingGap, null);
+  });
+
+  it("draws a trailing missing stretch once, at the end of the last sitting", () => {
+    const rows = sequence([human(), reply(), human("later"), reply("ok"),
+      notice({ type: "turn_ended", outcome: "finished", reason: null })]);
+    [1, 2, 3, 4, 9].forEach((ordinal, i) => { rows[i].ordinal = ordinal; });
+    for (const row of rows.slice(2)) row.at += 3 * 60 * 60_000;
+    const result = project(rows);
+    assert.equal(result.length, 2);
+    assert.deepEqual(result[0].blocks.map(block => block.kind), ["prompt", "reply"]);
+    assert.deepEqual(result[1].blocks.map(block => block.kind), ["prompt", "reply", "gap"]);
+    assert.equal(result[1].blocks[2].count, 4);
+  });
+
+  it("says a trailing missing stretch whose only later row is a removed copy", () => {
+    const rows = sequence([human(), reply(), peer()]);
+    rows[2].ordinal = 6;
+    const cuts = activityCuts(rows, null, [rows[0], rows[1]]);
+    assert.deepEqual([...cuts.gaps], []);
+    assert.deepEqual(cuts.trailingGap, { count: 3, row: rows[2] });
+  });
+
+  it("leaves a trailing failed or stopped end to carry its own gap", () => {
+    for (const outcome of ["failed", "stopped"]) {
+      const rows = sequence([human(), reply(), notice({ type: "turn_ended", outcome, reason: null })]);
+      [1, 2, 6].forEach((ordinal, i) => { rows[i].ordinal = ordinal; });
+      assert.deepEqual(blocks(rows).map(block => block.kind), ["prompt", "reply", "gap", "activity"], outcome);
+      assert.equal(activityCuts(rows, null).trailingGap, null, outcome);
+    }
+  });
+
   it("counts canonical deliveries once and does not manufacture gaps from private teammate ordinals", () => {
     const root = sequence([human(), shell("pwd"), reply("Done")]);
     root[2].at = now + 10_000;

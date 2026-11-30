@@ -10,6 +10,7 @@
 //!                  [--token-file FILE [--grant-key-file FILE]] [--allow-origin ORIGIN ...]
 //!                  [--export-root DIR]
 //!   rosettad rebuild --db PATH [--ledger DIR] [--agent KIND ...] [--enroll FILE]
+//!   rosettad rebuild --db PATH --enroll FILE --store NAME
 //!   rosettad ledger compact --db PATH [--ledger DIR] [--level N] [--long]
 //!   rosettad ledger verify --db PATH | --ledger DIR [--json]
 //!
@@ -106,6 +107,7 @@ mod publication;
 mod recovery;
 mod runtime_ledger;
 mod serve;
+mod stores;
 #[cfg(test)]
 mod test_support;
 
@@ -164,6 +166,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "  rebuild --db PATH [--ledger DIR] [--agent KIND ...] [--enroll FILE] [--profile]"
             );
+            eprintln!("  rebuild --db PATH --enroll FILE --store NAME");
             eprintln!(
                 "  ledger compact --db PATH [--ledger DIR] [--level N] [--long] [--force] [--dry-run] [--json]"
             );
@@ -178,7 +181,16 @@ fn main() -> ExitCode {
                 "   enabled_kinds consents discovered kinds at start, runtimes adds managed absolute roots that are consented by construction;"
             );
             eprintln!(
-                "   the file is authoritative: with it, consent is exactly enabled_kinds plus --agent/--all-agents, so dropping a kind REVOKES it)"
+                "   the file is authoritative: with it, consent is exactly enabled_kinds plus --agent/--all-agents, so dropping a kind REVOKES it;"
+            );
+            eprintln!(
+                "   or, read by serve alone, {{\"format\":2,\"stores\":[{{\"name\",\"sources\":[{{\"kind\",\"root\"?,\"label\"?,\"include\"?,\"exclude\"?}}...]}}...],\"delete\"?:[NAME...]}}:"
+            );
+            eprintln!(
+                "   stores in precedence order, each source a kind and a root (absent: the kind's own) with filters by project and by session,"
+            );
+            eprintln!(
+                "   include {{\"projects\",\"sessions\"}} taking in (absent: the whole root) and exclude leaving out; delete names stores whose folders go)"
             );
             eprintln!(
                 "  (serve access, docs/AUTH.md: --token-file FILE holds the bearer (32+ visible ASCII chars; the file is trimmed) and then EVERY route and"
@@ -249,6 +261,8 @@ struct Flags {
     /// The supervisor's enrollment file (`enroll.rs`): consent for
     /// discovered kinds plus managed extra roots. Read once at start.
     enroll: Option<PathBuf>,
+    /// `rebuild`: the store of a record of stores to rebuild alone.
+    store: Option<String>,
     /// serve only: expose the completed metadata projection and keep serving,
     /// but do not read any complete source records.
     stop_after_meta: bool,
@@ -387,6 +401,7 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         addr: None,
         all_agents: false,
         enroll: None,
+        store: None,
         stop_after_meta: false,
         restart_incomplete: false,
         slice_budget: None,
@@ -444,6 +459,9 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--enroll" => {
                 flags.enroll = Some(PathBuf::from(take_value(args, &mut at)?));
+            }
+            "--store" => {
+                flags.store = Some(take_value(args, &mut at)?);
             }
             "--stop-after-meta" => {
                 flags.stop_after_meta = true;
@@ -1148,7 +1166,9 @@ pub(crate) fn plan_parallel_cold_runtime(
         ledger_codec,
         instrument,
     } = request;
-    runtime.enabled = true;
+    // Consent, persisted for the next start; never for a runtime whose
+    // source takes in only chosen sessions or projects.
+    runtime.enabled = crate::serve::named::persists_enabled(&opts, &runtime.id);
     let capture_started = Instant::now();
     let mut planner = Store::open_in_memory_for_cold_planning()
         .map_err(|error| format!("opening {} cold planner: {error}", adapter.kind()))?;
@@ -1178,6 +1198,10 @@ pub(crate) fn plan_parallel_cold_runtime(
         ledger.as_mut(),
     )
     .map_err(|error| error.to_string())?;
+    // A pass under a selection says once what it could not do.
+    for note in meta.selection_notes(&identity_name(&identity)) {
+        eprintln!("{note}");
+    }
     let meta_wall_ms = meta_started.elapsed().as_secs_f64() * 1_000.0;
     let meta_profile = instrument.snapshot().delta_since(&meta_before);
 
@@ -2262,24 +2286,30 @@ fn rebuild_runtimes(
 
     if preflight {
         for entry in &chosen {
-            let scan = rosetta_capture::visit_ledger::<rosetta_capture::CaptureError, _>(
-                &entry.dir,
-                |_| Ok(()),
-            )
-            .map_err(|error| error.to_string())?;
-            if scan.entries == 0 {
-                return Err(format!("{} ledger is empty", entry.dir.display()));
-            }
-            if scan.torn_segments > 0 {
-                return Err(format!(
-                    "{} has {} torn/corrupt segment tails; refusing to replace the projection",
-                    entry.dir.display(),
-                    scan.torn_segments
-                ));
-            }
+            preflight_runtime_ledger(&entry.dir, true)?;
         }
     }
     Ok(chosen)
+}
+
+/// Whether the runtime ledger at `dir` may stand in for a projection a
+/// rebuild replaces: it is read end to end, and a torn or corrupt tail is
+/// refused. With `must_hold` a ledger that holds no entry is refused too: a
+/// projection that holds sessions is never replaced from nothing.
+fn preflight_runtime_ledger(dir: &std::path::Path, must_hold: bool) -> Result<(), String> {
+    let scan = rosetta_capture::visit_ledger::<rosetta_capture::CaptureError, _>(dir, |_| Ok(()))
+        .map_err(|error| error.to_string())?;
+    if must_hold && scan.entries == 0 {
+        return Err(format!("{} ledger is empty", dir.display()));
+    }
+    if scan.torn_segments > 0 {
+        return Err(format!(
+            "{} has {} torn/corrupt segment tails; refusing to replace the projection",
+            dir.display(),
+            scan.torn_segments
+        ));
+    }
+    Ok(())
 }
 
 fn projection_parent(db: &std::path::Path) -> &std::path::Path {
@@ -2361,18 +2391,19 @@ fn publish_private_projection(
         before_install()?;
         install_rebuilt_projection(db, temp.as_ref())?;
         let _installed = temp.keep();
-        // The old projection is no longer observable. Remove image members no
-        // row names (old WebP bundles included) and stale or orphan rendition
-        // caches now, never during preparation or before atomic installation.
+        // The old projection is no longer observable. Remove members of every
+        // kind no row names (old WebP bundles included) and stale or orphan
+        // rendition caches now, never during preparation or before atomic
+        // installation.
         let cleanup =
             rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|error| error.to_string())
                 .and_then(|installed| {
-                    rosetta_store::assets::prune_unreferenced_images(&installed, db)
+                    rosetta_store::assets::prune_unreferenced_members(&installed, db)
                         .map_err(|error| error.to_string())
                 });
         if let Err(error) = cleanup {
-            eprintln!("image cache cleanup deferred: {error}");
+            eprintln!("member cleanup deferred: {error}");
         }
         Ok(())
     })
@@ -2434,6 +2465,9 @@ fn install_rebuilt_projection(db: &std::path::Path, temp: &std::path::Path) -> R
 /// surface, so validation or replay failure leaves it byte-for-byte usable.
 fn cmd_rebuild(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(args)?;
+    if let Some(name) = flags.store.clone() {
+        return stores::rebuild::cmd_store(&flags, &name);
+    }
     let db = flags.db.clone().ok_or("rebuild needs --db PATH")?;
     let ledgers = ledger_root(&flags, &db);
     if !ledgers.is_dir() {
@@ -2527,6 +2561,7 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
                             allow_unsealed_sources: allow_retired_unsealed,
                             cancel: None,
                             withhold_session_health: false,
+                            restore_prefixes: false,
                         },
                     )
                     .map_err(|error| error.to_string())?;
@@ -2621,6 +2656,7 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
                     allow_unsealed_sources: allow_retired_unsealed,
                     cancel: None,
                     withhold_session_health: false,
+                    restore_prefixes: false,
                 },
             )
             .map_err(|error| error.to_string())?;

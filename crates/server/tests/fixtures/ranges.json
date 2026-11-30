@@ -1,0 +1,12 @@
+{"member_len": 1000,
+ "cases": [
+  {"range": "bytes=0-1", "status": 206, "content_range": "bytes 0-1/1000", "first": 0, "last": 1},
+  {"range": "bytes=-100", "status": 206, "content_range": "bytes 900-999/1000", "first": 900, "last": 999},
+  {"range": "bytes=990-5000", "status": 206, "content_range": "bytes 990-999/1000", "first": 990, "last": 999},
+  {"range": "bytes=1000-", "status": 416, "content_range": "bytes */1000"},
+  {"range": "bytes=-0", "status": 416, "content_range": "bytes */1000"},
+  {"range": "bytes=5-2", "status": 200, "content_range": null},
+  {"range": "bytes=0-1,5-9", "status": 200, "content_range": null},
+  {"range": "items=0-1", "status": 200, "content_range": null}],
+ "if_range": [ {"value": "strong", "honoured": true}, {"value": "other", "honoured": false},
+               {"value": "date", "honoured": false} ]}

@@ -5,9 +5,9 @@
     "session_id": "5696213dbc7d8e723bcab99b74327bd57d5418874c79285037a02a9fbe18ffc6",
     "ordinal": 2,
     "group": {
-      "id": "bfc953cc69cad415bfdf3a9279dd27bd675bead89f9814f320f7974b9c0f41e6",
-      "kind": "synthetic",
-      "derivation": "synthetic"
+      "id": "msg_01a036c5-726e-7763-a2da-e083e9c7556c",
+      "kind": "human_turn",
+      "derivation": "native"
     },
     "response": null,
     "block_index": null,
@@ -51,9 +51,9 @@
     "session_id": "5696213dbc7d8e723bcab99b74327bd57d5418874c79285037a02a9fbe18ffc6",
     "ordinal": 3,
     "group": {
-      "id": "20526f2fcae09291c9089ce9ac1e44ecb392700d0cdf65b08870046436ef771f",
-      "kind": "synthetic",
-      "derivation": "synthetic"
+      "id": "01a036c5-725b-7970-948d-bbfb2a3594af",
+      "kind": "agent_cycle",
+      "derivation": "native"
     },
     "response": null,
     "block_index": null,
@@ -115,13 +115,59 @@
   },
   {
     "op": "message",
-    "timeline_id": "92762ea5051f0a6b0500058812ec224e36580bfb190f32c0921a6d7f7f00d1d0",
+    "timeline_id": "360b4fe6da96b726f4313c1d9ad3ae67a3e9764b2e86f0c197cc014152a5e98c",
     "session_id": "5696213dbc7d8e723bcab99b74327bd57d5418874c79285037a02a9fbe18ffc6",
     "ordinal": 4,
     "group": {
-      "id": "92762ea5051f0a6b0500058812ec224e36580bfb190f32c0921a6d7f7f00d1d0",
-      "kind": "synthetic",
-      "derivation": "synthetic"
+      "id": "01a036c5-725b-7970-948d-bbfb2a3594af#turn-end",
+      "kind": "system_cycle",
+      "derivation": "native"
+    },
+    "response": null,
+    "block_index": null,
+    "native_id": null,
+    "parent_native_id": null,
+    "at": 1787625304694,
+    "model": null,
+    "effort": null,
+    "body": {
+      "type": "notice",
+      "notice": {
+        "type": "turn_ended",
+        "outcome": "finished",
+        "reason": null
+      }
+    },
+    "parent_tool_native_id": null,
+    "usage": {
+      "input": null,
+      "output": null,
+      "cache_read": null,
+      "cache_write": null,
+      "thinking": null,
+      "cache_write_1h": null,
+      "web_searches": null,
+      "service_tier": null,
+      "route": null,
+      "billed_pico_usd": null,
+      "scope": "request",
+      "requests": null
+    },
+    "provenance": {
+      "agent_version": "0.149.1",
+      "src_cursor": 12,
+      "src_offset": 33444
+    }
+  },
+  {
+    "op": "message",
+    "timeline_id": "92762ea5051f0a6b0500058812ec224e36580bfb190f32c0921a6d7f7f00d1d0",
+    "session_id": "5696213dbc7d8e723bcab99b74327bd57d5418874c79285037a02a9fbe18ffc6",
+    "ordinal": 5,
+    "group": {
+      "id": "msg_01a036c5-73d4-74c0-92ae-b77bee1370d6",
+      "kind": "human_turn",
+      "derivation": "native"
     },
     "response": null,
     "block_index": null,
@@ -163,11 +209,11 @@
     "op": "message",
     "timeline_id": "b7f16582aab6282845f35327fcbce425aa36bac010bdf5f53b39b7f309de06ea",
     "session_id": "5696213dbc7d8e723bcab99b74327bd57d5418874c79285037a02a9fbe18ffc6",
-    "ordinal": 5,
+    "ordinal": 6,
     "group": {
-      "id": "b7f16582aab6282845f35327fcbce425aa36bac010bdf5f53b39b7f309de06ea",
-      "kind": "synthetic",
-      "derivation": "synthetic"
+      "id": "01a036c5-73c5-7c20-a189-0b747c1e709c",
+      "kind": "agent_cycle",
+      "derivation": "native"
     },
     "response": null,
     "block_index": null,
@@ -225,6 +271,52 @@
       "billed_pico_usd": null,
       "scope": "request",
       "requests": null
+    }
+  },
+  {
+    "op": "message",
+    "timeline_id": "85efac0319572d3b896532a6a10aff84fab76a2be86af2c12c634ae70a724400",
+    "session_id": "5696213dbc7d8e723bcab99b74327bd57d5418874c79285037a02a9fbe18ffc6",
+    "ordinal": 7,
+    "group": {
+      "id": "01a036c5-73c5-7c20-a189-0b747c1e709c#turn-end",
+      "kind": "system_cycle",
+      "derivation": "native"
+    },
+    "response": null,
+    "block_index": null,
+    "native_id": null,
+    "parent_native_id": null,
+    "at": 1787625305052,
+    "model": null,
+    "effort": null,
+    "body": {
+      "type": "notice",
+      "notice": {
+        "type": "turn_ended",
+        "outcome": "finished",
+        "reason": null
+      }
+    },
+    "parent_tool_native_id": null,
+    "usage": {
+      "input": null,
+      "output": null,
+      "cache_read": null,
+      "cache_write": null,
+      "thinking": null,
+      "cache_write_1h": null,
+      "web_searches": null,
+      "service_tier": null,
+      "route": null,
+      "billed_pico_usd": null,
+      "scope": "request",
+      "requests": null
+    },
+    "provenance": {
+      "agent_version": "0.149.1",
+      "src_cursor": 21,
+      "src_offset": 37823
     }
   }
 ]

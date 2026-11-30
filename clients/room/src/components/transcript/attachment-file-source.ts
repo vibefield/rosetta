@@ -5,16 +5,17 @@
 // + `FileSource` pair the worktree supplies, so thumbnails and inline image
 // markers open the established image view instead of navigating the page.
 // Addresses come from the host's asset source; bytes ride the reading
-// session's client.
+// session's client. Both are read from the parts' own context, which the room
+// provides and a view with no room around it provides alone.
 
 import { useMemo } from "react";
 import type { AssetRef } from "@vibefield/rosetta-protocol";
 import type { AttachmentFact } from "../../lib/transcript";
 import type { AssetSource, AssetUrl } from "../../ports";
-import { useReadingSession, useRoom } from "../../room-context";
-import { resolveKind } from "../file-viewer";
-import type { FileHandle, FileSource } from "../file-viewer";
-import type { ImageResource } from "../file-viewer/types";
+import { useParts, useReadingSession } from "../../parts-context";
+// The kind table alone: the viewer's index would load every view with it.
+import { kindOfName } from "../file-viewer/kinds";
+import type { FileHandle, FileSource, ImageResource } from "../file-viewer/types";
 import { isRecordedImageAsset, isRecordedVideoAsset } from "../../lib/image-media";
 
 const EXTENSION_BY_MEDIA_TYPE: ReadonlyMap<string, string> = new Map([
@@ -59,7 +60,7 @@ export function attachmentViewerName(fact: AttachmentFact): string {
     fact.name?.trim() ||
     fact.ref?.label?.trim() ||
     "Image";
-  const kind = resolveKind(base).viewer.id;
+  const kind = kindOfName(base).viewer;
   if (kind === "image" || kind === "svg") return base;
   const mediaType = fact.mediaType ?? (source?.type === "asset" ? source.asset.media_type : null);
   const extension = mediaType === null ? undefined : EXTENSION_BY_MEDIA_TYPE.get(mediaType.toLowerCase());
@@ -133,7 +134,7 @@ export function createAttachmentReader(assets: AssetSource, readAsset: AssetRead
 /** The attachment reader for the document being read here: the host's
  * addresses, and bytes through the reading session's client. */
 export function useAttachmentReader(): AttachmentReader {
-  const { assets, sessions } = useRoom();
+  const { assets, sessions } = useParts();
   const sessionId = useReadingSession();
   return useMemo(() => createAttachmentReader(assets, (asset, signal) => {
     if (sessionId === null) return Promise.reject(new Error("No session is open to read that attachment"));

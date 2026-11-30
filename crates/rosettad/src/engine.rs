@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rosetta_adapter_support::AgentAdapter;
-use rosetta_capture::{Ledger, NotifyEvents, SourceEvent, SourceEvents};
+use rosetta_capture::{Ledger, SourceEvent, SourceEvents};
 use rosetta_core::rows::{RuntimeRow, StreamState};
 use rosetta_pipeline::{
     ColdLane, ColdSchedule, IngestOptions, IngestPlan, Instrument, InstrumentSnapshot, MetaReport,
@@ -41,7 +41,8 @@ pub(crate) struct BackfillRuntime {
     pub name: String,
     pub root: PathBuf,
     pub discovery_truncated: bool,
-    pub events: NotifyEvents,
+    /// The runtime's watcher, boxed so a test can script its hints.
+    pub events: Box<dyn SourceEvents>,
     pub ledger: Option<Ledger>,
     pub meta: MetaReport,
     pub roster: Vec<SessionFile>,
@@ -135,19 +136,23 @@ pub(crate) fn now_ms() -> i64 {
 /// the row seam carries only watched sessions (the scope armed from
 /// [`Hub::watched_sessions`] between passes); on the live path it carries
 /// everything. Returns items fanned out to subscribers.
+///
+/// Both drains go to the partition of the store this writer thread serves
+/// (`serve::named`): the home store's unless an engine marked the thread.
 pub(crate) fn absorb_effects(store: &mut Store, hub: &Hub) -> Result<usize, String> {
+    let name = crate::serve::named::serving();
     let mut fanned = 0_usize;
     let rows = store.drain_effects();
     if !rows.is_empty() {
         let report = hub
-            .absorb(store.conn(), rows, now_ms())
+            .absorb_store(&name, store.conn(), rows, now_ms())
             .map_err(|error| format!("absorbing row effects: {error}"))?;
         fanned += usize::try_from(report.session_mutations + report.meta_events).unwrap_or(0);
     }
     let effects = store.drain_meta_effects();
     if !effects.is_empty() {
         fanned += hub
-            .absorb_meta(store.conn(), effects)
+            .absorb_meta_store(&name, store.conn(), effects)
             .map_err(|error| format!("absorbing metadata effects: {error}"))?;
     }
     Ok(fanned)
@@ -170,6 +175,9 @@ pub(crate) trait Fanout {
     ) -> Result<usize, String>;
 }
 
+/// The hub in the name of the store this writer thread serves
+/// (`serve::named`): its partition takes the effects, and only the sessions
+/// no other store owns are invalidated.
 impl Fanout for Hub {
     fn absorb_rows(
         &self,
@@ -178,13 +186,13 @@ impl Fanout for Hub {
         now: i64,
     ) -> Result<usize, String> {
         let report = self
-            .absorb(conn, effects, now)
+            .absorb_store(&crate::serve::named::serving(), conn, effects, now)
             .map_err(|error| format!("absorbing row effects: {error}"))?;
         Ok(usize::try_from(report.session_mutations + report.meta_events).unwrap_or(0))
     }
 
     fn invalidate(&self, sessions: &[String], now: i64) -> u64 {
-        self.invalidate_sessions(sessions.iter().map(String::as_str), now)
+        crate::serve::named::invalidate(self, sessions.iter().map(String::as_str), now)
     }
 
     fn absorb_meta(
@@ -192,7 +200,7 @@ impl Fanout for Hub {
         conn: &rusqlite::Connection,
         effects: rosetta_store::MetaEffects,
     ) -> Result<usize, String> {
-        self.absorb_meta(conn, effects)
+        self.absorb_meta_store(&crate::serve::named::serving(), conn, effects)
             .map_err(|error| format!("absorbing metadata effects: {error}"))
     }
 }
@@ -467,7 +475,7 @@ impl ColdEngine {
                 };
                 match event {
                     SourceEvent::Changed(path) => {
-                        let mapping = if cx.opts.exclude_cwds.is_empty() {
+                        let mut mapping = if cx.opts.folder_policy_is_empty(&entry.runtime.id) {
                             rosetta_pipeline::map_hint(entry.adapter, &entry.roster, &path)
                         } else {
                             rosetta_pipeline::map_changed_hint(
@@ -477,6 +485,18 @@ impl ColdEngine {
                                 &path,
                             )
                         };
+                        // A path no roster entry covers asks for an admission
+                        // only where the last inventory would read a source
+                        // there: under a selection that opens only chosen
+                        // sessions, anything else opens nothing. A pass with
+                        // no selection, or one read whole, considers every
+                        // path.
+                        if mapping.nominated.is_empty()
+                            && mapping.needs_admission
+                            && !entry.meta.considered(entry.adapter, &path)
+                        {
+                            mapping.needs_admission = false;
+                        }
                         // The metadata cut already settled membership for a
                         // known physical snapshot. Its WAL movement may
                         // reprioritize those known members, but re-enumerating
@@ -494,7 +514,10 @@ impl ColdEngine {
             if !needs_admission && nominated.is_empty() {
                 continue;
             }
-            if !needs_admission && !nominated.is_empty() && !cx.opts.exclude_cwds.is_empty() {
+            if !needs_admission
+                && !nominated.is_empty()
+                && !cx.opts.folder_policy_is_empty(&entry.runtime.id)
+            {
                 let candidates: Vec<_> = entry
                     .roster
                     .iter()
@@ -690,6 +713,10 @@ impl ColdEngine {
 #[cfg(test)]
 #[path = "engine_absorb_tests.rs"]
 mod absorb_tests;
+
+#[cfg(test)]
+#[path = "engine_hint_tests.rs"]
+mod hint_tests;
 
 #[cfg(test)]
 mod tests {

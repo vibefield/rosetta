@@ -340,6 +340,9 @@ export interface AssetSource {
    * `attachmentAssetUrl` stays the member's identity and is never loaded.
    */
   mediaAssetUrl?(asset: AssetRef): AssetUrl;
+  /** True: `mediaAssetUrl` honours byte ranges and may be asked BEFORE play, to draw a video's first frame from a
+   *  `<video preload="metadata">`. Absent or false: asked only on play, as today. */
+  readonly mediaFirstFrame?: boolean;
 }
 
 /** Everything a host hands the room. */

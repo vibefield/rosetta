@@ -133,11 +133,14 @@ impl Ledger {
     /// while the canonical projection is still private. With deferred sync,
     /// the worker flushes at metadata, source-seal and rotation boundaries
     /// instead of every raw batch.
-    pub fn into_async_bounded(self, max_queued_bytes: u64) -> Self {
+    pub fn into_async_bounded(mut self, max_queued_bytes: u64) -> Self {
         assert!(
             self.async_backend.is_none(),
             "ledger is already asynchronous"
         );
+        // The owner keeps the head it has yet to install; the worker's
+        // final flush installs nothing of its own.
+        let pending_meta_head = self.pending_meta_head.take();
         let dir = self.dir.clone();
         let max_segment_bytes = self.max_segment_bytes;
         let segment_seq = self.segment_seq;
@@ -180,6 +183,7 @@ impl Ledger {
                 queue,
                 worker: Some(worker),
             }),
+            pending_meta_head,
         }
     }
 

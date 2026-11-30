@@ -26,7 +26,9 @@ pub mod health;
 pub mod http;
 pub mod hub;
 pub mod ingestion;
+pub mod stores;
 pub mod ws;
+pub mod ws_turns;
 
 pub use auth::{AuthPolicy, GrantEvent, GrantObserver, Refusal};
 pub use board::ProgressBoard;
@@ -42,8 +44,9 @@ pub use health::{
     RuntimeTick,
 };
 pub use http::{AppState, ExportRoot, ProjectionReader, RawCommandReader, router};
-pub use hub::{AbsorbReport, Hub, HubConfig, HubItem, Subscription};
+pub use hub::{AbsorbReport, Hub, HubConfig, HubItem, RemovedStore, Subscription};
 pub use rosetta_protocol::{
     AdmissionCourse, BackfillState, DaemonMemory, DaemonStorage, DiscoveryRow, IngestPhase,
     PROTOCOL_VERSION, RuntimeProvenance,
 };
+pub use stores::{ControlError, HOME_STORE, StoreControl, StoreHandle, StoreSelection, StoreSet};

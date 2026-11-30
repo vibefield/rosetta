@@ -4,6 +4,7 @@ import type { DaemonStorage } from "./DaemonStorage";
 import type { HubStatus } from "./HubStatus";
 import type { IngestProgress } from "./IngestProgress";
 import type { RuntimeIngestStatus } from "./RuntimeIngestStatus";
+import type { StoreStatus } from "./StoreStatus";
 
 /**
  * The serve process's liveness surface — the health panel's one read.
@@ -25,4 +26,11 @@ storage?: DaemonStorage | null,
  * The daemon process's own memory (2026-11-23). Null where the platform
  * says nothing; older daemons omit the field, which means unknown.
  */
-memory?: DaemonMemory | null, };
+memory?: DaemonMemory | null, 
+/**
+ * Each store the daemon serves, in record order (2026-11-26). Absent from
+ * a daemon that serves one store, as today and as older daemons do, so a
+ * reader takes its absence for one store. The phase and readiness above
+ * fold every store's.
+ */
+stores?: Array<StoreStatus> | null, };

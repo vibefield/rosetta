@@ -394,16 +394,13 @@ fn parse_workflow_status(value: &str) -> WorkflowRunStatus {
     }
 }
 
-fn workflow_meta(
-    conn: &Connection,
-    session_id: &str,
-) -> Result<Vec<TimelineMetaWorkflow>, StoreError> {
-    // Keep the wire light: SQLite extracts only list fields from the durable
-    // run document and merges any source-proven run id whose sidecar has not
-    // arrived. message_workflow_run bounds the attempt fold. Resumes collapse
-    // by run id and the newest one becomes the landing anchor.
-    let mut statement = conn.prepare_cached(
-        "WITH attempts AS (
+/// Each Workflow run of one session, for its meta row. Keep the wire light:
+/// SQLite extracts only list fields from the durable run document and merges
+/// any source-proven run id whose sidecar has not arrived.
+/// message_workflow_run bounds the attempt fold. Resumes collapse by run id
+/// and the newest one becomes the landing anchor. A run's journaled children
+/// are sought on their index (`crate::activity::FAMILY_INDEX`).
+pub(crate) const WORKFLOW_META: &str = "WITH attempts AS (
            SELECT json_extract(tool_detail, '$.run_id') AS run_id,
                   MIN(ordinal) AS first_ordinal,
                   MAX(ordinal) AS last_ordinal
@@ -443,7 +440,7 @@ fn workflow_meta(
                        UNION
                        SELECT child.id AS child_id
                          FROM workflow_journal journal
-                         JOIN session child
+                         JOIN session child INDEXED BY session_parent
                            ON child.parent_session_id = ?1
                           AND child.native_session_id = json_extract(journal.detail, '$.agent_id')
                         WHERE journal.session_id = ?1
@@ -468,8 +465,13 @@ fn workflow_meta(
                      first.ts,
                      wr.updated_at,
                      9223372036854775807
-                   ), ids.run_id",
-    )?;
+                   ), ids.run_id";
+
+fn workflow_meta(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<TimelineMetaWorkflow>, StoreError> {
+    let mut statement = crate::activity::prepare_family(conn, WORKFLOW_META)?;
     let rows = statement.query_map(params![session_id], |row| {
         Ok((
             row.get::<_, String>(0)?,

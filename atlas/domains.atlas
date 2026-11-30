@@ -74,7 +74,7 @@ domain usage "Usage & spend" {
 
 domain media "Images & assets" {
   contains mod:rosetta_adapter_support::media, mod:rosetta_core::assets
-  contains mod:rosetta_store::assets, mod:rosetta_server::http::images
+  contains mod:rosetta_store::assets, mod:rosetta_server::http::images, mod:rosetta_server::http::members
   contains mod:rosetta_store::assets::{renditions, image_refs}, mod:rosettad::image_renditions
   touches mod:rosettad::maintenance_pace
   contains path:crates/adapters/*/src/images.rs, file:crates/adapters/claude-code/src/media.rs

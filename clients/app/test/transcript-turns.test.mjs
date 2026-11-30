@@ -479,6 +479,73 @@ describe("documentTurns — the run", () => {
     assert.deepEqual(turn.segments.map((segment) => segment.kind), ["prose", "marker", "marker", "prose"]);
   });
 
+  it("a turn that finished draws no marker for its end", () => {
+    const end = notice({ type: "turn_ended", outcome: "finished", reason: null });
+    const [turn] = documentTurns([prompt("go"), agent("Done."), end]);
+    assert.deepEqual(turn.segments.map((segment) => segment.kind), ["prose"]);
+    // The row stays reachable for anchors and the watermark.
+    assert.ok(turn.rows.some((row) => row.timeline_id === end.timeline_id));
+  });
+
+  it("a turn that failed or stopped keeps its end as a marker", () => {
+    const [failed] = documentTurns([
+      prompt("go"),
+      agent("Trying."),
+      notice({ type: "turn_ended", outcome: "failed", reason: "API Error: 529 Overloaded" }),
+    ]);
+    const markers = failed.segments.filter((segment) => segment.kind === "marker");
+    assert.equal(markers.length, 1);
+    assert.equal(markers[0].text, "turn failed · API Error: 529 Overloaded");
+    assert.equal(markers[0].tone, "failed");
+
+    const [stopped] = documentTurns([
+      prompt("go"),
+      agent("Trying."),
+      notice({ type: "turn_ended", outcome: "stopped", reason: null }),
+    ]);
+    const stops = stopped.segments.filter((segment) => segment.kind === "marker");
+    assert.equal(stops.length, 1);
+    assert.equal(stops[0].text, "stopped");
+    assert.equal(stops[0].tone, "plain");
+  });
+
+  it("an end this reader does not know is still drawn", () => {
+    const [turn] = documentTurns([
+      prompt("go"),
+      agent("Done."),
+      notice({ type: "turn_ended", outcome: "paused", reason: null }),
+    ]);
+    assert.deepEqual(turn.segments.map((segment) => segment.kind), ["prose", "marker"]);
+    // It says no more than the reader knows: the turn ended, not that it finished.
+    assert.equal(turn.segments[1].text, "turn ended");
+    assert.equal(turn.segments[1].tone, "plain");
+  });
+
+  it("a finished end between two commands neither splits their run nor counts", () => {
+    const end = notice({ type: "turn_ended", outcome: "finished", reason: null });
+    const [turn] = documentTurns([prompt("go"), shell("ls"), end, shell("cat"), agent("Done.")]);
+    const [control] = documentTurns([prompt("go"), shell("ls"), shell("cat"), agent("Done.")]);
+    assert.deepEqual(turn.segments.map((segment) => segment.kind), ["ledger", "prose"]);
+    const ledger = turn.segments[0];
+    assert.equal(ledger.lines.length, 1); // the two commands fold into one line
+    assert.deepEqual(ledger.members.map((member) => member.kind), ["line"]);
+    assert.equal(ledger.summary.memberCount, control.segments[0].summary.memberCount);
+    assert.ok(!ledger.rows.some((row) => row.timeline_id === end.timeline_id));
+  });
+
+  it("a cut placed on a finished end still closes the run there", () => {
+    const end = notice({ type: "turn_ended", outcome: "finished", reason: null });
+    const ls = shell("ls");
+    const cat = shell("cat");
+    const [turn] = documentTurns([prompt("go"), ls, end, cat, agent("Done.")], {
+      cutBefore: new Set([end.timeline_id]),
+    });
+    assert.deepEqual(turn.segments.map((segment) => segment.kind), ["ledger", "ledger", "prose"]);
+    assert.deepEqual(turn.segments[0].rows.map((row) => row.timeline_id), [ls.timeline_id]);
+    assert.deepEqual(turn.segments[1].rows.map((row) => row.timeline_id), [cat.timeline_id]);
+    assert.ok(turn.rows.some((row) => row.timeline_id === end.timeline_id));
+  });
+
   it("a blank agent row said nothing, so it closes nothing", () => {
     const [turn] = documentTurns([prompt("go"), shell("ls"), agent("   "), shell("cat"), agent("Done.")]);
     assert.deepEqual(turn.segments.map((segment) => segment.kind), ["ledger", "prose"]);

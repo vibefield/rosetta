@@ -7,6 +7,9 @@
 import { utf8Base64UrlEncode } from "./base64url.js";
 import { OrderedCache } from "./ordered-cache.js";
 import { PROTOCOL_VERSION } from "./protocol-version.mjs";
+import { BaseSubscription, type SubscriptionTransport } from "./subscription.js";
+import { TurnsSubscription, TurnsUnsupportedError, type TurnsSubscriptionHandlers } from "./turns.js";
+import { MAX_RANGE_BYTES, parseContentRange, type AssetRange } from "./ranges.js";
 export { PROTOCOL_VERSION } from "./protocol-version.mjs";
 import type { TimelineEntryResponse } from "./generated/TimelineEntryResponse";
 import type { ResponseRuntime } from "./generated/ResponseRuntime";
@@ -39,12 +42,17 @@ import type { ServerFrame } from "./generated/ServerFrame";
 import type { SessionResponse } from "./generated/SessionResponse";
 import type { SessionRow } from "./generated/SessionRow";
 import type { SessionsResponse } from "./generated/SessionsResponse";
-import type { Stamp } from "./generated/Stamp";
 import type { StatusResponse } from "./generated/StatusResponse";
 import type { TimelinePage } from "./generated/TimelinePage";
 import type { TimelineEntry } from "./generated/TimelineEntry";
 import type { TimelineMeta } from "./generated/TimelineMeta";
 import type { TimelineMetaPlanSource } from "./generated/TimelineMetaPlanSource";
+import type { TurnOutline } from "./generated/TurnOutline";
+import type { TurnPage } from "./generated/TurnPage";
+import type { DeleteStoreResponse } from "./generated/DeleteStoreResponse";
+import type { ReloadResponse } from "./generated/ReloadResponse";
+import type { StoreSessionsResponse } from "./generated/StoreSessionsResponse";
+import type { StoresResponse } from "./generated/StoresResponse";
 import type { ToolInteraction } from "./generated/ToolInteraction";
 import type { PricingResponse } from "./generated/PricingResponse";
 import type { UsageResponse } from "./generated/UsageResponse";
@@ -176,6 +184,9 @@ function withAuthorization(init: RequestInit["headers"], credential: RosettaCred
 
 export type SubscriptionStatus = "connecting" | "syncing" | "live" | "resyncing" | "closed";
 
+/** Any handler may call `close()`: from then on `closed` is the last status
+ * said, no further snapshot, change, reset or error is handed over, and no
+ * socket is dialled. */
 export interface SessionSubscriptionHandlers {
   /** Every replacement invalidates all loaded history, anchors, and in-flight reads. */
   onReset?: () => void;
@@ -222,8 +233,8 @@ function withSignal(signal: AbortSignal | undefined): { signal?: AbortSignal } {
   return signal === undefined ? {} : { signal };
 }
 
-const RECONNECT_BASE_MS = 500;
-const RECONNECT_MAX_MS = 10_000;
+/** The members a player streams by address (`mediaAssetUrl`). */
+const PLAYABLE_MEDIA_TYPES: ReadonlySet<string> = new Set(["video/mp4", "video/quicktime"]);
 
 /** Keep additive timeline-meta fields safe across a daemon/client rolling
  * restart. The protocol handshake still owns incompatible changes; a missing
@@ -438,6 +449,73 @@ export class RosettaClient {
     );
   }
 
+  /**
+   * The newest `limit` turns (20 unless asked) whose prompt ordinal is below
+   * `before` and at or above `since`, oldest first. The next older page passes
+   * `before = turns[0].first_ordinal` with the first page's `watermark`; a
+   * session read again since throws {@link CursorExpiredError}. A daemon
+   * without turn reads throws {@link TurnsUnsupportedError}.
+   */
+  turns(
+    sessionId: string,
+    options: { limit?: number; before?: number; since?: number; watermark?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<TurnPage> {
+    return this.turnRead(
+      `/api/sessions/${encodeURIComponent(sessionId)}/turns${queryString({
+        limit: options.limit,
+        before: options.before,
+        since: options.since,
+        watermark: options.watermark,
+      })}`,
+      signal,
+    );
+  }
+
+  /** Every turn of the session as a mark: range, bounds, prompt preview, state. */
+  turnOutline(sessionId: string, signal?: AbortSignal): Promise<TurnOutline> {
+    return this.turnRead(`/api/sessions/${encodeURIComponent(sessionId)}/turns/outline`, signal);
+  }
+
+  /** One turn's rows, oldest first, the newest `limit` first; `first` and
+   * `last` narrow the read to one run's ordinals (clamped to the turn's). */
+  turnRows(
+    sessionId: string,
+    key: string,
+    options: { first?: number; last?: number; limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<TimelinePage> {
+    return this.turnRead(
+      `/api/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(key)}/rows${queryString({
+        first: options.first,
+        last: options.last,
+        limit: options.limit,
+        cursor: options.cursor,
+      })}`,
+      signal,
+    );
+  }
+
+  /** A turn route answered as a route the daemon does not know (a 401
+   * `wrong-route` to a grant, a 404 with no error code) is a daemon that
+   * predates turn reads. A 404 `not_found` is a missing session or turn. */
+  private async turnRead<T>(path: string, signal: AbortSignal | undefined): Promise<T> {
+    try {
+      return await this.request<T>(path, withSignal(signal));
+    } catch (error) {
+      if (
+        (error instanceof UnauthorizedError && error.reason === "wrong-route") ||
+        (error instanceof ApiRequestError && error.status === 404 && error.code === null)
+      ) {
+        throw new TurnsUnsupportedError(
+          `The daemon does not know ${path.split("?")[0]}: it predates reading sessions by turns.`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+  }
+
   /** Complete delivered collaboration history for one team member. The
    * response deliberately excludes private prose and tool rows. */
   collaborationTimeline(sessionId: string, signal?: AbortSignal): Promise<CollaborationTimeline> {
@@ -554,6 +632,77 @@ export class RosettaClient {
     return new Uint8Array(
       await (await this.response(`${url.pathname}${url.search}`, withSignal(signal))).arrayBuffer(),
     );
+  }
+
+  /** The address a player streams a stored video from: absolute, on this
+   * daemon's origin, for a `video/mp4` or `video/quicktime` member alone, else
+   * null. It never carries a credential: a host whose daemon needs one adds
+   * the `Authorization` header to the player's requests. */
+  mediaAssetUrl(asset: AssetRef): string | null {
+    if (!PLAYABLE_MEDIA_TYPES.has(asset.media_type)) return null;
+    const base = new URL(`${this.baseUrl}/`);
+    let url: URL;
+    try {
+      url = new URL(asset.url, base);
+    } catch {
+      return null;
+    }
+    return url.origin === base.origin && ["http:", "https:"].includes(url.protocol) ? url.toString() : null;
+  }
+
+  /**
+   * One byte range of a stored member, `end` inclusive, at most
+   * {@link MAX_RANGE_BYTES}. It requires a 206 whose `Content-Range` covers
+   * the ask (an ask past the end is covered by the bytes up to the end). A
+   * daemon that answers the whole member does not serve byte ranges: the
+   * body is cancelled unread and the read throws, as it does for any answer
+   * that does not cover the ask. A range that holds no byte is the daemon's
+   * 416.
+   */
+  async readAssetRange(
+    asset: AssetRef,
+    range: { start: number; end: number },
+    signal?: AbortSignal,
+  ): Promise<AssetRange> {
+    const { start, end } = range;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+      throw new RangeError(`bytes=${start}-${end} is not a byte range`);
+    }
+    if (end - start + 1 > MAX_RANGE_BYTES) {
+      throw new RangeError(`a ranged read asks at most ${MAX_RANGE_BYTES} bytes, not ${end - start + 1}`);
+    }
+    const base = new URL(`${this.baseUrl}/`);
+    const url = new URL(asset.url, base);
+    if (url.origin !== base.origin || !["http:", "https:"].includes(url.protocol)) {
+      throw new Error("the stored asset has an unsupported address");
+    }
+    const path = `${url.pathname}${url.search}`;
+    const response = await this.response(path, {
+      headers: { range: `bytes=${start}-${end}` },
+      ...withSignal(signal),
+    });
+    if (response.status !== 206) {
+      await response.body?.cancel();
+      throw new ApiRequestError(response.status, null, `${path} answered the whole member: the daemon does not serve byte ranges`);
+    }
+    const header = response.headers.get("content-range");
+    const sent = header === null ? null : parseContentRange(header);
+    if (sent === null || "unsatisfied" in sent || sent.start !== start || sent.end !== Math.min(end, sent.total - 1)) {
+      await response.body?.cancel();
+      throw new ApiRequestError(206, null, `${path} answered bytes=${start}-${end} with ${header ?? "no Content-Range"}`);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length !== sent.end - sent.start + 1) {
+      throw new ApiRequestError(206, null, `${path} sent ${bytes.length} bytes for ${header}`);
+    }
+    return {
+      bytes,
+      start: sent.start,
+      end: sent.end,
+      total: sent.total,
+      mediaType: response.headers.get("content-type") ?? asset.media_type,
+      etag: response.headers.get("etag"),
+    };
   }
 
   /** Read one exact plan document selected from timeline_meta. */
@@ -715,6 +864,48 @@ export class RosettaClient {
     return this.request("/api/pricing", withSignal(signal));
   }
 
+  /** Every store the daemon holds, named by its enrollment record or not:
+   * state, sources, owned sessions, size and readiness. Bearer only. */
+  stores(signal?: AbortSignal): Promise<StoresResponse> {
+    return this.request("/api/stores", withSignal(signal));
+  }
+
+  /** One page of the top-level sessions a store owns, ordered by session id;
+   * follow `next` until it is null. Bearer only. */
+  storeSessions(
+    name: string,
+    options: { limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<StoreSessionsResponse> {
+    return this.request(
+      `/api/stores/${encodeURIComponent(name)}/sessions${queryString({
+        limit: options.limit,
+        cursor: options.cursor,
+      })}`,
+      withSignal(signal),
+    );
+  }
+
+  /** Have the daemon read its enrollment record again and apply what changed
+   * while running. It answers once every newly named session is listed, or
+   * when `waitMs` (the daemon's own default unless asked) runs out. A record
+   * it refuses changes nothing. Bearer only. */
+  reloadEnrollment(options: { waitMs?: number } = {}, signal?: AbortSignal): Promise<ReloadResponse> {
+    return this.request(`/api/enrollment/reload${queryString({ wait_ms: options.waitMs })}`, {
+      method: "POST",
+      ...withSignal(signal),
+    });
+  }
+
+  /** Delete one store the record no longer names in its stores: its folder
+   * leaves every list at once, then the disk. Bearer only. */
+  deleteStore(name: string, signal?: AbortSignal): Promise<DeleteStoreResponse> {
+    return this.request(`/api/stores/${encodeURIComponent(name)}/delete`, {
+      method: "POST",
+      ...withSignal(signal),
+    });
+  }
+
   /** A restarted app-owned daemon may bind another port. Abort old requests
    * and reconnect existing consumers without losing the reader's selection. */
   setBaseUrl(baseUrl: string): void {
@@ -734,9 +925,9 @@ export class RosettaClient {
     };
   }
 
-  private transport(path: string): SubscriptionTransport {
+  private transport(path: string, query: QueryParams = {}): SubscriptionTransport {
     return {
-      url: () => `${this.baseUrl.replace(/^http/, "ws")}${path}`,
+      url: () => `${this.baseUrl.replace(/^http/, "ws")}${path}${queryString(query)}`,
       protocols: () => (this.credential === null ? undefined : webSocketProtocols(this.credential)),
       socket: this.WebSocketImpl,
       interval: this.notificationIntervalMs,
@@ -750,6 +941,34 @@ export class RosettaClient {
       handlers,
       this,
       sessionId,
+    );
+    this.subscriptions.add(sub);
+    return sub;
+  }
+
+  /**
+   * One session read by turns, live: `onSnapshot` with the newest `limit`
+   * turns (20 unless asked), then `onTurn` with each turn that changed or
+   * arrived. A reset keeps the held turns until the next snapshot. With
+   * `outline`, each snapshot reads the session's outline first and hands it
+   * over with the turns. A daemon without the turns view is told by
+   * `onError` with a {@link TurnsUnsupportedError}, and the subscription
+   * closes for good.
+   */
+  subscribeTurns(
+    sessionId: string,
+    handlers: TurnsSubscriptionHandlers,
+    options: { limit?: number; outline?: boolean } = {},
+  ): TurnsSubscription {
+    const sub = new TurnsSubscription(
+      this.transport(`/ws/sessions/${encodeURIComponent(sessionId)}`, {
+        view: "turns",
+        limit: options.limit ?? 20,
+      }),
+      handlers,
+      this,
+      sessionId,
+      options.outline ?? false,
     );
     this.subscriptions.add(sub);
     return sub;
@@ -772,182 +991,6 @@ export class RosettaClient {
     this.subscriptions.add(sub);
     return sub;
   }
-}
-
-interface SubscriptionTransport {
-  url: () => string;
-  /** The credential's subprotocol pair, read at every (re)connect. */
-  protocols: () => string[] | undefined;
-  socket: typeof WebSocket;
-  interval: number;
-  onClose: (sub: BaseSubscription) => void;
-}
-
-abstract class BaseSubscription {
-  protected stamp: Stamp | null = null;
-  protected closed = false;
-  private readonly transport: SubscriptionTransport;
-  private socket: WebSocket | null = null;
-  private attempts = 0;
-  private status: SubscriptionStatus | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private deadline: ReturnType<typeof setTimeout> | null = null;
-  private changeTimer: ReturnType<typeof setTimeout> | null = null;
-
-  constructor(transport: SubscriptionTransport) {
-    this.transport = transport;
-  }
-  protected start(): void {
-    this.connect();
-  }
-
-  private connect(): void {
-    if (this.closed) return;
-    this.reconnectTimer = null;
-    const resume = this.stamp === null ? "" : `?epoch=${this.stamp.epoch}&seq=${this.stamp.seq}`;
-    this.setStatus("connecting");
-    let socket: WebSocket;
-    try {
-      const url = `${this.transport.url()}${resume}`;
-      const protocols = this.transport.protocols();
-      socket =
-        protocols === undefined
-          ? new this.transport.socket(url)
-          : new this.transport.socket(url, protocols);
-    } catch {
-      this.retry();
-      return;
-    }
-    this.socket = socket;
-    let greeted = false;
-    // Opening TCP is not successful synchronization. Keep backoff until live.
-    this.deadline = setTimeout(() => socket.close(), 15_000);
-    socket.onopen = () => {
-      if (this.socket === socket && !this.closed) this.setStatus("syncing");
-    };
-    socket.onmessage = (event: MessageEvent) => {
-      if (this.socket !== socket || this.closed) return;
-      try {
-        const frame = JSON.parse(String(event.data)) as ServerFrame;
-        if (frame.frame === "hello") {
-          if (frame.protocol_version !== PROTOCOL_VERSION) {
-            this.onError({
-              code: "incompatible_protocol",
-              message: `Daemon protocol ${frame.protocol_version} is incompatible with this app (expected ${PROTOCOL_VERSION}). Restart with the matching daemon.`,
-            });
-            this.close();
-            return;
-          }
-          greeted = true;
-          // Hello advertises a target. It never acknowledges data we received.
-          return;
-        }
-        if (!greeted) throw new Error("The daemon sent data before its protocol handshake.");
-        if (frame.frame === "error") this.onError(frame.error);
-        else this.handleFrame(frame);
-      } catch (error) {
-        this.onError({
-          code: "internal",
-          message: error instanceof Error ? error.message : "Invalid daemon frame",
-        });
-        this.stamp = null;
-        this.invalidate();
-        socket.close();
-      }
-    };
-    socket.onclose = () => {
-      if (this.socket !== socket) return;
-      this.socket = null;
-      this.clearDeadline();
-      if (!this.closed) this.retry();
-    };
-    socket.onerror = () => {
-      /* close owns reconnect */
-    };
-  }
-
-  private retry(): void {
-    if (this.closed) return;
-    this.setStatus("connecting");
-    const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** this.attempts++);
-    this.reconnectTimer = setTimeout(() => this.connect(), delay);
-  }
-
-  private clearDeadline(): void {
-    if (this.deadline !== null) clearTimeout(this.deadline);
-    this.deadline = null;
-  }
-
-  protected live(): void {
-    this.attempts = 0;
-    this.clearDeadline();
-    this.setStatus("live");
-  }
-
-  protected setStatus(status: SubscriptionStatus): void {
-    if (this.status === status) return;
-    this.status = status;
-    if (status === "resyncing" && this.socket !== null) {
-      this.clearDeadline();
-      const socket = this.socket;
-      this.deadline = setTimeout(() => socket.close(), 15_000);
-    }
-    this.onStatus(status);
-  }
-
-  protected changed(immediate = false): void {
-    if (this.closed) return;
-    if (immediate || this.transport.interval === 0) {
-      this.cancelChange();
-      this.flushChanges();
-    } else if (this.changeTimer === null) {
-      this.changeTimer = setTimeout(() => {
-        this.changeTimer = null;
-        if (!this.closed) this.flushChanges();
-      }, this.transport.interval);
-    }
-  }
-
-  protected cancelChange(): void {
-    if (this.changeTimer !== null) clearTimeout(this.changeTimer);
-    this.changeTimer = null;
-  }
-
-  /** Drop a generation and request an authoritative snapshot. */
-  restart(): void {
-    if (this.closed) return;
-    this.stamp = null;
-    this.invalidate();
-    const socket = this.socket;
-    this.socket = null;
-    this.clearDeadline();
-    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
-    socket?.close();
-    this.connect();
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.clearDeadline();
-    this.cancelChange();
-    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
-    const socket = this.socket;
-    this.socket = null;
-    socket?.close();
-    this.dispose();
-    this.setStatus("closed");
-    this.transport.onClose(this);
-  }
-
-  protected abstract invalidate(): void;
-  protected abstract handleFrame(frame: ServerFrame): void;
-  protected abstract flushChanges(): void;
-  protected abstract onStatus(status: SubscriptionStatus): void;
-  protected abstract onError(error: ApiError): void;
-  protected dispose(): void {}
 }
 
 const timelineOrder = (a: TimelineEntry, b: TimelineEntry) =>
@@ -1047,6 +1090,8 @@ export class SessionSubscription extends BaseSubscription {
     switch (frame.frame) {
       case "timeline_snapshot":
         this.invalidate();
+        // A reader that closed in its onReset is handed nothing more.
+        if (this.closed) break;
         this.watermark = frame.watermark;
         for (const row of frame.entries) this.rows.set(row.timeline_id, row);
         this.visible.replace(frame.entries);
@@ -1057,6 +1102,8 @@ export class SessionSubscription extends BaseSubscription {
           cursor: frame.cursor,
           watermark: frame.watermark,
         });
+        // Nor after its onSnapshot: no `live` after `closed`.
+        if (this.closed) break;
         this.rowsDirty = this.metaDirty = true;
         this.live();
         this.changed(true);
@@ -1091,7 +1138,7 @@ export class SessionSubscription extends BaseSubscription {
       case "resync":
         this.stamp = null;
         this.invalidate();
-        this.setStatus("resyncing");
+        if (!this.closed) this.setStatus("resyncing");
         break;
       default:
         break;
@@ -1195,7 +1242,10 @@ export class SessionSubscription extends BaseSubscription {
     } catch (error) {
       if (error instanceof CursorExpiredError && generation === this.generation) {
         this.restart();
-        this.handlers.onError?.({ code: "cursor_expired", message: error.message });
+        // The restart says onReset and connecting; a reader that closed there
+        // hears no error after `closed`. The read still throws it.
+        if (!this.closed)
+          this.handlers.onError?.({ code: "cursor_expired", message: error.message });
       }
       throw error;
     } finally {
@@ -1208,7 +1258,8 @@ export class SessionSubscription extends BaseSubscription {
       this.rowsDirty = false;
       this.handlers.onChange?.(this.entries());
     }
-    if (this.metaDirty) {
+    // A reader that closed in its onChange is handed no work index.
+    if (this.metaDirty && !this.closed) {
       this.metaDirty = false;
       this.handlers.onTimelineMetaChange?.(this.timelineMeta);
     }

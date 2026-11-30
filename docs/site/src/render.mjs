@@ -2,12 +2,13 @@ import { escape as e, icon, code, tabs, table, note, section, sourceUrl } from '
 
 export function renderEndpoint(endpoint, ctx) {
   const { url, types } = ctx;
+  const storeRoute = endpoint.path.startsWith('/api/stores/');
   const pathParams = [...endpoint.path.matchAll(/\{(\w+)\}/g)].map(([, name]) => [
     `<code>${name}</code><small class="required">required</small>`,
     ['revision', 'target_index'].includes(name) ? 'integer' : 'string',
-    ({ id: endpoint.group === 'Projects' ? 'Canonical project id, or __rosetta_unassigned__.' : 'Canonical session id; URL-encode the path segment.', timeline_id: 'Exact timeline_id of the recorded entry; URL-encode the path segment.', target_index: 'Zero-based index of a canonical file-bearing target.', revision: 'Session-scoped plan revision.', name: 'Content-addressed asset name from the stored URL.' })[name],
+    ({ id: endpoint.group === 'Projects' ? 'Canonical project id, or __rosetta_unassigned__.' : 'Canonical session id; URL-encode the path segment.', timeline_id: 'Exact timeline_id of the recorded entry; URL-encode the path segment.', target_index: 'Zero-based index of a canonical file-bearing target.', revision: 'Session-scoped plan revision.', key: 'Turn key from a turn page or the outline: the timeline_id of the turn’s opener, or of its first row for a turn with no prompt; URL-encode the path segment.', name: storeRoute ? 'Store name, as GET /api/stores lists it: a name from the enrollment record, or _home and _legacy.' : 'Content-addressed asset name from the stored URL.' })[name],
   ]);
-  const examplePath = endpoint.path.replace('{id}', endpoint.group === 'Projects' ? 'PROJECT_ID' : 'SESSION_ID').replace('{timeline_id}', 'TIMELINE_ID').replace('{target_index}', '0').replace('{revision}', '1').replace('{name}', 'ASSET_NAME');
+  const examplePath = endpoint.path.replace('{id}', endpoint.group === 'Projects' ? 'PROJECT_ID' : 'SESSION_ID').replace('{timeline_id}', 'TIMELINE_ID').replace('{key}', 'TURN_KEY').replace('{target_index}', '0').replace('{revision}', '1').replace('{name}', storeRoute ? 'beta' : 'ASSET_NAME');
   let curl = `curl ${endpoint.method === 'POST' ? '-X POST ' : ''}"http://127.0.0.1:4640${examplePath}${endpoint.exampleQuery ?? ''}"`;
   if (endpoint.body) curl += ` \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(endpoint.body)}'`;
   const sdk = endpoint.sdk.endsWith(';') ? endpoint.sdk : endpoint.sdk + ';';

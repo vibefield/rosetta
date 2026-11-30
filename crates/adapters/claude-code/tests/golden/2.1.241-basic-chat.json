@@ -73,6 +73,52 @@
           "web_searches": 0
         },
         "ts": 1787625318686
+      },
+      {
+        "at": 1787625318686,
+        "block_index": null,
+        "body": {
+          "notice": {
+            "outcome": "finished",
+            "reason": null,
+            "type": "turn_ended"
+          },
+          "type": "notice"
+        },
+        "effort": null,
+        "group": {
+          "derivation": "native",
+          "id": "msg_mock_0000#turn-end",
+          "kind": "system_cycle"
+        },
+        "model": null,
+        "native_id": "817e4ddf-9ce2-46ee-9320-7afbb1034d20",
+        "op": "message",
+        "ordinal": 1,
+        "parent_native_id": "543389fd-4136-42a7-ab61-63add9e5c9fd",
+        "parent_tool_native_id": null,
+        "provenance": {
+          "agent_version": "2.1.241",
+          "src_cursor": 1,
+          "src_offset": 0
+        },
+        "response": null,
+        "session_id": "c7f92295c3519e80a816923d75a2268c74a6202ad9e126a70a65de1efad38ce5",
+        "timeline_id": "0634d2dcbd41ac23c28287256ac90353e042b6b45781e0ce159253c1c7b235a8",
+        "usage": {
+          "billed_pico_usd": null,
+          "cache_read": null,
+          "cache_write": null,
+          "cache_write_1h": null,
+          "input": null,
+          "output": null,
+          "requests": null,
+          "route": null,
+          "scope": "request",
+          "service_tier": null,
+          "thinking": null,
+          "web_searches": null
+        }
       }
     ],
     "transcript": "projects/-private-tmp-rosetta-farm-basic-chat-project/665e3e71-7c12-4810-925a-e8b92cb6f29d.jsonl"

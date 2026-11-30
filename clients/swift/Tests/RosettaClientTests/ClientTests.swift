@@ -107,4 +107,26 @@ struct ClientTests {
     #expect(sockets.dials.count == 2, "the subscription restarted")
     #expect(sockets.dials[1].url.query == nil)
   }
+
+  @Test("a consumer that closes it inside the reset a rewritten read's restart says hears no error after closed")
+  @MainActor
+  func closedInResetAtARewrittenRead() async throws {
+    let sockets = ScriptedSockets()
+    let (_, sub, recorder) = subscribed(sockets, session: StubHTTP.session(), closesIn: .reset)
+    let socket = try #require(sockets.latest)
+    try await greetAndSnapshot(socket, sub)
+
+    let rewritten = JSONValue.object(["entries": .array([]), "watermark": .string("9.9.9"), "cursor": .null])
+    StubHTTP.answer = { _ in StubHTTP.json(200, rewritten) }
+    await #expect(throws: RosettaError.cursorExpired(message: "The session was rewritten")) {
+      try await sub.fetchPage(cursor: "c2")
+    }
+    #expect(recorder.resets == 1)
+    #expect(recorder.errors.isEmpty, "said \(recorder.errors)")
+    #expect(sub.status == .closed)
+    #expect(recorder.statuses == [.connecting, .syncing, .live, .closed])
+    #expect(socket.isClosed)
+    try await Task.sleep(for: .milliseconds(700))
+    #expect(sockets.dials.count == 1)
+  }
 }

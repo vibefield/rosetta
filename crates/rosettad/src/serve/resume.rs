@@ -70,13 +70,16 @@ impl WithheldReadiness {
 /// Fence each source replay left unsealed against the current roster, before
 /// the catch-up rereads it. An excluded session's capture is retired: its raw
 /// prefix stays unsealed, which `rebuild` accepts only with the same
-/// exclusion. A source no longer in the roster (its file vanished, or its
-/// first record no longer identifies a session) is tolerated as a source
-/// missing at capture, and closed the way a fresh build closes a file it
-/// loses mid-read: its staged prefix activates at its generation and is
-/// sealed in the staged ledger, so the published archive stays rebuildable,
-/// and its session publishes Streaming. A source whose identity changed
-/// still refuses. Returns how many sources were missing.
+/// exclusion. A source no longer in the roster that this pass did not read
+/// (`MetaReport::considered`: a pass that opens only chosen sessions did not
+/// pick it, or picked it and refused it) is retired the same way, and its
+/// session keeps what replay left. Any other source no longer in the roster
+/// (its file vanished, or its first record no longer identifies a session)
+/// is tolerated as a source missing at capture, and closed the way a fresh
+/// build closes a file it loses mid-read: its staged prefix activates at its
+/// generation and is sealed in the staged ledger, so the published archive
+/// stays rebuildable, and its session publishes Streaming. A source whose
+/// identity changed still refuses. Returns how many sources were missing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn settle_interrupted_sources(
     name: &str,
@@ -108,6 +111,24 @@ pub(super) fn settle_interrupted_sources(
             continue;
         }
         let Some(file) = roster.iter().find(|file| file.relative_path == *path) else {
+            // Not in the roster. A pass that did not read a source there (it
+            // opens only chosen sessions and did not pick this one, or picked
+            // it and refused it) leaves it as it is: the file is still on
+            // disk and nothing vanished. Its capture is retired as an
+            // excluded session's is; the session keeps what replay left. The
+            // key is asked as the map holds it, a member's included.
+            if !meta.considered(adapter, path) {
+                reserve_retired_generation(
+                    adapter,
+                    runtime,
+                    store,
+                    source,
+                    *generation,
+                    instrument,
+                )
+                .map_err(|error| format!("retiring {path} generation: {error}"))?;
+                continue;
+            }
             activate_stopped_source(
                 adapter,
                 runtime,
@@ -260,6 +281,621 @@ mod tests {
                 assert_eq!(state(&rusqlite::Connection::open(&db).unwrap()), "indexed");
             }
         }
+    }
+
+    /// The fixture's session (Claude Code 2.1.241, `tool-use`), its project
+    /// folder, and a second native id.
+    const CHOSEN: &str = "13f3a252-bd0a-415b-a20b-d6d6b139aaa1";
+    const PROJECT: &str = "-private-tmp-rosetta-farm-tool-use-project";
+    const OTHER: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+    const STORE: &str = "alpha";
+
+    fn fixture() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../groundtruth/claude-code/fixtures/2.1.241/tool-use/claude-config/projects/\
+             {PROJECT}/{CHOSEN}.jsonl"
+        ));
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// The fixture's working folder.
+    const FOLDER: &str = "/private/tmp/rosetta-farm/tool-use/project";
+    /// The file that names a project folder's working folder, for [`Indexed`].
+    const INDEX: &str = "sessions-index.json";
+
+    /// Claude Code's names, with a project folder told by an index file in it
+    /// (`projects/<dir>/sessions-index.json`, `{"folder": <working folder>}`),
+    /// as an agent that names its folders by an index does. Every other
+    /// answer is Claude Code's own.
+    struct Indexed;
+
+    static INDEXED: Indexed = Indexed;
+
+    impl AgentAdapter for Indexed {
+        fn kind(&self) -> &'static str {
+            ClaudeCodeAdapter.kind()
+        }
+
+        fn layout(&self) -> &rosetta_adapter_support::GroundTruthDoc {
+            ClaudeCodeAdapter.layout()
+        }
+
+        fn stream_driver(&self, stream_id: &str) -> Option<rosetta_adapter_support::StreamDriver> {
+            ClaudeCodeAdapter.stream_driver(stream_id)
+        }
+
+        fn census_session_streams(&self) -> Option<&'static [&'static str]> {
+            ClaudeCodeAdapter.census_session_streams()
+        }
+
+        fn cold_admission(&self) -> rosetta_adapter_support::ColdAdmission {
+            ClaudeCodeAdapter.cold_admission()
+        }
+
+        fn normalizer_version(&self) -> u32 {
+            ClaudeCodeAdapter.normalizer_version()
+        }
+
+        fn named_path(&self, relative_path: &str) -> Option<rosetta_adapter_support::NamedPath> {
+            ClaudeCodeAdapter.named_path(relative_path)
+        }
+
+        fn project_take_in(&self) -> rosetta_adapter_support::ProjectTakeIn {
+            rosetta_adapter_support::ProjectTakeIn::Names
+        }
+
+        fn folder_index_paths(&self, names: &[&str]) -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| {
+                    name.strip_prefix("projects/")
+                        .and_then(|rest| rest.split_once('/'))
+                        .is_some_and(|(_, file)| file == INDEX)
+                })
+                .map(|name| (*name).to_owned())
+                .collect()
+        }
+
+        fn folder_of_path(
+            &self,
+            relative_path: &str,
+            index: &rosetta_adapter_support::FolderIndex,
+        ) -> Option<String> {
+            let dir = relative_path.strip_prefix("projects/")?.split('/').next()?;
+            let bytes = index.get(&format!("projects/{dir}/{INDEX}"))?;
+            let document: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+            document["folder"].as_str().map(str::to_owned)
+        }
+
+        fn html_artifact_hints(
+            &self,
+            ctx: &rosetta_adapter_support::NormalizeCtx,
+            publication: &rosetta_core::html_artifacts::HtmlArtifactPublication,
+            root: &str,
+        ) -> rosetta_adapter_support::html_artifacts::CaptureHints {
+            ClaudeCodeAdapter.html_artifact_hints(ctx, publication, root)
+        }
+
+        fn html_artifact_record(&self, record: &[u8], path: &str) -> Option<Vec<u8>> {
+            ClaudeCodeAdapter.html_artifact_record(record, path)
+        }
+
+        fn init_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+            ClaudeCodeAdapter.init_state()
+        }
+
+        fn checkpoint_state(
+            &self,
+            state: Option<&(dyn std::any::Any + Send)>,
+        ) -> Result<Option<serde_json::Value>, String> {
+            ClaudeCodeAdapter.checkpoint_state(state)
+        }
+
+        fn restore_state(
+            &self,
+            checkpoint: Option<&serde_json::Value>,
+        ) -> Result<Option<Box<dyn std::any::Any + Send>>, String> {
+            ClaudeCodeAdapter.restore_state(checkpoint)
+        }
+
+        fn skim(
+            &self,
+            stream_id: &str,
+            stat: &rosetta_adapter_support::FileStat,
+            head: &[u8],
+            tail: &[u8],
+        ) -> rosetta_adapter_support::SkimResult {
+            ClaudeCodeAdapter.skim(stream_id, stat, head, tail)
+        }
+
+        fn wants_skim_fallback(
+            &self,
+            stream_id: &str,
+            skim: &rosetta_adapter_support::SkimResult,
+        ) -> bool {
+            ClaudeCodeAdapter.wants_skim_fallback(stream_id, skim)
+        }
+
+        fn absorb_skim_fallback_record(
+            &self,
+            stream_id: &str,
+            record: &[u8],
+            skim: &mut rosetta_adapter_support::SkimResult,
+        ) -> bool {
+            ClaudeCodeAdapter.absorb_skim_fallback_record(stream_id, record, skim)
+        }
+
+        fn ingest_line(
+            &self,
+            ctx: &mut rosetta_adapter_support::NormalizeCtx,
+            stream_id: &str,
+            line: &[u8],
+        ) -> rosetta_adapter_support::LineOutcome {
+            ClaudeCodeAdapter.ingest_line(ctx, stream_id, line)
+        }
+
+        fn document_size_limit(&self, stream_id: &str, pipeline_limit: usize) -> usize {
+            ClaudeCodeAdapter.document_size_limit(stream_id, pipeline_limit)
+        }
+
+        fn document_records(
+            &self,
+            stream_id: &str,
+            native_session_id: &str,
+            document: &[u8],
+        ) -> Vec<Vec<u8>> {
+            ClaudeCodeAdapter.document_records(stream_id, native_session_id, document)
+        }
+    }
+
+    /// An interrupted build of one Claude Code root (the kind's own, under a
+    /// temporary home), whose ledger is store `alpha`'s, as a resume finds it.
+    struct Interrupted {
+        home: tempfile::TempDir,
+        root: std::path::PathBuf,
+        db: std::path::PathBuf,
+        runtime: RuntimeRow,
+        /// Claude Code, or [`Indexed`] (its names, folders by an index file).
+        adapter: &'static dyn AgentAdapter,
+    }
+
+    impl Interrupted {
+        fn new() -> Self {
+            Self::of(&ClaudeCodeAdapter)
+        }
+
+        fn of(adapter: &'static dyn AgentAdapter) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join(".claude");
+            let db = home.path().join("rosetta.db");
+            Self {
+                home,
+                root,
+                db,
+                runtime: crate::runtime_ledger::layout_runtime(&ClaudeCodeAdapter),
+                adapter,
+            }
+        }
+
+        fn ledgers(&self) -> std::path::PathBuf {
+            crate::stores::paths::StorePaths::of(&self.db, STORE).ledger
+        }
+
+        fn ledger_dir(&self) -> std::path::PathBuf {
+            crate::runtime_ledger::ledger_dir(&self.ledgers(), &self.runtime)
+        }
+
+        /// The fixture's transcript at `native`'s name, its content naming
+        /// session `content` (a byte copy of the fixture when that is the
+        /// fixture's own id).
+        fn write(&self, native: &str, content: &str) -> String {
+            let relative = format!("projects/{PROJECT}/{native}.jsonl");
+            let path = self.root.join(&relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, fixture().replace(CHOSEN, content)).unwrap();
+            relative
+        }
+
+        /// A pass that takes in `sessions` alone, or a plain pass.
+        fn options(&self, sessions: Option<&[&str]>) -> IngestOptions {
+            self.options_by(sessions.map(|sessions| (sessions, &[][..])))
+        }
+
+        /// A pass that takes in `sessions` and the sessions of `projects`
+        /// (working folders), or a plain pass.
+        fn options_by(&self, chosen: Option<(&[&str], &[&str])>) -> IngestOptions {
+            use rosetta_pipeline::{EffectiveSelection, FilterSet, Selections, SourceFilters};
+            let selections = chosen.map(|(sessions, projects)| {
+                let selection = EffectiveSelection {
+                    own: SourceFilters {
+                        include: Some(FilterSet {
+                            projects: rosetta_pipeline::CwdExclusions::new(
+                                projects.iter().map(|folder| (*folder).to_owned()),
+                            )
+                            .unwrap(),
+                            sessions: sessions.iter().map(|id| (*id).to_owned()).collect(),
+                        }),
+                        exclude: FilterSet::default(),
+                    },
+                    shadowed_by: Vec::new(),
+                    root_read_whole: false,
+                };
+                Arc::new(
+                    [(self.runtime.id.clone(), Arc::new(selection))]
+                        .into_iter()
+                        .collect::<Selections>(),
+                )
+            });
+            IngestOptions {
+                audit_files_per_run: 0,
+                selections,
+                ..IngestOptions::default()
+            }
+        }
+
+        /// The build that was interrupted: a plain pass's metadata over every
+        /// file, the sources at `sealed` read to their end and sealed, and the
+        /// one at `raw_only` captured whole at generation 1 and never sealed.
+        fn capture(&self, sealed: &[&str], raw_only: &str) {
+            self.capture_under(&self.options(None), sealed, raw_only);
+        }
+
+        /// [`Self::capture`] by a pass under `opts`, which picks `raw_only`.
+        fn capture_under(&self, opts: &IngestOptions, sealed: &[&str], raw_only: &str) {
+            let mut ledger =
+                crate::runtime_ledger::open_runtime_ledger(&self.ledgers(), &self.runtime).unwrap();
+            let mut store = Store::open_in_memory().unwrap();
+            let instrument = Instrument::new();
+            let (_, files) = rosetta_pipeline::meta_ingest_into(
+                self.adapter,
+                &self.runtime,
+                &self.root,
+                &mut store,
+                opts,
+                &instrument,
+                Some(&mut ledger),
+            )
+            .unwrap();
+            let read: Vec<SessionFile> = files
+                .iter()
+                .filter(|file| sealed.contains(&file.relative_path.as_str()))
+                .cloned()
+                .collect();
+            assert_eq!(read.len(), sealed.len());
+            rosetta_pipeline::stream_backfill_into(
+                self.adapter,
+                &self.runtime,
+                &self.root,
+                &mut store,
+                &read,
+                opts,
+                &instrument,
+                Some(&mut ledger),
+            )
+            .unwrap();
+            let file = files
+                .iter()
+                .find(|file| file.relative_path == raw_only)
+                .unwrap();
+            let source = SourceDef {
+                ledger_only: false,
+                relative_path: file.relative_path.clone(),
+                stream_id: file.stream_id.clone(),
+                session_id: file.session_id.clone(),
+                native_session_id: file.native_session_id.clone(),
+                agent_version: None,
+            };
+            let bytes = std::fs::read(self.root.join(raw_only)).unwrap();
+            let mut records = Vec::new();
+            let mut offset = 0_u64;
+            for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                let record = line.strip_suffix(b"\n").unwrap_or(line);
+                if !record.is_empty() {
+                    records.push((offset, record.to_vec()));
+                }
+                offset += line.len() as u64;
+            }
+            ledger.append_raw(&source, 1, records).unwrap();
+            ledger.flush().unwrap();
+        }
+
+        /// The resume: the staged ledger replayed into a fresh projection,
+        /// then a pass under `opts`, then the interrupted sources settled.
+        fn resume(&self, opts: &IngestOptions) -> Resumed {
+            let mut store = Store::open_in_memory().unwrap();
+            let instrument = Instrument::new();
+            let report = rosetta_pipeline::rebuild_runtime_with_options(
+                self.adapter,
+                &self.runtime,
+                &self.ledger_dir(),
+                &mut store,
+                &instrument,
+                rosetta_pipeline::RebuildOptions {
+                    flush_reconciliation: false,
+                    allow_unsealed_sources: true,
+                    withhold_session_health: true,
+                    ..rosetta_pipeline::RebuildOptions::default()
+                },
+            )
+            .unwrap();
+            let mut withheld = WithheldReadiness::default();
+            withheld.replayed(report.session_health.clone());
+            let before = Facts::of(&store, &report.unsealed_sources);
+            let mut ledger =
+                crate::runtime_ledger::open_runtime_ledger(&self.ledgers(), &self.runtime).unwrap();
+            let (meta, roster) = rosetta_pipeline::meta_ingest_into(
+                self.adapter,
+                &self.runtime,
+                &self.root,
+                &mut store,
+                opts,
+                &instrument,
+                Some(&mut ledger),
+            )
+            .unwrap();
+            let missing = settle_interrupted_sources(
+                "claude-code",
+                self.adapter,
+                &self.runtime,
+                &self.ledger_dir(),
+                &mut store,
+                &mut ledger,
+                &report.unsealed_sources,
+                &roster,
+                &meta,
+                opts,
+                &instrument,
+                &mut withheld,
+            )
+            .unwrap();
+            ledger.flush().unwrap();
+            let after = Facts::of(&store, &report.unsealed_sources);
+            Resumed {
+                missing,
+                files_missing: instrument.get(Metric::FilesMissing),
+                held_streaming: withheld.missing.clone(),
+                before,
+                after,
+                store,
+            }
+        }
+
+        /// Whether the ledger seals `path` at any generation.
+        fn sealed(&self, path: &str) -> bool {
+            rosetta_capture::scan_ledger(&self.ledger_dir())
+                .unwrap()
+                .entries
+                .iter()
+                .any(|entry| {
+                    matches!(
+                        entry,
+                        rosetta_capture::LedgerEntry::GenerationComplete { source, .. }
+                            if source.relative_path == path
+                    )
+                })
+        }
+    }
+
+    /// What a resume left of each interrupted source's session.
+    #[derive(Debug, PartialEq)]
+    struct Facts {
+        /// Per unsealed path: its session's readiness, and its message ids.
+        sessions: BTreeMap<String, (Option<String>, Vec<String>)>,
+    }
+
+    impl Facts {
+        fn of(store: &Store, unsealed: &BTreeMap<String, (u64, SourceDef)>) -> Self {
+            let sessions = unsealed
+                .iter()
+                .map(|(path, (_, source))| {
+                    let state = store
+                        .conn()
+                        .query_row(
+                            "SELECT stream_state FROM session WHERE id = ?1",
+                            [&source.session_id],
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    let mut statement = store
+                        .conn()
+                        .prepare("SELECT timeline_id FROM message WHERE session_id = ?1 ORDER BY timeline_id")
+                        .unwrap();
+                    let messages = statement
+                        .query_map([&source.session_id], |row| row.get(0))
+                        .unwrap()
+                        .collect::<Result<Vec<String>, _>>()
+                        .unwrap();
+                    (path.clone(), (state, messages))
+                })
+                .collect();
+            Self { sessions }
+        }
+    }
+
+    struct Resumed {
+        missing: usize,
+        files_missing: u64,
+        held_streaming: BTreeSet<String>,
+        before: Facts,
+        after: Facts,
+        store: Store,
+    }
+
+    /// What the retired branch leaves of an interrupted source the pass did
+    /// not read: not counted missing, nothing of it sealed, its session's
+    /// rows and readiness what replay left, and its cursor the reserved
+    /// generation and nothing else.
+    fn assert_left_as_it_was(run: &Interrupted, resumed: &Resumed, path: &str, session: &str) {
+        assert_eq!(resumed.missing, 0);
+        assert_eq!(resumed.files_missing, 0);
+        assert!(
+            !resumed.held_streaming.contains(session),
+            "{:?}",
+            resumed.held_streaming
+        );
+        assert!(!run.sealed(path), "the retired prefix stays unsealed");
+        assert_eq!(resumed.after, resumed.before);
+        let cursor =
+            rosetta_store::queries::cursor_state(resumed.store.conn(), &run.runtime.id, path)
+                .unwrap()
+                .expect("the reservation leaves a cursor row");
+        assert_eq!(cursor.active_generation, 0);
+        let checkpoint = rosetta_pipeline::PipeCheckpoint::decode(&cursor.checkpoint).unwrap();
+        let mut reserved = rosetta_pipeline::PipeCheckpoint::fresh(
+            session,
+            &checkpoint.stream_id,
+            ClaudeCodeAdapter.normalizer_version(),
+        );
+        reserved.source_generation = 1;
+        assert_eq!(checkpoint, reserved);
+    }
+
+    /// Case 1. A held session the resuming pass no longer takes in (its
+    /// selection names another session now): its interrupted first capture is
+    /// on disk, not in the roster, and the pass did not consider it. It is
+    /// retired, not closed as vanished.
+    #[test]
+    fn a_resume_retires_the_capture_of_a_held_session_its_pass_no_longer_takes_in() {
+        let run = Interrupted::new();
+        let chosen = run.write(CHOSEN, CHOSEN);
+        let other = run.write(OTHER, OTHER);
+        run.capture(&[&chosen], &other);
+
+        let resumed = run.resume(&run.options(Some(&[CHOSEN])));
+        let session = rosetta_core::ids::session_id(&run.runtime.id, OTHER);
+        assert_left_as_it_was(&run, &resumed, &other, &session);
+        // Its session is still held, as replay left it.
+        assert!(resumed.after.sessions[&other].0.is_some());
+    }
+
+    /// Case 1, by folder. A session the interrupted pass took in by its
+    /// project folder, which an index file names; at the resume that file is
+    /// over the bound a pass reads an index file within, so the folder clause
+    /// is skipped and the session is not picked, while the pass still opens
+    /// the session it takes in by id. Its interrupted first capture is on
+    /// disk, not in the roster, and not considered: it is retired, not closed
+    /// as vanished.
+    #[test]
+    fn a_resume_retires_the_capture_of_a_session_its_pass_no_longer_picks_by_folder() {
+        let run = Interrupted::of(&INDEXED);
+        let chosen = run.write(CHOSEN, CHOSEN);
+        let other = run.write(OTHER, OTHER);
+        let index = run.root.join(format!("projects/{PROJECT}/{INDEX}"));
+        std::fs::write(&index, serde_json::json!({ "folder": FOLDER }).to_string()).unwrap();
+        let opts = run.options_by(Some((&[CHOSEN], &[FOLDER])));
+        // The interrupted pass picks the other session by its folder alone
+        // (`capture_under` finds it among the files the pass picked).
+        run.capture_under(&opts, &[&chosen], &other);
+
+        // One byte over the 4 MiB an index file is read within.
+        let padding = " ".repeat(4 * 1024 * 1024);
+        std::fs::write(
+            &index,
+            serde_json::json!({ "folder": FOLDER, "padding": padding }).to_string(),
+        )
+        .unwrap();
+        let resumed = run.resume(&opts);
+        let session = rosetta_core::ids::session_id(&run.runtime.id, OTHER);
+        assert_left_as_it_was(&run, &resumed, &other, &session);
+        assert!(resumed.after.sessions[&other].0.is_some());
+    }
+
+    /// Case 2. A byte copy of a chosen session's transcript under another
+    /// session's name, whose first capture was the interrupted one: the
+    /// resuming pass picks it by its name, refuses it (its content names the
+    /// chosen session), and does not consider it. It is retired, and the
+    /// chosen session is not held Streaming on its account.
+    #[test]
+    fn a_resume_retires_the_capture_of_a_copy_its_pass_refused() {
+        let run = Interrupted::new();
+        let chosen = run.write(CHOSEN, CHOSEN);
+        let copy = run.write(OTHER, CHOSEN);
+        run.capture(&[&chosen], &copy);
+
+        let resumed = run.resume(&run.options(Some(&[CHOSEN, OTHER])));
+        let session = rosetta_core::ids::session_id(&run.runtime.id, CHOSEN);
+        assert_left_as_it_was(&run, &resumed, &copy, &session);
+    }
+
+    /// Case 3. The archive case 2 leaves (the chosen session sealed, the
+    /// copy's capture raw-only and never sealed) rebuilds as a store under
+    /// the record that takes the two sessions in. Under a record whose source
+    /// takes in everything (a plain pass), the same archive still refuses.
+    #[test]
+    fn a_store_rebuilds_an_archive_whose_retired_capture_was_never_sealed() {
+        let run = Interrupted::new();
+        let chosen = run.write(CHOSEN, CHOSEN);
+        let copy = run.write(OTHER, CHOSEN);
+        run.capture(&[&chosen], &copy);
+        let resumed = run.resume(&run.options(Some(&[CHOSEN, OTHER])));
+        assert_eq!(resumed.missing, 0);
+        let session = rosetta_core::ids::session_id(&run.runtime.id, CHOSEN);
+        let messages = resumed.after.sessions[&copy].1.clone();
+        assert!(!messages.is_empty());
+
+        let record = |source: serde_json::Value| {
+            crate::stores::parse(
+                &serde_json::json!({
+                    "format": 2,
+                    "stores": [{ "name": STORE, "sources": [source] }],
+                    "delete": [],
+                })
+                .to_string(),
+                &run.home.path().join("record.json"),
+                &crate::registry(),
+                run.home.path(),
+            )
+            .unwrap()
+        };
+        let plain = record(serde_json::json!({ "kind": "claude-code" }));
+        let refused = crate::stores::rebuild::rebuild_locked(
+            &run.db,
+            &plain,
+            STORE,
+            None,
+            &Instrument::new(),
+        )
+        .expect_err("a plain pass's rebuild refuses a raw-only source");
+        assert!(
+            refused.contains("no complete-generation marker"),
+            "{refused}"
+        );
+
+        let chosen_record = record(serde_json::json!({
+            "kind": "claude-code",
+            "include": { "sessions": [CHOSEN, OTHER] },
+        }));
+        crate::stores::rebuild::rebuild_locked(
+            &run.db,
+            &chosen_record,
+            STORE,
+            None,
+            &Instrument::new(),
+        )
+        .unwrap();
+        let rebuilt =
+            Store::open(&crate::stores::paths::StorePaths::of(&run.db, STORE).db).unwrap();
+        let mut statement = rebuilt
+            .conn()
+            .prepare("SELECT timeline_id FROM message WHERE session_id = ?1 ORDER BY timeline_id")
+            .unwrap();
+        let rebuilt_messages = statement
+            .query_map([&session], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap();
+        assert_eq!(rebuilt_messages, messages);
+        let cursor = rosetta_store::queries::cursor_state(rebuilt.conn(), &run.runtime.id, &copy)
+            .unwrap()
+            .expect("the rebuild reserves the retired generation again");
+        assert_eq!(cursor.active_generation, 0);
+        assert_eq!(
+            rosetta_pipeline::PipeCheckpoint::decode(&cursor.checkpoint)
+                .unwrap()
+                .source_generation,
+            1
+        );
+        assert!(!run.sealed(&copy));
     }
 
     #[test]
