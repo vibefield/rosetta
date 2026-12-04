@@ -930,6 +930,7 @@ fn captured_page(session: &str, name: &str, at: i64) -> (String, Vec<IngestOp>) 
             source_offset: offset,
             description: None,
             dropped_files: Some(0),
+            icon: None,
         }),
         IngestOp::HtmlArtifactContent(HtmlArtifactContent {
             session_id: session.into(),

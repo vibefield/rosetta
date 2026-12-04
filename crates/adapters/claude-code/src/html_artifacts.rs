@@ -4,7 +4,9 @@
 use rosetta_adapter_support::{NormalizeCtx, html_artifacts::publication};
 use rosetta_core::{
     IngestOp,
-    html_artifacts::{HTML_DESCRIPTION_MAX_BYTES, HtmlArtifactPublication, identity, is_html_path},
+    html_artifacts::{
+        HTML_DESCRIPTION_MAX_BYTES, HtmlArtifactPublication, icon_word, identity, is_html_path,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -89,6 +91,8 @@ pub(crate) fn request(
     // of it (RO-34a): the library keeps a publish's page, so every other
     // member its files map names is counted as dropped.
     let description = native.then(|| request_description(input)).flatten();
+    // Its icon word (RO-41), the glyph a host draws for the artifact.
+    let icon = native.then(|| request_icon(input)).flatten();
     let mut dropped_files = native.then_some(0_u32);
     if native && let Some(files) = input.get("files").and_then(Value::as_object) {
         let root = input
@@ -125,6 +129,7 @@ pub(crate) fn request(
             && !publications.iter().any(|other| other.id == row.id)
         {
             row.description.clone_from(&description);
+            row.icon.clone_from(&icon);
             row.dropped_files = dropped_files;
             publications.push(row);
         }
@@ -172,6 +177,18 @@ fn request_description(input: &Value) -> Option<String> {
     }
     let clipped = text[..end].trim_end();
     (!clipped.is_empty()).then(|| clipped.to_owned())
+}
+
+/// The request's icon word (RO-41): `icon`, or, where it is absent, the older
+/// `favicon` the tool still takes for the same idea, by one rule
+/// ([`icon_word`]). A present `icon` that the rule refuses is no icon: the
+/// older word is read only when the newer one is not there.
+fn request_icon(input: &Value) -> Option<String> {
+    let named = |key| input.get(key).filter(|value: &&Value| !value.is_null());
+    named("icon")
+        .or_else(|| named("favicon"))
+        .and_then(Value::as_str)
+        .and_then(icon_word)
 }
 
 pub(crate) fn confirmed(

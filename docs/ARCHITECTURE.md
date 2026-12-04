@@ -4520,6 +4520,38 @@ start until the rebuild is run by hand. The release notes must say so.
   digest and the shell became the option above. The draft never shipped.
 
 
+### The publish's icon word (2026-12-04, RO-41)
+
+Schema 31, normalizer 41 (Claude Code), protocol 30 still: one additive field, as
+`DaemonStatus.storage` was. A schema 30 projection fails closed with
+`SchemaVersionMismatch`, and the explicit ledger rebuild contract above applies
+unchanged (VibeField's supervisor runs it; rosetta's own app does not, so its
+users run `rosettad rebuild` once by hand, and the release notes must say so).
+
+- **What is kept.** A native `Artifact` publish keeps its `icon` on the
+  publication (`html_artifact.icon`): the Artifact tool's "one short generic word
+  for the artifact's browser-tab icon", at most 40 characters. Where the request
+  names no `icon` (absent or null), its deprecated `favicon` is read by the same
+  rule. The rule (`html_artifacts::icon_word`): trimmed, lower-cased, clipped to
+  40 bytes; null when empty or holding anything but ASCII letters, digits, a
+  hyphen or a space (a NUL included). A present `icon` the rule refuses is no
+  icon; `favicon` is not read in its place. It is the maker's word, kept as said:
+  rosetta maps it to nothing. Evidence: the Claude Code census of 2026-09-28
+  observes `icon` as an optional string of the tool's input (and of its result);
+  those of 2026-08-28 and 2026-09-03 observe `favicon` (`groundtruth.json`, the
+  `Artifact` tool-input facet).
+- **A republish that names none.** The tool tells its caller to omit `icon` on a
+  redeploy "so the artifact keeps its icon". The library answers the artifact's:
+  an entry's `publication.icon` is its own publication's word, else the latest
+  publication of the same artifact (not Pending) that named one, the way
+  `publication.url` already falls back. The history of one artifact
+  (`artifact_id` set) answers each version's own word where it named one.
+- **Who has none.** A delivery link, `SendUserFile` and Codex's presentations
+  record no publish request: their `icon` is null, unknown.
+- **Older readers.** The field is optional on the wire (`icon?: string | null` in
+  the generated types); an older client ignores it, and a newer one reading an
+  older daemon reads it as unknown.
+
 ### Decoded transcript inputs and fixed history ranges (2026-11-12)
 
 Adapters can declare a stable logical transcript path and an ordered set of

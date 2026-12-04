@@ -12,6 +12,11 @@ pub const HTML_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// An adapter clips at a character boundary; [`HtmlArtifactPublication::validate`]
 /// refuses anything longer.
 pub const HTML_DESCRIPTION_MAX_BYTES: usize = 4096;
+/// The longest publish icon word kept on a publication (RO-41, schema 31):
+/// the Artifact tool takes "one short generic word" of at most 40 characters.
+/// [`icon_word`] clips to it; [`HtmlArtifactPublication::validate`] refuses
+/// anything longer.
+pub const HTML_ICON_MAX_BYTES: usize = 40;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
@@ -44,6 +49,34 @@ pub struct HtmlArtifactPublication {
     /// another agent's presentation), which means unknown.
     #[serde(default)]
     pub dropped_files: Option<u32>,
+    /// The publish request's own icon word, as the agent named it, by
+    /// [`icon_word`] (RO-41, schema 31): lower case ASCII letters, digits,
+    /// hyphens and inner spaces, at most [`HTML_ICON_MAX_BYTES`]. Null when
+    /// the request named none or none that rule keeps, or when the source
+    /// records no request. A library entry answers the artifact's: this
+    /// publication's, else the latest publication of the artifact that named
+    /// one. Daemons before RO-41 omit it.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable))]
+    pub icon: Option<String>,
+}
+
+/// A publish request's icon word as a publication keeps it (RO-41): trimmed,
+/// lower-cased and clipped to [`HTML_ICON_MAX_BYTES`]. None when it is empty
+/// or holds anything but ASCII letters, digits, a hyphen or a space (a NUL
+/// included). It is the maker's word, kept as said: nothing maps it.
+pub fn icon_word(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty()
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b' ')
+    {
+        return None;
+    }
+    // ASCII only from here, so every byte is a character boundary.
+    let clipped = text[..text.len().min(HTML_ICON_MAX_BYTES)].trim_end();
+    (!clipped.is_empty()).then(|| clipped.to_ascii_lowercase())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +174,13 @@ impl HtmlArtifactPublication {
                 || description.contains('\0')
         }) {
             return Err("invalid HTML artifact description");
+        }
+        if self
+            .icon
+            .as_ref()
+            .is_some_and(|icon| icon_word(icon).as_ref() != Some(icon))
+        {
+            return Err("invalid HTML artifact icon");
         }
         Ok(())
     }

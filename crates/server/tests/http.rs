@@ -200,6 +200,7 @@ async fn html_library_reads_exact_captured_bytes_only_through_the_owning_session
                     source_offset: 20,
                     description: Some("The checkout redesign".into()),
                     dropped_files: Some(2),
+                    icon: None,
                 }),
                 IngestOp::HtmlArtifactContent(HtmlArtifactContent {
                     session_id: "s1".into(),
@@ -342,6 +343,7 @@ fn capture_publication(
                     source_offset: offset,
                     description: None,
                     dropped_files: Some(0),
+                    icon: None,
                 }),
                 IngestOp::HtmlArtifactContent(HtmlArtifactContent {
                     session_id: "s1".into(),

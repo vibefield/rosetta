@@ -1330,7 +1330,11 @@ fn a_lone_store_cleared_by_generation_answers_its_status_from_the_store_that_ser
     });
     let after = status_once_canonical(&daemon);
     assert_eq!(after["canonical_ready"], true, "{after}");
-    assert_eq!(after["schema_version"], 30, "{after}");
+    assert_eq!(
+        after["schema_version"],
+        rosetta_store::schema::SCHEMA_VERSION,
+        "{after}"
+    );
     assert_ne!(after["search"]["readiness"], "failed", "{after}");
     assert_ne!(
         after["daemon"]["started_at"], before["daemon"]["started_at"],
@@ -1361,7 +1365,11 @@ fn the_store_left_when_the_first_is_deleted_answers_its_status() {
     assert_eq!(change(&answer, "alpha"), "deleted", "{answer}");
     let after = status_once_canonical(&daemon);
     assert_eq!(after["canonical_ready"], true, "{after}");
-    assert_eq!(after["schema_version"], 30, "{after}");
+    assert_eq!(
+        after["schema_version"],
+        rosetta_store::schema::SCHEMA_VERSION,
+        "{after}"
+    );
     assert_ne!(after["search"]["readiness"], "failed", "{after}");
     drop(daemon);
 }

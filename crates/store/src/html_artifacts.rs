@@ -101,8 +101,8 @@ pub(crate) fn apply_publication(
             message: message.into(),
         })?;
     let changed = tx.prepare_cached("INSERT INTO html_artifact
-        (id,artifact_id,session_id,timeline_id,title,filename,path,url,native_id,version,published_at,sort_at,source_offset,src_cursor,description,dropped_files)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+        (id,artifact_id,session_id,timeline_id,title,filename,path,url,native_id,version,published_at,sort_at,source_offset,src_cursor,description,dropped_files,icon)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
         ON CONFLICT(id) DO UPDATE SET artifact_id=excluded.artifact_id, title=excluded.title,
         url=excluded.url,native_id=excluded.native_id,version=excluded.version,
         published_at=excluded.published_at,sort_at=excluded.sort_at,
@@ -111,13 +111,14 @@ pub(crate) fn apply_publication(
         recovered_from=CASE WHEN source_offset!=excluded.source_offset OR src_cursor IS NOT excluded.src_cursor THEN NULL ELSE recovered_from END,
         asset=CASE WHEN source_offset!=excluded.source_offset OR src_cursor IS NOT excluded.src_cursor THEN NULL ELSE asset END,
         source_offset=excluded.source_offset,src_cursor=excluded.src_cursor,
-        description=excluded.description,dropped_files=excluded.dropped_files
+        description=excluded.description,dropped_files=excluded.dropped_files,icon=excluded.icon
         WHERE artifact_id IS NOT excluded.artifact_id OR title IS NOT excluded.title
         OR url IS NOT excluded.url OR native_id IS NOT excluded.native_id
         OR version IS NOT excluded.version OR published_at IS NOT excluded.published_at
         OR source_offset IS NOT excluded.source_offset OR src_cursor IS NOT excluded.src_cursor
-        OR description IS NOT excluded.description OR dropped_files IS NOT excluded.dropped_files")?
-        .execute(params![row.id,row.artifact_id,row.session_id,row.timeline_id,row.title,row.filename,row.path,row.url,row.native_id,row.version,row.published_at,row.published_at.unwrap_or(0),row.source_offset,src,row.description,row.dropped_files])?;
+        OR description IS NOT excluded.description OR dropped_files IS NOT excluded.dropped_files
+        OR icon IS NOT excluded.icon")?
+        .execute(params![row.id,row.artifact_id,row.session_id,row.timeline_id,row.title,row.filename,row.path,row.url,row.native_id,row.version,row.published_at,row.published_at.unwrap_or(0),row.source_offset,src,row.description,row.dropped_files,row.icon])?;
     Ok(changed as u64)
 }
 
@@ -263,7 +264,10 @@ const COLUMNS: &str = "a.id,a.artifact_id,a.session_id,a.timeline_id,a.title,a.f
         ORDER BY u.sort_at DESC,u.id DESC LIMIT 1)),a.native_id,a.version,a.published_at,a.source_offset,a.availability,a.captured_at,a.asset,r.kind,s.title,p.id,p.name,
     (SELECT count(*) FROM html_artifact versions JOIN session vs ON vs.id=versions.session_id
      WHERE versions.artifact_id=a.artifact_id AND vs.stream_state!='pending'),a.recovered_from,
-    a.description,a.dropped_files";
+    a.description,a.dropped_files,
+    COALESCE(a.icon,(SELECT i.icon FROM html_artifact i JOIN session si ON si.id=i.session_id
+        WHERE i.artifact_id=a.artifact_id AND i.icon IS NOT NULL AND si.stream_state!='pending'
+        ORDER BY i.sort_at DESC,i.id DESC LIMIT 1))";
 const JOINS: &str = "FROM html_artifact a JOIN session s ON s.id=a.session_id
     JOIN agent_runtime r ON r.id=s.runtime_id LEFT JOIN session root ON root.id=s.root_session_id
     LEFT JOIN project p ON p.id=root.project_id";
@@ -294,6 +298,9 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactEntry> {
             source_offset: row.get(11)?,
             description: row.get(21)?,
             dropped_files: row.get(22)?,
+            // RO-41: this publication's word, else the artifact's latest named
+            // one, so a republish that names none keeps the earlier word.
+            icon: row.get(23)?,
         },
         availability: serde_json::from_value(serde_json::Value::String(status))
             .map_err(|e| json_error(12, e))?,
