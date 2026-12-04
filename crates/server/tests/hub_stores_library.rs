@@ -73,6 +73,7 @@ fn publication(session_id: &str, name: &str) -> HtmlArtifactPublication {
         source_offset: 10,
         description: None,
         dropped_files: Some(0),
+        icon: None,
     }
 }
 

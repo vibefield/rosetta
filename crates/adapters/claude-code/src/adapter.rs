@@ -87,7 +87,11 @@ impl AgentAdapter for ClaudeCodeAdapter {
         // source once: a turn read derives "cut off" from a LATER turn's end,
         // so an appended session whose older turns were normalized without
         // ends would read them wrongly.
-        40
+        // 41 (RO-41, schema 31): a native publish keeps its icon word, or the
+        // older `favicon` where it names no `icon`. Schema 31 already rebuilds
+        // every projection from its ledger, so the bump re-streams nothing
+        // more than that rebuild does.
+        41
     }
 
     /// Every file a session writes names its tree's root and its own session

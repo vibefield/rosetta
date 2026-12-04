@@ -136,6 +136,7 @@ fn published_page(session: &str, page: &ProjectionAsset, at: u64) -> Vec<IngestO
         source_offset: at,
         description: None,
         dropped_files: Some(0),
+        icon: None,
     };
     vec![
         IngestOp::HtmlArtifact(publication),

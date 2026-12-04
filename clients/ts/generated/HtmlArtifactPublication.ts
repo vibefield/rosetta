@@ -25,4 +25,14 @@ description: string | null,
  * named none; null when the source records no request (a delivery link,
  * another agent's presentation), which means unknown.
  */
-dropped_files: number | null, };
+dropped_files: number | null, 
+/**
+ * The publish request's own icon word, as the agent named it, by
+ * [`icon_word`] (RO-41, schema 31): lower case ASCII letters, digits,
+ * hyphens and inner spaces, at most [`HTML_ICON_MAX_BYTES`]. Null when
+ * the request named none or none that rule keeps, or when the source
+ * records no request. A library entry answers the artifact's: this
+ * publication's, else the latest publication of the artifact that named
+ * one. Daemons before RO-41 omit it.
+ */
+icon?: string | null, };

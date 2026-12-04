@@ -84,6 +84,7 @@ fn html_artifacts_retain_a_known_url_in_the_library_and_session_index() {
         source_offset: 100,
         description: None,
         dropped_files: None,
+        icon: None,
     };
     let latest = HtmlArtifactPublication {
         id: identity(&["second"]),
@@ -113,6 +114,80 @@ fn html_artifacts_retain_a_known_url_in_the_library_and_session_index() {
         if publication_id == &latest.id && link == url));
 }
 
+#[test]
+fn an_artifact_answers_its_latest_named_icon_when_a_republish_names_none() {
+    // RO-41: the Artifact tool tells its caller to omit `icon` on a redeploy
+    // "so the artifact keeps its icon"; the library answers the artifact's.
+    use rosetta_core::html_artifacts::identity;
+    use rosetta_store::html_artifacts::{ArtifactListRequest, list};
+
+    let mut store = Store::open_in_memory().unwrap();
+    store.apply(&base_batch()).unwrap();
+    let first = HtmlArtifactPublication {
+        icon: Some("chart".into()),
+        ..review_publication("review", 100)
+    };
+    let second = HtmlArtifactPublication {
+        id: identity(&["publication", "review", "2"]),
+        timeline_id: "review-2".into(),
+        published_at: Some(150),
+        source_offset: 150,
+        icon: Some("map".into()),
+        ..first.clone()
+    };
+    let third = HtmlArtifactPublication {
+        id: identity(&["publication", "review", "3"]),
+        timeline_id: "review-3".into(),
+        published_at: Some(200),
+        source_offset: 200,
+        icon: None,
+        ..first.clone()
+    };
+    for row in [&first, &second, &third] {
+        apply_publication(&mut store, row);
+    }
+    let library = list(store.conn(), &ArtifactListRequest::default(), false).unwrap();
+    assert_eq!(library.entries.len(), 1);
+    assert_eq!(library.entries[0].publication.id, third.id);
+    assert_eq!(
+        library.entries[0].publication.icon.as_deref(),
+        Some("map"),
+        "the latest publication that named one"
+    );
+    let history = list(
+        store.conn(),
+        &ArtifactListRequest {
+            artifact_id: Some(first.artifact_id.clone()),
+            ..ArtifactListRequest::default()
+        },
+        false,
+    )
+    .unwrap();
+    let icons: Vec<_> = history
+        .entries
+        .iter()
+        .map(|entry| entry.publication.icon.as_deref())
+        .collect();
+    assert_eq!(
+        icons,
+        [Some("map"), Some("map"), Some("chart")],
+        "each version keeps its own word"
+    );
+    // a word the rule would not keep never reaches the store
+    let refused = HtmlArtifactPublication {
+        icon: Some("Map".into()),
+        ..third.clone()
+    };
+    assert!(
+        store
+            .apply(&Batch {
+                ops: vec![IngestOp::HtmlArtifact(refused)],
+                ..Batch::default()
+            })
+            .is_err()
+    );
+}
+
 /// One publication of `name` in `s1`, at `at`.
 fn review_publication(name: &str, at: i64) -> HtmlArtifactPublication {
     use rosetta_core::html_artifacts::identity;
@@ -131,6 +206,7 @@ fn review_publication(name: &str, at: i64) -> HtmlArtifactPublication {
         source_offset: at as u64,
         description: Some("Two checkout flows".into()),
         dropped_files: Some(3),
+        icon: None,
     }
 }
 

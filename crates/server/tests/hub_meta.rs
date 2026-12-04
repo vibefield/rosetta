@@ -359,6 +359,7 @@ fn a_live_library_change_announces_its_revision_once_on_the_meta_topic() {
         source_offset: 10,
         description: Some("Two checkout flows".into()),
         dropped_files: Some(1),
+        icon: None,
     };
     store
         .apply(&Batch {
@@ -434,6 +435,7 @@ fn publication(name: &str, at: i64) -> rosetta_core::html_artifacts::HtmlArtifac
         source_offset: at as u64,
         description: None,
         dropped_files: Some(0),
+        icon: None,
     }
 }
 

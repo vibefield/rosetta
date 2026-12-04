@@ -188,6 +188,7 @@
           "description": "Two checkout flows to compare",
           "dropped_files": 2,
           "filename": "checkout.html",
+          "icon": "chart",
           "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "native_id": "review",
           "path": "/tmp/checkout.html",

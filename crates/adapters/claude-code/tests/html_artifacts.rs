@@ -204,7 +204,10 @@ fn native_files_map_uses_typed_source_paths_and_send_user_file_requires_success(
         let rows = ingest(&mut ctx, reply);
         assert_eq!(rows.len(), usize::from(!failed));
         for row in rows {
-            assert_eq!((row.description, row.dropped_files), (None, None));
+            assert_eq!(
+                (row.description, row.dropped_files, row.icon),
+                (None, None, None)
+            );
         }
     }
 }
@@ -326,6 +329,58 @@ fn a_native_publish_keeps_its_description_trimmed_and_bounded() {
             .unwrap();
         let row = ingest(&mut ctx, result(false)).pop().unwrap();
         assert_eq!(row.description, expected, "{description}");
+        assert_eq!(row.validate(), Ok(()));
+    }
+}
+
+#[test]
+fn a_native_publish_keeps_its_icon_word_or_else_its_older_favicon() {
+    // The Artifact tool's `icon` (observed in the 2026-09-28 census) and its
+    // deprecated `favicon` (2026-08-28, 2026-09-03), one rule for both
+    // (RO-41).
+    let long = "x".repeat(50);
+    let spaced = format!("{} b", "a".repeat(39));
+    for (fields, expected) in [
+        (json!({"icon":"  Chart "}), Some("chart".to_owned())),
+        (json!({"icon":"Bar Chart"}), Some("bar chart".to_owned())),
+        (
+            json!({"icon":"recipe-book2"}),
+            Some("recipe-book2".to_owned()),
+        ),
+        (json!({"icon":long}), Some("x".repeat(40))),
+        (json!({"icon":spaced}), Some("a".repeat(39))),
+        (json!({"icon":"   "}), None),
+        (json!({"icon":"a\u{0}b"}), None),
+        (json!({"icon":"caf\u{e9}"}), None),
+        (json!({"icon":"map pin!"}), None),
+        (json!({"icon":42}), None),
+        (json!({"favicon":"Calendar"}), Some("calendar".to_owned())),
+        (
+            json!({"icon":null,"favicon":"code"}),
+            Some("code".to_owned()),
+        ),
+        (
+            json!({"icon":"map","favicon":"calendar"}),
+            Some("map".to_owned()),
+        ),
+        (json!({"icon":"map pin!","favicon":"code"}), None),
+        (json!({}), None),
+    ] {
+        let mut ctx = NormalizeCtx::new("runtime", "session");
+        ctx.state = ClaudeCodeAdapter.init_state();
+        let mut opener = request("publish", "review.html");
+        for (key, value) in fields.as_object().unwrap() {
+            opener["message"]["content"][0]["input"][key] = value.clone();
+        }
+        assert!(ingest(&mut ctx, opener).is_empty());
+        let checkpoint = ClaudeCodeAdapter
+            .checkpoint_state(ctx.state.as_deref())
+            .unwrap();
+        ctx.state = ClaudeCodeAdapter
+            .restore_state(checkpoint.as_ref())
+            .unwrap();
+        let row = ingest(&mut ctx, result(false)).pop().unwrap();
+        assert_eq!(row.icon, expected, "{fields}");
         assert_eq!(row.validate(), Ok(()));
     }
 }

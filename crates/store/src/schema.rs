@@ -15,7 +15,11 @@ use crate::StoreError;
 /// library's `artifacts_revision` (RO-35). Like every bump, a schema 29
 /// projection is not migrated: it fails closed, and only an explicit
 /// `rosettad rebuild` (run by an operator or a supervisor) replaces it.
-pub const SCHEMA_VERSION: i64 = 30;
+///
+/// 31 (2026-12-04): `html_artifact` keeps the publish's `icon` word (RO-41).
+/// A schema 30 projection fails closed the same way, and a rebuild replays
+/// every source under normalizer 41.
+pub const SCHEMA_VERSION: i64 = 31;
 
 pub const DDL: &str = r#"
 -- ————— phase 1 · discovery ——————————————————————————————————————
@@ -153,7 +157,10 @@ CREATE TABLE IF NOT EXISTS html_artifact (
   -- The publish request's own words and the files-map members the library
   -- did not keep beside the page. NULL means the source recorded no request.
   description TEXT,
-  dropped_files INTEGER CHECK (dropped_files IS NULL OR dropped_files >= 0)
+  dropped_files INTEGER CHECK (dropped_files IS NULL OR dropped_files >= 0),
+  -- The publish request's icon word (RO-41). NULL: the request named none,
+  -- or the source recorded no request.
+  icon TEXT
 );
 CREATE INDEX IF NOT EXISTS html_artifact_src ON html_artifact(src_cursor, source_offset, path);
 CREATE INDEX IF NOT EXISTS html_artifact_latest ON html_artifact(artifact_id, sort_at DESC, id DESC);

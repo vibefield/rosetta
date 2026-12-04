@@ -65,6 +65,7 @@ fn html_artifact() -> ArtifactEntry {
             source_offset: 4096,
             description: Some("Two checkout flows to compare".into()),
             dropped_files: Some(2),
+            icon: Some("chart".into()),
         },
         availability: HtmlArtifactAvailability::Captured,
         captured_at: Some(3_700_000),
@@ -1492,14 +1493,26 @@ fn the_library_fields_of_protocol_30_are_additive_and_unknown_from_an_older_daem
     let publication = legacy_entry["publication"].as_object_mut().unwrap();
     publication.remove("description");
     publication.remove("dropped_files");
+    publication.remove("icon");
     let entry: ArtifactEntry = serde_json::from_value(legacy_entry).unwrap();
     assert_eq!(
         (
             entry.publication.description,
-            entry.publication.dropped_files
+            entry.publication.dropped_files,
+            entry.publication.icon
         ),
-        (None, None),
+        (None, None, None),
         "a schema 29 publication's request words are unknown, never empty"
+    );
+    let mut before_icon = serde_json::to_value(html_artifact()).unwrap();
+    before_icon["publication"]
+        .as_object_mut()
+        .unwrap()
+        .remove("icon");
+    let entry: ArtifactEntry = serde_json::from_value(before_icon).unwrap();
+    assert_eq!(
+        entry.publication.icon, None,
+        "a daemon before RO-41 names no icon: an additive field, protocol 30 still"
     );
 }
 

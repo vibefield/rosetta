@@ -753,6 +753,7 @@ async fn a_removed_store_resyncs_the_meta_stream_with_the_librarys_new_revision(
                     source_offset: 10,
                     description: None,
                     dropped_files: Some(0),
+                    icon: None,
                 },
             )],
             ..Batch::default()

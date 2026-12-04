@@ -313,6 +313,7 @@ fn publication(session: &str, name: &str, at: i64) -> IngestOp {
         source_offset: 10,
         description: None,
         dropped_files: Some(0),
+        icon: None,
     })
 }
 

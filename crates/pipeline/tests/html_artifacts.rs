@@ -691,7 +691,7 @@ fn a_files_map_string_names_the_page_file_which_is_captured_and_rebuilds_from_th
         "publish",
         "Artifact",
         json!({"action":"publish","title":"Review","description":"Two checkout flows, side by side",
-            "files":{"index.html":f.page,"app.js":"app.js","logo.png":{"from":"logo.png"},"old.css":null}}),
+            "icon":"Compare","files":{"index.html":f.page,"app.js":"app.js","logo.png":{"from":"logo.png"},"old.css":null}}),
         json!({"artifact_id":NATIVE_ARTIFACT,"version":1,"url":PUBLISHED_URL,"updated":false}),
         false,
     );
@@ -712,6 +712,7 @@ fn a_files_map_string_names_the_page_file_which_is_captured_and_rebuilds_from_th
         Some(2),
         "app.js and logo.png were named and not kept; a null removes and names nothing"
     );
+    assert_eq!(row.publication.icon.as_deref(), Some("compare"));
     assert_eq!(member(&f.db, row), html.as_bytes());
     fs::remove_file(&f.page).unwrap();
     fs::remove_dir_all(&f.root).unwrap();
@@ -733,7 +734,7 @@ fn a_files_map_string_names_the_page_file_which_is_captured_and_rebuilds_from_th
     assert_eq!(
         list(&rebuilt),
         rows,
-        "description and dropped_files rebuild too"
+        "description, dropped_files and icon rebuild too"
     );
     assert_eq!(member(&db, &rows[0]), html.as_bytes());
 }

@@ -1,5 +1,5 @@
 //! The served shell (RO-32) and the publication's request words (RO-33,
-//! RO-34a). The shell's shared parts are pinned in `golden/served-shell.json`,
+//! RO-34a, RO-41). The shell's shared parts are pinned in `golden/served-shell.json`,
 //! which the room's parity test (`clients/app/test/artifact-shell-parity.test.mjs`)
 //! reads back against `clients/room/src/components/artifacts/preview.ts`. If
 //! the golden test fails, either the shell changed by accident, or bump
@@ -7,8 +7,9 @@
 //! `UPDATE_SHELL_GOLDEN=1 cargo test -p rosetta-core --test served_shell`.
 
 use rosetta_core::html_artifacts::{
-    HTML_DESCRIPTION_MAX_BYTES, HtmlArtifactPublication, SHELL_BASE_STYLE, SHELL_HOSTS,
-    SHELL_VARIABLES, SHELL_VERSION, identity, runnable_document, shell_policy,
+    HTML_DESCRIPTION_MAX_BYTES, HTML_ICON_MAX_BYTES, HtmlArtifactPublication, SHELL_BASE_STYLE,
+    SHELL_HOSTS, SHELL_VARIABLES, SHELL_VERSION, icon_word, identity, runnable_document,
+    shell_policy,
 };
 
 const GOLDEN_PATH: &str = concat!(
@@ -166,6 +167,7 @@ fn publication() -> HtmlArtifactPublication {
         source_offset: 0,
         description: None,
         dropped_files: None,
+        icon: None,
     }
 }
 
@@ -192,6 +194,35 @@ fn a_publication_keeps_a_bounded_description_and_its_dropped_file_count() {
     let object = legacy.as_object_mut().unwrap();
     object.remove("description");
     object.remove("dropped_files");
+    object.remove("icon");
     let parsed: HtmlArtifactPublication = serde_json::from_value(legacy).unwrap();
     assert_eq!(parsed, publication());
+}
+
+#[test]
+fn a_publication_keeps_only_an_icon_word_its_rule_would_keep() {
+    let mut row = publication();
+    let longest = "x".repeat(HTML_ICON_MAX_BYTES);
+    for kept in ["chart", "bar chart", "recipe-book2", longest.as_str()] {
+        row.icon = Some(kept.to_owned());
+        assert_eq!(row.validate(), Ok(()), "{kept}");
+    }
+    for refused in [
+        String::new(),
+        "Chart".to_owned(),
+        " chart".to_owned(),
+        "chart ".to_owned(),
+        "x".repeat(HTML_ICON_MAX_BYTES + 1),
+        "caf\u{e9}".to_owned(),
+        "a\0b".to_owned(),
+    ] {
+        row.icon = Some(refused.clone());
+        assert_eq!(
+            row.validate(),
+            Err("invalid HTML artifact icon"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(icon_word("  Bar Chart "), Some("bar chart".to_owned()));
+    assert_eq!(icon_word("map pin!"), None);
 }
