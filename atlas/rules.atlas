@@ -54,6 +54,7 @@ rule async-at-edge "Async lives only at the L3 edge" {
   forbid text "async fn", "tokio::" in path:crates/, !crate:rosetta-server
   deny path:crates/, !crate:rosetta-server -> ext:tokio, ext:axum, ext:futures-util, ext:tower, ext:tower-http
   except file:crates/rosettad/src/serve.rs "composition root builds the tokio runtime that hosts the L3 server"
+  except file:crates/rosettad/src/serve/daemon.rs "a record of stores' composition root builds the tokio runtime that hosts the one L3 server of all its stores; each engine keeps its writer thread"
   see "docs/ingest-engine.html"
 }
 
