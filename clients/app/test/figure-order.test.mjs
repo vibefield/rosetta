@@ -63,6 +63,112 @@ describe("useProjectStats", () => {
     assert.deepEqual(asked, ["e", "c", "a", "b"]);
   });
 
+  it("walks the drawn order once while letting a new selection jump ahead", async (t) => {
+    fakeClock(t);
+    const asked = [];
+    const replies = new Map();
+    const client = {
+      projectStats(id) {
+        asked.push(id);
+        return new Promise(resolve => replies.set(id, resolve));
+      },
+    };
+    const ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let reads = 0;
+    const drawn = new Proxy(["c", "d", "a", "e", "b", "g"], {
+      get(target, key) {
+        if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+        return target[key];
+      },
+    });
+    const order = () => drawn;
+    const hook = dataHooks(client)("useProjectStats", ids, true, { first: "e", order });
+    t.after(() => hook.close());
+    hook.render();
+    assert.deepEqual(asked, ["e", "c", "d", "a"]);
+    hook.render(ids, true, { first: "h", order });
+    for (const id of asked) replies.get(id)({ heat: [], contribution: [] });
+    await microtasks();
+    assert.deepEqual(asked, ["e", "c", "d", "a", "h", "b", "g", "f"]);
+    assert.equal(reads, drawn.length);
+  });
+
+  it("groups answers by frame, falls back during a paused frame, and flushes at round end", async (t) => {
+    const clock = fakeClock(t);
+    const parent = globalThis.window;
+    const frames = new Set();
+    globalThis.window = {
+      setTimeout, clearTimeout,
+      requestAnimationFrame(fn) { frames.add(fn); return fn; },
+      cancelAnimationFrame(fn) { frames.delete(fn); },
+    };
+    const replies = new Map();
+    const client = { projectStats: id => new Promise(resolve => replies.set(id, resolve)) };
+    const ids = ["a", "b", "c", "d"];
+    const hook = dataHooks(client)("useProjectStats", ids, true);
+    t.after(() => { hook.close(); globalThis.window = parent; });
+    const empty = hook.render().stats;
+    const answer = { heat: [], contribution: [] };
+    replies.get("a")(answer);
+    replies.get("b")(answer);
+    await microtasks();
+    assert.equal(hook.render().stats, empty);
+    assert.equal(frames.size, 1);
+    [...frames][0]();
+    const first = hook.render().stats;
+    assert.deepEqual([...first.keys()], ["a", "b"]);
+    replies.get("c")(answer);
+    await microtasks();
+    clock.tick(100);
+    assert.deepEqual([...hook.render().stats.keys()], ["a", "b", "c"]);
+    assert.equal(frames.size, 0);
+    replies.get("d")(answer);
+    await microtasks();
+    assert.deepEqual([...hook.render().stats.keys()], ids);
+    assert.equal(frames.size, 0);
+    assert.deepEqual([...first.keys()], ["a", "b"]);
+  });
+
+  it("discards queued and late answers when publication is withdrawn", async (t) => {
+    const clock = fakeClock(t);
+    const replies = new Map();
+    const client = { projectStats: id => new Promise(resolve => replies.set(id, resolve)) };
+    const ids = ["a", "b"];
+    const hook = dataHooks(client)("useProjectStats", ids, true);
+    t.after(() => hook.close());
+    hook.render();
+    replies.get("a")({ heat: [], contribution: [] });
+    await microtasks();
+    hook.render(ids, false);
+    replies.get("b")({ heat: [], contribution: [] });
+    await microtasks();
+    clock.tick(300_000);
+    assert.equal(hook.render().stats.size, 0);
+  });
+
+  it("lands a host batch immediately and retries only the missing projects", async (t) => {
+    const clock = fakeClock(t);
+    const asked = [];
+    const figures = { heat: [], contribution: [] };
+    const client = {
+      async projectStatsBatch(ids) {
+        asked.push(ids);
+        return new Map([[ids[0], figures]]);
+      },
+    };
+    const hook = dataHooks(client)("useProjectStats", ["a", "b"], true);
+    t.after(() => hook.close());
+    hook.render();
+    await microtasks();
+    assert.deepEqual([...hook.render().stats.keys()], ["a"]);
+    assert.deepEqual([...hook.render().failed], ["b"]);
+    clock.tick(8_000);
+    await microtasks();
+    assert.deepEqual(asked, [["a", "b"], ["b"]]);
+    assert.deepEqual([...hook.render().stats.keys()], ["a", "b"]);
+    assert.equal(hook.render().failed.size, 0);
+  });
+
   it("asks a failed project again on its own, with backoff, and reports it until it lands", async (t) => {
     const clock = fakeClock(t);
     const asked = [];

@@ -6,8 +6,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   UNASSIGNED_PROJECT_ID,
+  activityCalendar,
   buildProjectViewModel,
   buildProjectViewModelFromSessions,
+  getCalendarDayKey,
   indexSessionsByProject,
   projectKey,
   rootSessionsOfProject,
@@ -108,6 +110,49 @@ describe("indexSessionsByProject", () => {
 });
 
 describe("buildProjectViewModelFromSessions", () => {
+  it("recomputes the viewer's current day and spend window after a timezone change", () => {
+    const before = process.env.TZ;
+    const stamp = Date.UTC(2026, 10, 1, 0, 30);
+    try {
+      process.env.TZ = "UTC";
+      const sunday = activityCalendar(stamp);
+      process.env.TZ = "America/Los_Angeles";
+      const saturday = activityCalendar(stamp);
+      assert.equal(sunday.keys[sunday.currentDayIndex], "2026-11-01");
+      assert.equal(saturday.keys[saturday.currentDayIndex], "2026-10-31");
+      assert.equal(sunday.thirtyDayKeys.has("2026-10-02"), false);
+      assert.equal(saturday.thirtyDayKeys.has("2026-10-02"), true);
+    } finally {
+      if (before === undefined) delete process.env.TZ;
+      else process.env.TZ = before;
+    }
+  });
+
+  it("shares the calendar across projects without sharing totals, including a Sunday rollover", () => {
+    const saturday = activityCalendar(now);
+    const sunday = activityCalendar(now + day);
+    const heat = (daysAgo, tokens) => ({
+      day: getCalendarDayKey(now - daysAgo * day), tokens,
+      cost_micro_usd: tokens, billed_micro_usd: null, unpriced_tokens: 0, unrecorded_output: 0,
+    });
+    const stats = { heat: [heat(30, 100), heat(29, 10), heat(0, 1)], contribution: [] };
+    const view = (calendar, figures) =>
+      buildProjectViewModelFromSessions(rows[0], [], figures, kindOf, calendar, tint);
+    const first = view(saturday, stats);
+    const waiting = view(saturday, undefined);
+    const next = view(sunday, stats);
+    assert.equal(first.currentDayIndex, 370);
+    assert.equal(first.tokensLast53Weeks, 111);
+    assert.equal(first.tokensLast30Days, 11);
+    assert.equal(first.spendLast30Days.costMicroUsd, 11);
+    assert.equal(waiting.dailyTokens[first.currentDayIndex], 0);
+    assert.equal(first.dailyTokens[first.currentDayIndex], 1);
+    assert.equal(next.currentDayIndex, 364);
+    assert.deepEqual(next.dailyTokens.slice(-8), [1, 0, -1, -1, -1, -1, -1, -1]);
+    assert.equal(next.tokensLast30Days, 1);
+    assert.equal(next.spendLast30Days.costMicroUsd, 1);
+  });
+
   it("builds exactly the view model the all-sessions filter built, for every project", () => {
     const index = indexSessionsByProject(sessions);
     for (const row of rows) {

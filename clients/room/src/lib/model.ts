@@ -110,30 +110,36 @@ export function getViewerUtcOffsetMinutes(): number {
 
 /** The viewer-offset day key for a timestamp — the exact form the heatmap
  * endpoint was asked to bucket in. */
-export function getCalendarDayKey(timestamp: number): string {
-  const d = new Date(timestamp + getViewerUtcOffsetMinutes() * 60_000);
+export function getCalendarDayKey(timestamp: number, offsetMinutes = getViewerUtcOffsetMinutes()): string {
+  const d = new Date(timestamp + offsetMinutes * 60_000);
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(
     d.getUTCDate(),
   ).padStart(2, "0")}`;
 }
 
-/** The full 53×7 grid, zero-filled from sparse heatmap days; cells after
- * today hold -1 (not yet, which is not the same as empty). */
-function createActivitySeries(
-  heatmapDays: readonly HeatmapDay[],
-  currentTimestamp: number,
-): { dailyTokens: number[]; currentDayIndex: number } {
-  const tokensByDay = new Map(heatmapDays.map((day) => [day.day, day.tokens]));
+interface ActivityCalendar {
+  readonly keys: readonly string[];
+  readonly currentDayIndex: number;
+  readonly thirtyDayKeys: ReadonlySet<string>;
+}
+
+/** Every project uses the same viewer-local dates for a given room clock. */
+export function activityCalendar(currentTimestamp: number, offsetMinutes = getViewerUtcOffsetMinutes()): ActivityCalendar {
   const startTimestamp = getActivityGridStartTimestamp(currentTimestamp);
-  const currentDayKey = getCalendarDayKey(currentTimestamp);
-  const dailyTokens: number[] = [];
+  const currentDayKey = getCalendarDayKey(currentTimestamp, offsetMinutes);
+  const keys: string[] = [];
   let currentDayIndex = ACTIVITY_HEATMAP_DAY_COUNT - 1;
   for (let index = 0; index < ACTIVITY_HEATMAP_DAY_COUNT; index += 1) {
-    const key = getCalendarDayKey(startTimestamp + index * DAY_IN_MS + DAY_IN_MS / 2);
+    const key = getCalendarDayKey(startTimestamp + index * DAY_IN_MS + DAY_IN_MS / 2, offsetMinutes);
     if (key === currentDayKey) currentDayIndex = index;
-    dailyTokens.push(index > currentDayIndex ? -1 : (tokensByDay.get(key) ?? 0));
+    keys.push(key);
   }
-  return { dailyTokens, currentDayIndex };
+  const thirtyDayKeys = new Set(
+    Array.from({ length: 30 }, (_, dayIndex) =>
+      getCalendarDayKey(currentTimestamp - (29 - dayIndex) * DAY_IN_MS, offsetMinutes),
+    ),
+  );
+  return { keys, currentDayIndex, thirtyDayKeys };
 }
 
 /* ── sessions by project: one pass per metadata change ─────────────────── */
@@ -193,7 +199,7 @@ export function buildProjectViewModelFromSessions(
   projectSessions: readonly SessionRow[],
   projectStats: ProjectStats | undefined,
   getRuntimeKind: (runtimeId: string) => string,
-  currentTimestamp: number,
+  time: number | ActivityCalendar,
   projectTint: (projectId: string) => string,
   statsFailed = false,
 ): ProjectViewModel {
@@ -209,10 +215,10 @@ export function buildProjectViewModelFromSessions(
       : indexedSessionCount === 0
         ? "pending"
         : "partial";
-  const { dailyTokens, currentDayIndex } = createActivitySeries(
-    projectStats?.heat ?? [],
-    currentTimestamp,
-  );
+  const { keys, currentDayIndex, thirtyDayKeys } = typeof time === "number" ? activityCalendar(time) : time;
+  const tokensByDay = new Map(projectStats?.heat.map((day) => [day.day, day.tokens]));
+  // Missing days are empty. Future cells hold -1 until their day arrives.
+  const dailyTokens = keys.map((key, index) => index > currentDayIndex ? -1 : (tokensByDay.get(key) ?? 0));
   // The ledger's 30-day figures are the same series' tail, so the heatmap,
   // the sparkline, and the figure can never disagree.
   const dailyTokensLast30Days = Array.from({ length: 30 }, (_, dayIndex) =>
@@ -235,11 +241,6 @@ export function buildProjectViewModelFromSessions(
   );
   const lifetimeSpend = sumSpend(projectStats?.contribution ?? []);
   // Spend windows come from the same heatmap days as the token windows.
-  const thirtyDayKeys = new Set(
-    Array.from({ length: 30 }, (_, dayIndex) =>
-      getCalendarDayKey(currentTimestamp - (29 - dayIndex) * DAY_IN_MS),
-    ),
-  );
   let spendLast30Days = NO_SPEND;
   let spendLast53Weeks = NO_SPEND;
   for (const day of projectStats?.heat ?? []) {
