@@ -323,29 +323,34 @@ pub(super) fn rebuild_bucket(
     session_id: &str,
     hour_ts: Ms,
     model: &str,
+    inserted: Option<&str>,
 ) -> Result<(), StoreError> {
-    let aggregate = tx
-        .prepare_cached(&crate::usage_sql::REBUILD_ONE)?
-        .query_row(params![HOUR_MS, session_id, hour_ts, model], |row| {
-            Ok((
-                BucketValues {
-                    input: row.get(0)?,
-                    output: row.get(1)?,
-                    cache_read: row.get(2)?,
-                    cache_write: row.get(3)?,
-                    thinking: row.get(4)?,
-                    cache_write_1h: row.get(5)?,
-                    web_searches: row.get(6)?,
-                    cost_pusd: row.get(7)?,
-                    billed_pusd: row.get(8)?,
-                    unpriced_tokens: row.get(9)?,
-                    unrecorded_output: row.get(10)?,
-                    messages: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
-                    tools: row.get::<_, Option<i64>>(12)?.unwrap_or(0),
-                },
-                row.get::<_, i64>(13)?,
-            ))
-        })?;
+    let (query, first): (&str, &dyn rusqlite::ToSql) = match inserted {
+        Some(ref id) => (&crate::usage_sql::APPEND_ONE, id),
+        None => (&crate::usage_sql::REBUILD_ONE, &HOUR_MS),
+    };
+    let aggregate =
+        tx.prepare_cached(query)?
+            .query_row(params![first, session_id, hour_ts, model], |row| {
+                Ok((
+                    BucketValues {
+                        input: row.get(0)?,
+                        output: row.get(1)?,
+                        cache_read: row.get(2)?,
+                        cache_write: row.get(3)?,
+                        thinking: row.get(4)?,
+                        cache_write_1h: row.get(5)?,
+                        web_searches: row.get(6)?,
+                        cost_pusd: row.get(7)?,
+                        billed_pusd: row.get(8)?,
+                        unpriced_tokens: row.get(9)?,
+                        unrecorded_output: row.get(10)?,
+                        messages: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                        tools: row.get::<_, Option<i64>>(12)?.unwrap_or(0),
+                    },
+                    row.get::<_, i64>(13)?,
+                ))
+            })?;
     let (values, contributors) = aggregate;
     if contributors == 0 {
         tx.prepare_cached(

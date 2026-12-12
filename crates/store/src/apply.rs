@@ -1537,7 +1537,7 @@ fn apply_batch_ops(
                     apply_checkpoint(tx, checkpoint, drift)?;
                 }
                 flush_session_touches(tx, &mut stats)?;
-                fold_dirty_buckets(tx, dirty_buckets, &mut stats)?;
+                fold_dirty_buckets(tx, batch, dirty_buckets, &mut stats)?;
                 return Ok(stats);
             }
 
@@ -1751,23 +1751,40 @@ fn apply_batch_ops(
         apply_checkpoint(tx, checkpoint, drift)?;
     }
     flush_session_touches(tx, &mut stats)?;
-    fold_dirty_buckets(tx, dirty_buckets, &mut stats)?;
+    fold_dirty_buckets(tx, batch, dirty_buckets, &mut stats)?;
     Ok(stats)
 }
 
 /// Recompute every hourly bucket a batch touched.
 fn fold_dirty_buckets(
     tx: &Transaction,
+    batch: &Batch,
     dirty_buckets: BTreeSet<BucketKey>,
     stats: &mut ApplyStats,
 ) -> Result<(), StoreError> {
     let started = Instant::now();
+    // Only a single successful insert can reuse the previous recorded sum.
+    // The projected batch includes drained late usage. Any such merge, replay,
+    // source swap, or other operation keeps the full recomputation below.
+    let inserted = match batch.ops.as_slice() {
+        [IngestOp::Message(row)]
+            if stats.messages_inserted == 1
+                && dirty_buckets.len() == 1
+                && batch
+                    .source
+                    .as_ref()
+                    .is_none_or(|s| s.mode == SourceMode::Append) =>
+        {
+            Some(row.timeline_id.as_str())
+        }
+        _ => None,
+    };
     let sessions: BTreeSet<_> = dirty_buckets
         .iter()
         .map(|key| key.session_id.clone())
         .collect();
     for key in dirty_buckets {
-        rebuild_bucket(tx, &key.session_id, key.hour_ts, &key.model)?;
+        rebuild_bucket(tx, &key.session_id, key.hour_ts, &key.model, inserted)?;
         stats.bucket_rebuilds += 1;
     }
     crate::usage_totals::reconcile_sessions(tx, &sessions)?;
