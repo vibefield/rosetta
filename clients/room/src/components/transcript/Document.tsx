@@ -31,7 +31,7 @@ import { useTeamTimelines } from "../../lib/hooks";
 import { useRoom } from "../../room-context";
 import { lastActive } from "../../lib/format";
 import { sessionLastActive } from "../../lib/session-activity";
-import { withinHistoryWindow } from "../../lib/transcript/history-window";
+import { indexHistoryWindow } from "../../lib/transcript/history-window";
 import { useViewerDay } from "./viewer-day";
 import { EmptyState, Meter } from "../ui";
 import { transcriptModel } from "./document-model";
@@ -442,13 +442,16 @@ export function TranscriptDocument({
       workerChildren,
     ]
   );
-  const floating = standaloneWorkerSessions(
+  const standalone = standaloneWorkerSessions(
     workerChildren,
     workerLinks,
     indexedWorkflowChildren,
-  ).filter(child => feed.snapshotReady &&
+  );
+  const needsCoverage = feed.snapshotReady && standalone.length > 0;
+  const coverage = useMemo(() => needsCoverage ? indexHistoryWindow(feed.rows) : null, [feed.rows, needsCoverage]);
+  const floating = standalone.filter(child =>
     (!hasEarlier || child.delegation?.parent_tool_native_id == null) &&
-    withinHistoryWindow(child.activity?.first_at ?? child.started_at, feed.rows, hasEarlier));
+    coverage?.contains(child.activity?.first_at ?? child.started_at, hasEarlier));
   useEffect(() => {
     if (focus === null || !hasEarlier || !feed.snapshotReady) return;
     const child = workerChildren.find(child => sessionContains(child.id, focus.sessionId, index.byId));

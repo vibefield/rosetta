@@ -41,21 +41,41 @@ export async function readConversationPage(
   return { entries: [...rows.values()].sort((a, b) => a.ordinal - b.ordinal), cursor: next, watermark };
 }
 
-/** A shared event may enter only a covered gap in the parent chronology. An
- * exact search anchor does not claim coverage of the missing rows beside it.
- * Undated events wait for complete history because no partial window can place
- * them reliably. Native parent order and delivery-id ownership remain intact. */
-export function withinHistoryWindow(
-  at: number | null,
-  parents: readonly TimelineEntry[],
-  hasEarlier: boolean,
-): boolean {
-  if (parents.length === 0) return !hasEarlier;
-  const hasGaps = parents.some((row, i) => i > 0 && row.ordinal > parents[i - 1]!.ordinal + 1);
-  if (at === null) return !hasEarlier && !hasGaps;
+/** Parent times can repeat or go backwards in native order. Only a new
+ * maximum can be the first parent later than a given event. Index these
+ * positions once so every shared event can find its gap by binary search. */
+export function indexHistoryWindow(parents: readonly TimelineEntry[]) {
   const firstAt = parents.find(row => row.at !== null)?.at;
-  if (hasEarlier && (firstAt == null || at < firstAt)) return false;
-  const before = parents.findIndex(row => row.at !== null && row.at > at);
-  return before <= 0 || parents[before]!.ordinal === parents[before - 1]!.ordinal + 1 ||
-    at === parents[before - 1]!.at;
+  const hasGaps = parents.some((row, i) => i > 0 && row.ordinal > parents[i - 1]!.ordinal + 1);
+  const maxima: { at: number; index: number }[] = [];
+  if (hasGaps) {
+    let latest = -Infinity;
+    for (let i = 0; i < parents.length; i++) {
+      const at = parents[i]!.at;
+      if (at !== null && at > latest) {
+        maxima.push({ at, index: i });
+        latest = at;
+      }
+    }
+  }
+
+  // An exact search anchor does not cover the missing rows beside it.
+  // Undated events wait for complete history.
+  function contains(at: number | null, hasEarlier: boolean): boolean {
+    if (at === null) return !hasEarlier && !hasGaps;
+    if (hasEarlier && (firstAt == null || at < firstAt)) return false;
+    if (!hasGaps) return true;
+    let low = 0;
+    let high = maxima.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (maxima[mid]!.at <= at) low = mid + 1;
+      else high = mid;
+    }
+    const before = maxima[low]?.index;
+    return before === undefined || before === 0 ||
+      parents[before]!.ordinal === parents[before - 1]!.ordinal + 1 ||
+      at === parents[before - 1]!.at;
+  }
+  return { contains };
 }
