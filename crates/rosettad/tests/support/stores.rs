@@ -178,8 +178,12 @@ impl Home {
             .temp
             .path()
             .join(format!("stderr-{}.log", unique_suffix()));
-        let mut child = self
-            .serve(extra)
+        let mut command = self.serve(extra);
+        #[cfg(windows)]
+        command
+            .env("ROSETTAD_STOP_ON_STDIN_EOF", "1")
+            .stdin(Stdio::piped());
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::from(File::create(&stderr).unwrap()))
             .spawn()
@@ -322,13 +326,18 @@ impl Daemon {
         }
     }
 
-    /// SIGINT, then the exit, within the ceiling.
+    /// Ask the daemon to drain, then wait for exit within the ceiling.
     pub fn interrupt(mut self) -> ExitStatus {
-        let sent = Command::new("kill")
-            .args(["-INT", &self.child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
+        #[cfg(windows)]
+        drop(self.child.stdin.take().expect("supervisor pipe"));
+        #[cfg(not(windows))]
+        {
+            let sent = Command::new("kill")
+                .args(["-INT", &self.child.id().to_string()])
+                .status()
+                .unwrap();
+            assert!(sent.success());
+        }
         let deadline = Instant::now() + CEILING;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {

@@ -1,6 +1,6 @@
 //! Materialize a [`ShapePlan`] as a frozen snapshot in the format the R1 kit
 //! verifies (`tools/r1-bench/verify_r1_snapshot.js`): `OUT/home/<data roots>`,
-//! every file 0444 and every directory 0555 (`OUT` included), `SHA256SUMS`
+//! on Unix every file 0444 and every directory 0555 (`OUT` included), `SHA256SUMS`
 //! (`<sha256>  home/...` per file, in UTF-8 byte order of path) and
 //! `snapshot.json` with the walk-inputs digest `r1_snapshot_lib.js` computes,
 //! the manifest's sha256, per-agent totals and the shape's own summary.
@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -164,7 +163,7 @@ pub fn materialize(plan: &ShapePlan, out: &Path, threads: usize) -> io::Result<V
         .collect();
     let summary = summary(plan, &files, &sums);
     for entry in &files {
-        fs::set_permissions(&entry.abs, fs::Permissions::from_mode(0o444))?;
+        freeze(&entry.abs, false)?;
     }
     write_frozen(&out.join("SHA256SUMS"), sums.as_bytes())?;
     let text = serde_json::to_string_pretty(&summary).map_err(io::Error::other)?;
@@ -172,7 +171,7 @@ pub fn materialize(plan: &ShapePlan, out: &Path, threads: usize) -> io::Result<V
     let mut dirs = directories_below(out)?;
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for dir in dirs {
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))?;
+        freeze(&dir, true)?;
     }
     Ok(summary)
 }
@@ -364,7 +363,26 @@ fn write_frozen(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+    freeze(path, false)
+}
+
+#[cfg(unix)]
+fn freeze(path: &Path, directory: bool) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if directory { 0o555 } else { 0o444 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+// Windows supports read-only files. Its directory attribute does not prevent
+// new entries, so a mode-verified R1 snapshot still requires a Unix host.
+#[cfg(not(unix))]
+fn freeze(path: &Path, directory: bool) -> io::Result<()> {
+    if directory {
+        return Ok(());
+    }
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions)
 }
 
 pub fn set_mtime(path: &Path, ms: i64) -> io::Result<()> {

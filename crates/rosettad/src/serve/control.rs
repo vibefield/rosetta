@@ -220,16 +220,12 @@ pub(crate) fn sync_evidence(root: &Path) -> Result<(), String> {
         if kind.is_dir() {
             sync_evidence(&entry.path())?;
         } else if kind.is_file() {
-            std::fs::File::open(entry.path())
-                .and_then(|f| f.sync_all())
-                .map_err(|e| e.to_string())?;
+            crate::publication::sync_file(&entry.path()).map_err(|e| e.to_string())?;
         } else {
             return Err("unexpected non-file in cold evidence".into());
         }
     }
-    std::fs::File::open(root)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())
+    crate::publication::sync_directory(root)
 }
 
 /// Disk-progressive work already commits at source/slice boundaries. Keep

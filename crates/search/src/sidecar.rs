@@ -6,6 +6,7 @@
 //! serialized canonical/native JSON is never walked by the search layer.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,18 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::{SearchBackend, SearchError, SearchOutput, SearchQuery, SearchReadiness, SearchState};
+
+/// The generation and manifest are flushed through their own file handles.
+/// Mirror capture's directory barrier where opening a directory is supported.
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// 4 (2026-09-09): coverage narrowed to prompts and replies
 /// ([`queries::SEARCH_KINDS`]); an index built under 3 answers with rows
@@ -87,25 +100,21 @@ impl SidecarLayout {
     }
 
     pub fn sync_root(&self) -> Result<(), SearchError> {
-        File::open(&self.root)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| {
-                SearchError::Backend(format!(
-                    "syncing search directory {}: {error}",
-                    self.root.display()
-                ))
-            })
+        sync_directory(&self.root).map_err(|error| {
+            SearchError::Backend(format!(
+                "syncing search directory {}: {error}",
+                self.root.display()
+            ))
+        })
     }
 
     pub fn sync_generations(&self) -> Result<(), SearchError> {
-        File::open(&self.generations)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| {
-                SearchError::Backend(format!(
-                    "syncing search generations {}: {error}",
-                    self.generations.display()
-                ))
-            })
+        sync_directory(&self.generations).map_err(|error| {
+            SearchError::Backend(format!(
+                "syncing search generations {}: {error}",
+                self.generations.display()
+            ))
+        })
     }
 }
 

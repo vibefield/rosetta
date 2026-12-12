@@ -2,7 +2,6 @@
 //! The receipt contains control identities only. Sealed raw evidence and
 //! canonical cursors remain the recovery authority.
 
-use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -442,9 +441,7 @@ fn persist(path: &Path, record: &Record) -> Result<(), String> {
         .and_then(|()| file.as_file().sync_all())
         .map_err(|e| e.to_string())?;
     file.persist(path).map_err(|e| e.to_string())?;
-    File::open(parent)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| e.to_string())
+    crate::publication::sync_directory(parent)
 }
 
 #[cfg(test)]

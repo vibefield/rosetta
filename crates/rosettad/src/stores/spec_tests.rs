@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::enroll::{Enrollment, resolve_targets};
+use crate::stores::{fixture_record, fixture_root};
 
 const VALID: &str = include_str!("../../tests/fixtures/enrollment/format2.valid.json");
 const REFUSALS: &str = include_str!("../../tests/fixtures/enrollment/format2.refusals.json");
@@ -21,9 +22,17 @@ const REFUSALS: &str = include_str!("../../tests/fixtures/enrollment/format2.ref
 /// The record's path in every message.
 const P: &str = "/p/enrollment.json";
 /// The home every fixture is judged with.
-const HOME_U: &str = "/home/u";
+const HOME_U: &str = if cfg!(windows) {
+    "V:/home/u"
+} else {
+    "/home/u"
+};
 /// The example's managed root.
-const P1: &str = "/srv/agents/p1/claude";
+const P1: &str = if cfg!(windows) {
+    "V:/srv/agents/p1/claude"
+} else {
+    "/srv/agents/p1/claude"
+};
 const HOMES: &str = "/srv/work/homes";
 const S1: &str = "11111111-1111-4111-8111-111111111111";
 const S2: &str = "22222222-2222-4222-8222-222222222222";
@@ -67,7 +76,11 @@ fn parse_at(text: &str, home: &Path) -> Result<Record, String> {
 }
 
 fn parse(record: &Value) -> Result<Record, String> {
-    parse_at(&record.to_string(), Path::new(HOME_U))
+    parse_at(&fixture_record(record.clone()), Path::new(HOME_U))
+}
+
+fn valid() -> String {
+    fixture_record(serde_json::from_str(VALID).unwrap())
 }
 
 fn refusal(record: &Value) -> String {
@@ -96,12 +109,13 @@ fn filter(projects: &[&str], sessions: &[&str]) -> FilterSet {
 
 /// `store "alpha" source #1 (kind "claude-code", root "~/.claude")`.
 fn claude_place(store: &str, number: usize, root: &str) -> String {
+    let root = fixture_root(root);
     format!("store {store:?} source #{number} (kind \"claude-code\", root {root:?})")
 }
 
 #[test]
 fn the_valid_record_parses_into_its_five_stores_in_order() {
-    let record = parse_at(VALID, Path::new(HOME_U)).unwrap();
+    let record = parse_at(&valid(), Path::new(HOME_U)).unwrap();
     assert_eq!(record.format, 2);
     assert_eq!(record.path, Path::new(P));
     assert!(record.format1.is_none());
@@ -140,7 +154,7 @@ fn the_valid_record_parses_into_its_five_stores_in_order() {
     let own = &alpha.sources[0];
     assert_eq!(own.kind(), "claude-code");
     assert_eq!(own.root, None);
-    assert_eq!(own.walk_root, Path::new("/home/u/.claude"));
+    assert_eq!(own.walk_root, Path::new(HOME_U).join(".claude"));
     assert_eq!(own.runtime_id, claude_own);
     assert_eq!(own.label, None);
     assert!(!own.missing);
@@ -168,7 +182,7 @@ fn the_valid_record_parses_into_its_five_stores_in_order() {
     let codex = &record.store("delta-g2").unwrap().sources[0];
     assert_eq!(codex.kind(), "codex");
     assert_eq!(codex.runtime_id, ids::runtime_id("codex", "~/.codex"));
-    assert_eq!(codex.walk_root, Path::new("/home/u/.codex"));
+    assert_eq!(codex.walk_root, Path::new(HOME_U).join(".codex"));
     assert_eq!(codex.filters.include, None);
     assert_eq!(codex.filters.exclude, filter(&[HOMES], &[S4]));
 
@@ -179,7 +193,7 @@ fn the_valid_record_parses_into_its_five_stores_in_order() {
 /// each store's engine is given.
 #[test]
 fn the_example_reads_as_its_paragraph_says() {
-    let record = parse_at(VALID, Path::new(HOME_U)).unwrap();
+    let record = parse_at(&valid(), Path::new(HOME_U)).unwrap();
     let own = ids::runtime_id("claude-code", "~/.claude");
     let p1 = ids::runtime_id("claude-code", P1);
     let codex = ids::runtime_id("codex", "~/.codex");
@@ -270,7 +284,10 @@ fn place_of(case: &str) -> Option<String> {
         "store-name-duplicate" | "store-in-delete" => "store \"alpha\"".to_owned(),
         "delete-name-grammar" => "delete #1 (\"Delta\")".to_owned(),
         "source-kind-unknown" => {
-            "store \"beta\" source #1 (kind \"nope\", root \"/srv/agents/p1/x\")".to_owned()
+            format!(
+                "store \"beta\" source #1 (kind \"nope\", root {:?})",
+                fixture_root("/srv/agents/p1/x")
+            )
         }
         "source-root-relative-1" => claude_place("alpha", 1, "~/x"),
         "source-root-relative-2" => claude_place("alpha", 1, "x/y"),
@@ -296,7 +313,7 @@ fn every_refusal_case_is_refused_with_its_reason_and_every_accepted_row_parses()
     let home = Path::new(HOME_U);
     for row in &rows {
         let case = row["case"].as_str().unwrap();
-        let text = row["record"].to_string();
+        let text = fixture_record(row["record"].clone());
         if row.get("accepted").is_some() {
             assert_eq!(row["accepted"], json!(true), "{case}");
             assert!(row.get("reason").is_none(), "{case}");
@@ -350,7 +367,11 @@ fn every_refusal_case_is_refused_with_its_reason_and_every_accepted_row_parses()
         .iter()
         .find(|row| row["case"] == "source-root-own")
         .unwrap();
-    let record = parse_at(&own["record"].to_string(), Path::new("/home/v")).unwrap();
+    let record = parse_at(
+        &fixture_record(own["record"].clone()),
+        Path::new(&fixture_root("/home/v")),
+    )
+    .unwrap();
     assert_eq!(record.warnings.len(), 1, "{:?}", record.warnings);
 }
 
@@ -475,6 +496,7 @@ fn roots_are_compared_as_spelled_and_one_root_is_walked_by_one_source() {
         )
     };
     let codex_place = |store: &str, number: usize, root: &str| {
+        let root = fixture_root(root);
         format!("store {store:?} source #{number} (kind \"codex\", root {root:?})")
     };
 
@@ -519,12 +541,10 @@ fn roots_are_compared_as_spelled_and_one_root_is_walked_by_one_source() {
     ])))
     .unwrap();
     let sibling = &record.stores[0].sources[1];
-    assert_eq!(sibling.root.as_deref(), Some("/a/r/../s"));
-    assert_eq!(sibling.walk_root, Path::new("/a/r/../s"));
-    assert_eq!(
-        sibling.runtime_id,
-        ids::runtime_id("claude-code", "/a/r/../s")
-    );
+    let spelled = fixture_root("/a/r/../s");
+    assert_eq!(sibling.root.as_deref(), Some(spelled.as_str()));
+    assert_eq!(sibling.walk_root, Path::new(&spelled));
+    assert_eq!(sibling.runtime_id, ids::runtime_id("claude-code", &spelled));
 
     // Two kinds over one root, in one store and in two; and one inside the
     // other's.
@@ -579,7 +599,7 @@ fn roots_are_compared_as_spelled_and_one_root_is_walked_by_one_source() {
         ),
     ])))
     .unwrap();
-    let id = ids::runtime_id("claude-code", "/a/r");
+    let id = ids::runtime_id("claude-code", &fixture_root("/a/r"));
     assert_eq!(record.stores[0].sources[0].runtime_id, id);
     assert_eq!(record.stores[1].sources[0].runtime_id, id);
     let two = record.selections("two");
@@ -633,7 +653,7 @@ fn roots_are_compared_as_spelled_and_one_root_is_walked_by_one_source() {
     ])))
     .unwrap();
     let work = &record.stores[0].sources[1];
-    assert_eq!(work.walk_root, Path::new("/home/u/.claude/../work"));
+    assert_eq!(work.walk_root, Path::new(HOME_U).join(".claude/../work"));
     assert_ne!(work.runtime_id, record.stores[0].sources[0].runtime_id);
 
     // An unknown kind with no root has no `~` form to print.
@@ -678,7 +698,7 @@ fn a_missing_root_or_a_file_is_a_warning_that_never_begins_like_a_refusal() {
 
     // The kind's own root is never warned about, whether it exists or not.
     let record = parse(&one_store(json!([{ "kind": "claude-code" }]))).unwrap();
-    assert!(!Path::new("/home/u/.claude").exists());
+    assert!(!Path::new(HOME_U).join(".claude").exists());
     assert!(record.warnings.is_empty());
     assert!(!record.stores[0].sources[0].missing);
 }
@@ -847,7 +867,7 @@ fn enrollment_format_decides_the_parser_and_other_commands_refuse_format_2() {
     );
 
     // The dispatch reads both formats.
-    assert_eq!(dispatch(VALID).unwrap().format, 2);
+    assert_eq!(dispatch(&valid()).unwrap().format, 2);
     let one = dispatch(r#"{"format":1,"exclude_cwds":["/w"]}"#).unwrap();
     assert_eq!(one.format, 1);
     assert_eq!(one.stores[0].name, "_home");
@@ -880,7 +900,7 @@ fn enrollment_format_decides_the_parser_and_other_commands_refuse_format_2() {
     // `load` reads a file of either format, and names one it cannot read.
     let temp = tempfile::tempdir().unwrap();
     let two = temp.path().join("two.json");
-    std::fs::write(&two, VALID).unwrap();
+    std::fs::write(&two, valid()).unwrap();
     let record = super::super::load(&two, &registry(), home).unwrap();
     assert_eq!((record.format, record.stores.len()), (2, 5));
     assert_eq!(record.path, two);

@@ -13,6 +13,9 @@ tempfile.workspace = true
 walkdir.workspace = true
 zstd.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [features]
 # A test aid for the adapters' tests: what a statement's plan scans and which
 # columns it reads (`audit_statement`). It needs SQLite's authorizer.

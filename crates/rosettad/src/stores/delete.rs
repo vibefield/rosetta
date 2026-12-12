@@ -183,9 +183,7 @@ fn rename_aside(root: &Path, name: &str, folder: &Path) -> Result<PathBuf, Strin
             target.display()
         )
     })?;
-    std::fs::File::open(root)
-        .and_then(|parent| parent.sync_all())
-        .map_err(|error| format!("store {name:?}: syncing {}: {error}", root.display()))?;
+    crate::publication::sync_directory(root).map_err(|error| format!("store {name:?}: {error}"))?;
     Ok(target)
 }
 
