@@ -1540,6 +1540,11 @@ capture contract explicit.
   hint budget requests another fair pass immediately. Serve publishes committed effects
   after each runner, before visiting the next. Per-runtime stat polls remain on their
   30-second cadence; a dead watcher requests one rescan and then falls back to polling.
+  The watcher drops opens, reads and read-close notifications before queueing hints or
+  waking the writer, so a Linux directory walk cannot trigger itself. Explicit rescan
+  flags take precedence, and write-close and unknown events still reach the runner.
+  Within one bounded drain, repeated paths can reuse their roster nominations. Directory
+  hints that depend on fresh file stats repeat the check.
   A tick whose stat poll falls due first settles what the watcher nominated, so a hinted line
   never waits for the walk; the poll then judges those sources against the cursors that settle
   committed, and settles what it finds with the rotating audit. The startup catch-up keeps one
@@ -1553,6 +1558,11 @@ capture contract explicit.
   only writer of its runtime's cursors, so it forgets a source's entry just before streaming
   it (hint, poll, admission or audit), whatever that pass commits or rolls back; debug builds
   re-derive every RAM entry from its cursor row on each poll.
+  When a copied SQLite database changes stamp but a member's content and active
+  generation still match, the runner batches up to 128 checkpoint updates from the
+  same copy. A failed compare-and-set rolls back the batch and retries each member.
+  Replay progress is credited only after commit. A changed member first flushes its
+  predecessors. Selected in-place reads still finish independently.
 - **Layout walks** (2026-09-27): each stream glob is compiled once when its ground truth
   loads, and matching never allocates. A walk never enters a directory below which none of
   the streams it accepts could match (`GroundTruthDoc::may_claim_below` →
@@ -2628,6 +2638,12 @@ or NULL when the record cannot be priced. `usage_bucket` gains five columns:
 - `billed_pusd`: the sum of provider-billed amounts, NULL when none were reported;
 - `unpriced_tokens`: tokens in records the catalog could not price.
 
+A live direct write or append that projects exactly one newly inserted message into one
+bucket prices only that message and sums its contribution with the recorded bucket.
+SQL `SUM` preserves NULLs and integer overflow checks. Corrections, drained usage,
+replacements and compound batches refold the affected buckets from the source rows.
+Both paths reconcile reported totals afterward.
+
 Any aggregate's coverage follows from those columns. It is complete when `unpriced_tokens = 0`,
 partial when priced and unpriced records mix, and unavailable when `cost_pusd` is NULL with
 tokens present. The transcript's per-response cost is computed at read time from the stored
@@ -3291,6 +3307,11 @@ now does too, through a start-time **enrollment file**:
 - **SQLite** (rusqlite, bundled), WAL, `synchronous=NORMAL`, single-writer daemon,
   batched transactions. One live ingest transaction applies resolved canonical rows, rollup
   corrections, minimal cursor/provenance watermarks, and coalesced search repair keys.
+  Live writes record search keys for both the old and new searchable row and for
+  changes to indexed timestamps, including usage transfers between sessions. Thinking
+  and tool updates alone can leave the search revision unchanged. Generation activation
+  still repairs the whole session, including when a replacement removed its last reply.
+  Changes to a runtime kind or a session's runtime or project also trigger repair.
   Normalized operations, pending joins, opener copies, evidence winners, and replacement payloads
   stay in RAM. Canonical rows, rollups, joins, and the generation watermark remain atomic; after a
   crash the ledger recreates the discarded accumulator instead of SQLite acting as an event log.
@@ -3377,6 +3398,11 @@ now does too, through a start-time **enrollment file**:
 - Keep the schema compact rather than chasing a numeric table target. Entities, rollups,
   drift, cursors, generation staging, and the proposed search revision/repair set each
   need a named consumer; a new table without one is not justified.
+- Two optional indexes are built at cold finalization or the next writer open of a
+  completed schema 31 projection. `message_session_source` checks for another cursor
+  on either side of the appending source before a session renumber. `message_turn_end`
+  holds just the recorded turn ends. Readers and writers retain the same answers
+  without either index while a progressive build is underway.
 
 ## 7. Performance playbook
 
@@ -5207,7 +5233,8 @@ gives one of those two group kinds to any other row type changes the room's rule
 - **Its state** is its last recorded end; else `open` for the session's newest turn, `cut_off` when
   a later turn recorded an end, `unknown` otherwise. The later end is read from the turns already
   read where they say it, else by ONE backward probe per read for the latest end past the first
-  rows not read; on an agent that records no ends that probe walks the rows after the page once.
+  rows not read. On a completed projection the partial `message_turn_end` index lets
+  this probe skip non-end rows even on an agent that records no ends.
 - **A page** (`TurnPage`) is the newest `limit` turns whose first row is below `before` and at or
   above `since`, oldest first, with `more_before`, under the exact-watermark rule. Its cost is
   bounded by the page, not the session: the openers come from a backward walk of the
