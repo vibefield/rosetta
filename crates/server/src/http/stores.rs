@@ -177,17 +177,13 @@ fn served_sessions(
         ),
     };
     let runtimes = state.hub.runtimes();
-    let mut rows: Vec<StoreSession> = state
+    let (page, more) = state
         .hub
-        .sessions()
+        .store_session_page(name, after.as_deref(), limit, |row| {
+            row.parent_session_id.is_none()
+        });
+    let rows: Vec<StoreSession> = page
         .into_iter()
-        .filter(|session| session.parent_session_id.is_none())
-        .filter(|session| {
-            after
-                .as_deref()
-                .is_none_or(|after| session.id.as_str() > after)
-        })
-        .filter(|session| state.hub.owner(&session.id).as_deref() == Some(name))
         .map(|session| StoreSession {
             kind: runtimes
                 .iter()
@@ -204,9 +200,7 @@ fn served_sessions(
             bytes: None,
         })
         .collect();
-    rows.sort_by(|a, b| a.session_id.cmp(&b.session_id));
-    let next = (rows.len() > limit).then(|| URL_SAFE_NO_PAD.encode(&rows[limit - 1].session_id));
-    rows.truncate(limit);
+    let next = more.then(|| URL_SAFE_NO_PAD.encode(&rows[limit - 1].session_id));
     Ok(StoreSessionsResponse {
         name: name.to_owned(),
         sessions: rows,

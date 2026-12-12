@@ -40,6 +40,7 @@ use rusqlite::Connection;
 
 use crate::stores::HOME_STORE;
 
+mod list;
 mod merge;
 
 use merge::{Dropped, Fold, Merged, Partition};
@@ -609,23 +610,21 @@ impl Hub {
     /// mirror lock without cloning rows, because a live monitor asks this on
     /// every keystroke.
     pub fn session_scope(&self, requested: &[String]) -> Vec<String> {
+        let mut scope = requested.to_vec();
+        let named: HashSet<&str> = requested.iter().map(String::as_str).collect();
         let state = self.state.lock().expect("hub state poisoned");
-        let mut seen: std::collections::HashSet<&str> =
-            requested.iter().map(String::as_str).collect();
-        let mut widened: Vec<String> = Vec::new();
+        // The merged view visits each id once. Only the original names widen
+        // the scope, so finding a child cannot bring in its children in turn.
         for session in state.merged.sessions() {
             let Some(parent) = session.parent_session_id.as_deref() else {
                 continue;
             };
-            let rolls_up = requested
-                .iter()
-                .any(|id| *id == session.root_session_id || id == parent);
-            if rolls_up && seen.insert(session.id.as_str()) {
-                widened.push(session.id.clone());
+            if (named.contains(session.root_session_id.as_str()) || named.contains(parent))
+                && !named.contains(session.id.as_str())
+            {
+                scope.push(session.id.clone());
             }
         }
-        let mut scope = requested.to_vec();
-        scope.extend(widened);
         scope
     }
 

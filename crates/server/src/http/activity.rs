@@ -7,6 +7,8 @@
 //!
 //! Not a grant route: it spans sessions, so it needs the bearer.
 
+use std::collections::HashSet;
+
 use axum::extract::{Query, State};
 use axum::response::Json;
 use rosetta_core::rows::{Ms, SessionRow, StreamState};
@@ -15,7 +17,7 @@ use rosetta_store::turns::turn_spans_visible;
 use serde::Deserialize;
 
 use super::{
-    AppState, Failure, ProjectionReader, clamp_limit, now_ms, selector_list, store_err, with_read,
+    AppState, Failure, ProjectionReader, clamp_limit, now_ms, selector_values, store_err, with_read,
 };
 
 /// The widest window one ask may read.
@@ -60,7 +62,7 @@ pub(super) async fn activity(
     let named = match query.sessions.as_deref() {
         None => None,
         Some(raw) => {
-            let ids = selector_list(raw, "sessions")?;
+            let ids = selector_values(raw, "sessions").collect::<Result<HashSet<_>, _>>()?;
             if ids.len() > MAX_ACTIVITY_SESSIONS {
                 return Err(Failure::bad_request(format!(
                     "sessions exceeds {MAX_ACTIVITY_SESSIONS} ids"
@@ -73,25 +75,15 @@ pub(super) async fn activity(
 
     // Roots only: a delegated thread's turns are its root's (turn_spans walks
     // the tree). Bounds that miss the window cannot hold a turn inside it.
-    let mut roots: Vec<_> = state
-        .hub
-        .sessions()
-        .into_iter()
-        .filter(|session| session.parent_session_id.is_none())
-        .filter(|session| {
-            named
+    let (roots, truncated) = state.hub.recent_sessions(limit, |session| {
+        session.parent_session_id.is_none()
+            && named
                 .as_ref()
-                .is_none_or(|ids| ids.iter().any(|id| id == &session.id))
-        })
-        .filter(|session| {
-            session
+                .is_none_or(|ids| ids.contains(session.id.as_str()))
+            && session
                 .activity
                 .is_some_and(|bounds| bounds.last_at >= since_ms && bounds.first_at <= until_ms)
-        })
-        .collect();
-    roots.sort_by(rosetta_core::SessionRow::compare_recent);
-    let truncated = roots.len() > limit;
-    roots.truncate(limit);
+    });
 
     // Each root's turns are read from the store that owns it (the first
     // store when the hub knows no owner), one read per store, and put back
