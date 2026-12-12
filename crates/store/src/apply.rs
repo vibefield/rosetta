@@ -129,6 +129,9 @@ pub struct ApplyStats {
     pub profile: ApplyProfile,
     /// Transaction-local cold timestamp maxima; drained before returning stats.
     session_touches: Option<BTreeMap<String, Ms>>,
+    /// Only live writes collect session keys for the detached search worker.
+    /// Drained into the transaction's coalesced repairs before commit.
+    pub(crate) search_sessions: Option<BTreeSet<String>>,
 }
 
 /// Statement-level attribution within [`ApplyStats::canonical_apply_nanos`],
@@ -177,8 +180,17 @@ pub struct ApplyProfile {
 }
 
 impl ApplyStats {
+    fn note_search_change(&mut self, session_id: &str) {
+        if let Some(sessions) = &mut self.search_sessions
+            && !sessions.contains(session_id)
+        {
+            sessions.insert(session_id.to_owned());
+        }
+    }
+
     pub fn merge_from(&mut self, batch: &Self) {
         debug_assert!(batch.session_touches.is_none());
+        debug_assert!(batch.search_sessions.is_none());
         self.projection_assets += batch.projection_assets;
         self.asset_files_written += batch.asset_files_written;
         self.asset_files_reused += batch.asset_files_reused;
@@ -1384,7 +1396,10 @@ fn apply_batch_ops(
     // in RAM and write only its final canonical row. Progressive/public and
     // live paths use the Store's process-local reconciliation buffer.
     let defer_bulk_reconciliation = bulk_load && !progressive_public;
-    let mut stats = ApplyStats::default();
+    let mut stats = ApplyStats {
+        search_sessions: (!bulk_load).then(BTreeSet::new),
+        ..ApplyStats::default()
+    };
     if defer_bulk_reconciliation && batch.source.is_some() {
         // Source batches cannot contain SessionMeta, so no intervening
         // metadata write can change the meaning of these timestamp maxima.

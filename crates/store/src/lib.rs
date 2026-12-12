@@ -605,7 +605,11 @@ impl Store {
         stats.asset_bytes = asset_stats.bytes;
         stats.asset_write_nanos = asset_stats.nanos;
         if let Some(search_before) = search_before {
-            search_sync::record_batch(&tx, canonical_batch, search_before)?;
+            let sessions = stats
+                .search_sessions
+                .take()
+                .expect("live apply tracks search");
+            search_sync::record_batch(&tx, canonical_batch, search_before, sessions)?;
         }
         // RO-35: one library revision step per transaction that moved a
         // publication or its capture, in every mode. A cold build's library

@@ -19,6 +19,7 @@ use rosetta_core::{
 
 use crate::StoreError;
 use crate::hot::{Effects, Mutation};
+use crate::queries::SEARCH_KINDS;
 use crate::{message_codec, tool_codec};
 
 use super::usage_owners::RowStamp;
@@ -67,12 +68,13 @@ pub(super) struct OldRow {
     pub(super) tool: Option<ToolInteraction>,
     pub(super) model: Option<String>,
     pub(super) ts: Option<Ms>,
+    searchable: bool,
 }
 
 fn load_old_by_timeline(tx: &Transaction, timeline_id: &str) -> Result<Option<OldRow>, StoreError> {
     load_old(
         tx,
-        "SELECT id, timeline_id, session_id, model, ts,
+        "SELECT id, timeline_id, session_id, model, ts, type,
                 tool_correlation_key, tool_correlation_kind, tool_native_id,
                 tool_namespace, tool_provider, tool_name, tool_kind, tool_status,
                 tool_status_basis, tool_detail, tool_error_kind,
@@ -92,6 +94,7 @@ struct UsageTarget {
     session_id: String,
     model: Option<String>,
     ts: Option<Ms>,
+    searchable: bool,
 }
 
 fn load_usage_target(
@@ -99,13 +102,16 @@ fn load_usage_target(
     timeline_id: &str,
 ) -> Result<Option<UsageTarget>, StoreError> {
     let target = tx
-        .prepare_cached("SELECT id, session_id, model, ts FROM message WHERE timeline_id = ?1")?
+        .prepare_cached(
+            "SELECT id, session_id, model, ts, type FROM message WHERE timeline_id = ?1",
+        )?
         .query_row(params![timeline_id], |row| {
             Ok(UsageTarget {
                 id: row.get(0)?,
                 session_id: row.get(1)?,
                 model: row.get(2)?,
                 ts: row.get(3)?,
+                searchable: SEARCH_KINDS.contains(&row.get_ref(4)?.as_str()?),
             })
         })
         .optional()?;
@@ -119,7 +125,7 @@ fn load_old_by_tool(
 ) -> Result<Option<OldRow>, StoreError> {
     load_old(
         tx,
-        "SELECT id, timeline_id, session_id, model, ts,
+        "SELECT id, timeline_id, session_id, model, ts, type,
                 tool_correlation_key, tool_correlation_kind, tool_native_id,
                 tool_namespace, tool_provider, tool_name, tool_kind, tool_status,
                 tool_status_basis, tool_detail, tool_error_kind,
@@ -146,6 +152,7 @@ fn load_old(
                 session_id: row.get(2)?,
                 model: row.get(3)?,
                 ts: row.get(4)?,
+                searchable: SEARCH_KINDS.contains(&row.get_ref(5)?.as_str()?),
                 tool,
             })
         })
@@ -577,6 +584,15 @@ fn apply_message_inner(
     };
     let encoded = tool_codec::encode_with_detail(tool, tool_detail)?;
     let message = message_codec::encode(&emitted)?;
+    // An upsert may replace an indexed reply with an unindexed row.
+    if let Some(previous) = &old
+        && previous.searchable
+    {
+        stats.note_search_change(&previous.session_id);
+    }
+    if SEARCH_KINDS.contains(&message.kind) {
+        stats.note_search_change(&row.session_id);
+    }
     let (mut activity_first, mut activity_last) = crate::activity::message_bounds(&emitted);
     if let Some((first, last)) = activity {
         activity_first = Some(activity_first.map_or(first, |at| at.min(first)));
@@ -870,6 +886,9 @@ pub(super) fn apply_tool_updates(
         let started = Instant::now();
         if tool != before {
             update_encoded_tool(tx, old.id, &tool)?;
+            if old.searchable {
+                stats.note_search_change(&session_id);
+            }
             if let Some(fx) = effects.as_deref_mut() {
                 fx.push(Mutation::ToolUpdated {
                     session_id: session_id.clone(),
@@ -924,6 +943,9 @@ pub(super) fn apply_usage(
     };
     let next_model = model.map(str::to_owned).or_else(|| old.model.clone());
     let next_ts = old.ts.or(Some(ts));
+    if old.searchable && next_ts != old.ts {
+        stats.note_search_change(&old.session_id);
+    }
     mark_bucket(
         dirty_buckets,
         maintenance,
