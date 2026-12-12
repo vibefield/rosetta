@@ -290,6 +290,8 @@ mod drift;
 mod metadata;
 mod ram_reconcile;
 mod rows;
+#[cfg(test)]
+mod seek_tests;
 mod usage_claims;
 mod usage_owners;
 
@@ -923,18 +925,21 @@ fn profile_renumber_session(
 /// must re-rank the session before this commit can be read. Single-source
 /// sessions, the overwhelmingly common case, skip this entirely.
 fn append_needs_renumber(tx: &Transaction, source: &SourceWrite) -> Result<bool, StoreError> {
+    // Two covering seeks on message_session_source. A single != predicate
+    // visits every row of a single-source session to prove the negative.
     Ok(tx
-        .prepare_cached(
-            "SELECT EXISTS(
-               SELECT 1 FROM message
-               WHERE session_id = ?2 AND src_cursor != ?1
-               LIMIT 1
-             )",
-        )?
+        .prepare_cached(APPEND_HAS_SIBLING)?
         .query_row(params![source.cursor_id, source.session_id], |row| {
             row.get::<_, bool>(0)
         })?)
 }
+
+const APPEND_HAS_SIBLING: &str = "SELECT EXISTS(
+    SELECT 1 FROM message WHERE session_id = ?2 AND src_cursor > ?1
+    UNION ALL
+    SELECT 1 FROM message WHERE session_id = ?2 AND src_cursor < ?1
+    LIMIT 1
+)";
 
 fn progressive_source_needs_renumber(
     tx: &Transaction,
