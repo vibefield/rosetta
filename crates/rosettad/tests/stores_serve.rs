@@ -158,7 +158,13 @@ fn a_record_of_stores_never_waits_for_consent() {
         !phases.iter().any(|phase| phase == "awaiting_consent"),
         "{phases:?}"
     );
-    let discoveries = daemon.get("/api/discoveries");
+    // The daemon starts the store engines before publishing the roll call.
+    // A store can already be live while the census is still running.
+    let discoveries = daemon.wait_for("/api/discoveries", "the roll call", |body| {
+        body["discoveries"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    });
     let claude = discoveries["discoveries"]
         .as_array()
         .unwrap()
