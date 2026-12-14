@@ -406,8 +406,9 @@ mod tests {
         profile = profile.with_recovery();
         assert!(profile.measure().unwrap().archive_bytes >= 64 * 1024);
         assert_eq!(other.measure().unwrap().archive_bytes, 0);
-        // A deterministic metadata error after a partial walk.
-        profile.media.push(work.join("recovery/1/store.db/child"));
+        // Interior NUL is invalid everywhere. A child of a regular file
+        // returns NotFound on Windows, the same as an absent optional tree.
+        profile.media.push(work.join("invalid\0name"));
         assert!(profile.measure().is_none());
         profile.media.pop();
         std::fs::rename(&work, tmp.path().join(".deleting-work")).unwrap();

@@ -220,6 +220,39 @@ fn apply_publication(store: &mut Store, row: &HtmlArtifactPublication) {
 }
 
 #[test]
+fn tied_publications_page_by_id_in_the_library_and_in_a_history() {
+    use rosetta_store::html_artifacts::{ArtifactListRequest, list};
+
+    let mut store = Store::open_in_memory().unwrap();
+    store.apply(&base_batch()).unwrap();
+    let original = review_publication("original", 100);
+    let mut second = review_publication("second", 100);
+    second.artifact_id.clone_from(&original.artifact_id);
+    let separate = review_publication("separate", 100);
+    for row in [&original, &second, &separate] {
+        apply_publication(&mut store, row);
+    }
+    let mut history = vec![original.id, second.id];
+    history.sort_unstable_by(|a, b| b.cmp(a));
+    let mut latest = vec![history[0].clone(), separate.id];
+    latest.sort_unstable_by(|a, b| b.cmp(a));
+    for (artifact_id, expected) in [(None, latest), (Some(original.artifact_id), history)] {
+        let mut request = ArtifactListRequest {
+            artifact_id,
+            limit: Some(1),
+            ..Default::default()
+        };
+        for id in expected {
+            let page = list(store.conn(), &request, true).unwrap();
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0].publication.id, id);
+            request.cursor = page.next_cursor;
+        }
+        assert!(request.cursor.is_none());
+    }
+}
+
+#[test]
 fn the_library_revision_steps_once_per_change_in_every_mode_and_never_on_a_replay() {
     use rosetta_store::html_artifacts::{ArtifactListRequest, list, revision};
 

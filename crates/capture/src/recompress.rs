@@ -1,6 +1,5 @@
 //! Verified, atomic container replacement for immutable ledger segments.
 
-use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
@@ -103,8 +102,7 @@ pub fn recompress_segment_controlled(
         return Err(io_error("installing compacted segment", path, error));
     }
     if let Some(parent) = path.parent() {
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
+        ledger::sync_directory(parent)
             .map_err(|error| io_error("syncing segment directory", parent, error))?;
     }
     let after = std::fs::metadata(path)
@@ -161,7 +159,7 @@ fn write_copy(
     writer
         .finish()
         .map_err(|error| io_error("closing compacted segment", temporary, error))?;
-    File::open(temporary)
+    ledger::open_for_sync(temporary)
         .and_then(|file| file.sync_data())
         .map_err(|error| io_error("syncing compacted segment", temporary, error))?;
     Ok(())

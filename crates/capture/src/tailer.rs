@@ -104,6 +104,10 @@ pub enum FileIdentity {
 }
 
 impl FileIdentity {
+    // A NUL prefix cannot collide with a path or a synthetic digest. Preserve
+    // the released opaque key so a downgrade also recognizes this cursor.
+    const WINDOWS_KEY: &[u8] = b"\0win32";
+
     fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
             Self::Unix { device, inode } => {
@@ -117,7 +121,10 @@ impl FileIdentity {
                 out.extend_from_slice(key);
             }
             Self::Windows { volume, file_id } => {
-                out.push(3);
+                out.push(2);
+                let len = Self::WINDOWS_KEY.len() + 8 + file_id.len();
+                out.extend_from_slice(&(len as u64).to_be_bytes());
+                out.extend_from_slice(Self::WINDOWS_KEY);
                 out.extend_from_slice(&volume.to_be_bytes());
                 out.extend_from_slice(file_id);
             }
@@ -132,8 +139,22 @@ impl FileIdentity {
             }),
             2 => {
                 let len = reader.len_u64()?;
-                Ok(Self::Path(reader.take(len)?.to_vec()))
+                let key = reader.take(len)?;
+                if let Some(native) = key.strip_prefix(Self::WINDOWS_KEY)
+                    && native.len() == 24
+                {
+                    let mut volume = [0; 8];
+                    volume.copy_from_slice(&native[..8]);
+                    let mut file_id = [0; 16];
+                    file_id.copy_from_slice(&native[8..]);
+                    return Ok(Self::Windows {
+                        volume: u64::from_be_bytes(volume),
+                        file_id,
+                    });
+                }
+                Ok(Self::Path(key.to_vec()))
             }
+            // Early vault snapshots used a dedicated tag.
             3 => {
                 let volume = reader.u64()?;
                 let mut file_id = [0; 16];
@@ -159,6 +180,10 @@ pub fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> FileIdentity
 #[cfg(not(unix))]
 #[cfg_attr(windows, deprecated(note = "use handle_identity for native file IDs"))]
 pub fn file_identity(path: &Path, _metadata: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(windows)]
+    if let Ok((identity, _)) = current_file(path) {
+        return identity;
+    }
     FileIdentity::Path(path.to_string_lossy().into_owned().into_bytes())
 }
 

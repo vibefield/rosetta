@@ -2,7 +2,7 @@
 //! Plans are transient. Their selected header and inherited raw records are
 //! captured together in one source generation, making offline replay closed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use rosetta_adapter_support::AgentAdapter;
@@ -47,12 +47,14 @@ pub(super) fn resolve(
     report: &mut MetaReport,
     output: &mut MetaOutput,
 ) -> Result<(), PipelineError> {
-    let mut candidates: BTreeMap<_, _> = inventory
+    // The inventory has already been deduplicated by logical path. Keep the
+    // stat alongside the input so recovering a cursor needs no second walk.
+    let mut candidates: HashMap<_, _> = inventory
         .iter()
         .filter_map(|file| {
             adapter
                 .transcript_location(&file.relative_path)
-                .map(|l| (l.logical_path, l.source))
+                .map(|l| (l.logical_path, (l.source, file)))
         })
         .collect();
     if candidates.is_empty() && output.selections.is_empty() {
@@ -63,19 +65,22 @@ pub(super) fn resolve(
     for (refused, _) in &output.refused {
         candidates.remove(refused);
     }
+    for file in &output.files {
+        candidates.remove(&file.relative_path);
+    }
     let cursors = queries::cursor_sources_with_prefix(store.conn(), &runtime.id, "")?;
-    for (path, stream, session) in &cursors {
-        if let Some(input) = candidates.get(path)
-            && !output.files.iter().any(|file| file.relative_path == *path)
+    // Cursor paths are unique within a runtime. Keep their query order
+    // within each session: the first transcript and its aliases must stay
+    // the same across a restart, including when a branch has disappeared.
+    let mut by_session: HashMap<_, Vec<_>> = HashMap::new();
+    for cursor @ (path, stream, session) in &cursors {
+        opts.check_cancelled()?;
+        by_session.entry(session).or_default().push(cursor);
+        if let Some((input, facts)) = candidates.remove(path)
             && let Some(row) = queries::session(store.conn(), session)?
         {
-            let facts = inventory.iter().find(|file| {
-                adapter
-                    .transcript_location(&file.relative_path)
-                    .is_some_and(|location| location.logical_path == *path)
-            });
             output.files.push(SessionFile {
-                input: Some(input.clone()),
+                input: Some(input),
                 ledger_only: false,
                 relative_path: path.clone(),
                 stream_id: stream.clone(),
@@ -84,8 +89,8 @@ pub(super) fn resolve(
                 driver: rosetta_adapter_support::StreamDriver::JsonLines,
                 session_id: session.clone(),
                 native_session_id: row.native_session_id,
-                size: facts.map_or(0, |file| file.size),
-                modified_ms: facts.map_or(row.updated_at, |file| file.modified_ms),
+                size: facts.size,
+                modified_ms: facts.modified_ms,
                 agent_version: None,
                 source_missing: false,
                 tree_parent: None,
@@ -94,10 +99,14 @@ pub(super) fn resolve(
             });
         }
     }
+    let mut first_by_native = HashMap::new();
     let mut nodes = BTreeMap::new();
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for file in &output.files {
         opts.check_cancelled()?;
+        first_by_native
+            .entry(&file.native_session_id)
+            .or_insert(file);
         let Some(input) = &file.input else {
             continue;
         };
@@ -188,7 +197,7 @@ pub(super) fn resolve(
         let template = selected
             .map(|n| &n.file)
             .or_else(|| ids.first().map(|id| &nodes[id].file))
-            .or_else(|| output.files.iter().find(|f| f.native_session_id == *native));
+            .or_else(|| first_by_native.get(native).copied());
         let Some(template) = template else {
             continue;
         };
@@ -218,14 +227,14 @@ pub(super) fn resolve(
                 file.relative_path = format!("missing-transcript/{native}");
             }
         }
-        let existing: Vec<_> = cursors
-            .iter()
-            .filter(|(path, _, session)| {
-                session == &file.session_id && adapter.transcript_location(path).is_some()
-            })
-            .collect();
+        let mut existing = by_session
+            .get(&file.session_id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|(path, _, _)| adapter.transcript_location(path).is_some());
         file.relative_path = existing
-            .first()
+            .next()
             .map(|(path, _, _)| path.clone())
             .unwrap_or_else(|| {
                 ids.iter()
@@ -256,7 +265,7 @@ pub(super) fn resolve(
         // fresh imports still have exactly one logical transcript per thread.
         // Mirroring later changes is essential: merely fixing the aliases
         // once would leave their old selected view alive after another revert.
-        for (path, stream, _) in existing.into_iter().skip(1) {
+        for (path, stream, _) in existing {
             let mut alias = file.clone();
             alias.relative_path = path.clone();
             alias.stream_id = stream.clone();

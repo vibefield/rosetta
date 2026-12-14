@@ -636,10 +636,13 @@ fn repeats_and_files_past_the_window_present_nothing() {
 fn a_path_that_is_not_presentable_as_written_presents_nothing() {
     let good = || attachment("/work/out/good.png", 77, Some("image/png"));
     for path in [
-        // A backslash is a legal file-name byte, not a separator.
+        // A backslash in a POSIX file name cannot be rewritten as a separator.
         "/work/out/shot\\1.png",
+        // Windows paths need a drive root and unambiguous components.
         "\\work\\out\\a.png",
-        "C:\\Users\\me\\a.png",
+        r"C:relative.png",
+        r"C:\Users\..\a.png",
+        r"C:\Users\me\a.png:stream",
         "\\\\server\\share\\a.png",
         "/\\server/share/a.png",
         // `link/..` is not `out` when `link` is a symlink.
@@ -685,6 +688,8 @@ fn a_path_that_is_not_presentable_as_written_presents_nothing() {
         "/work/.cache/a.png",
         "/devices/a.png",
         "/work/dev/a.png",
+        r"C:\Users\me\a.png",
+        "d:/Projects/one file.png",
     ] {
         let ops = run(sent(vec![attachment(path, 10, Some("image/png"))]));
         let facts = facts(&ops);

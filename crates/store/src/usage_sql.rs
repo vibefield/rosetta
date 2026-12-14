@@ -4,6 +4,9 @@
 
 use std::sync::LazyLock;
 
+#[cfg(test)]
+mod tests;
+
 /// The deterministic SQLite scalar that prices one usage record in pico-USD
 /// (NULL = the catalog cannot price it). Registered on every connection the
 /// store opens; see [`crate::pricing`].
@@ -78,6 +81,32 @@ pub(crate) static REBUILD_ONE: LazyLock<String> = LazyLock::new(|| {
          )",
         message = record_columns("usage_scope"),
         sample = record_columns("scope"),
+    )
+});
+
+/// Add one newly inserted message (`?1` timeline id) to the recorded bucket.
+/// Price it once, then sum the two sets of bucket values. In particular a
+/// bucket with a known cost may also have unpriced tokens. SQL SUM preserves
+/// never-reported NULLs and raises the same integer overflow as a full fold.
+pub(crate) static APPEND_ONE: LazyLock<String> = LazyLock::new(|| {
+    let sums = BUCKET_COLUMNS
+        .split(',')
+        .map(|name| format!("SUM({})", name.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "WITH incoming AS MATERIALIZED (
+           SELECT {message}, 1 AS message_count,
+                  CASE WHEN type = 'tool_use' THEN 1 ELSE 0 END AS tool_call_count
+           FROM message WHERE timeline_id = ?1
+         ), contributions ({BUCKET_COLUMNS}) AS (
+           SELECT {BUCKET_COLUMNS} FROM usage_bucket
+           WHERE session_id = ?2 AND hour_ts = ?3 AND model = ?4 AND source = 'recorded'
+           UNION ALL
+           SELECT {BUCKET_SUMS} FROM incoming
+         )
+         SELECT {sums}, COUNT(*) FROM contributions",
+        message = record_columns("usage_scope"),
     )
 });
 

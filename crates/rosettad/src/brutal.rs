@@ -289,13 +289,10 @@ pub fn cmd_brutal_ingest(
 
     if flags.durability == Durability::Fsync {
         let stage = Instant::now();
-        File::open(&flags.db)
-            .and_then(|file| file.sync_all())
+        crate::publication::sync_file(&flags.db)
             .map_err(|error| format!("syncing {}: {error}", flags.db.display()))?;
         if let Some(parent) = flags.db.parent() {
-            File::open(parent)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|error| format!("syncing {}: {error}", parent.display()))?;
+            crate::publication::sync_directory(parent)?;
         }
         times.fsync_ms = elapsed_ms(stage);
     }

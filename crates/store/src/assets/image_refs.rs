@@ -156,6 +156,10 @@ fn member_name(url: &str) -> Option<&str> {
     url.strip_prefix(IMAGE_ASSET_URL_PREFIX)
 }
 
+// A single aggregate with both min and max scans every row. Separate scalar
+// queries seek the endpoints within one read snapshot.
+const BOUNDS: &str = "SELECT (SELECT min(id) FROM message), (SELECT max(id) FROM message)";
+
 /// Call `page(low, high)` for consecutive `(low, high]` windows of message
 /// ids, up to the largest id present when the walk began. False when `stop`
 /// ended the walk before a page.
@@ -165,9 +169,7 @@ fn for_each_page(
     mut page: impl FnMut(i64, i64) -> Result<(), StoreError>,
 ) -> Result<bool, StoreError> {
     let (first, last): (Option<i64>, Option<i64>) =
-        conn.query_row("SELECT min(id), max(id) FROM message", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+        conn.query_row(BOUNDS, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
     let (Some(first), Some(last)) = (first, last) else {
         return Ok(true);
     };
@@ -197,6 +199,24 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn bounds_seek_the_endpoints_of_empty_and_sparse_tables() {
+        let conn = schema();
+        let mut stmt = conn.prepare(BOUNDS).unwrap();
+        let mut bounds = || {
+            stmt.query_row([], |row| {
+                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .unwrap()
+        };
+        assert_eq!(bounds(), (None, None));
+        for i in 1..=100 {
+            insert(&conn, i * PAGE, "s", None, None);
+        }
+        assert_eq!(bounds(), (Some(PAGE), Some(100 * PAGE)));
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::FullscanStep), 0);
     }
 
     fn name(seed: char, extension: &str) -> String {

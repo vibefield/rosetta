@@ -1,7 +1,7 @@
 //! What one changed path means to an admitted roster: the hint mapping the
 //! live runner's ticks and the cold scheduler's mid-backfill drain share.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rosetta_adapter_support::{AgentAdapter, StreamDriver};
 
@@ -45,30 +45,33 @@ pub fn map_hint(
     let snapshot = snapshot_alias(adapter, relative_path);
     let hinted = snapshot.as_deref().unwrap_or(relative_path);
     let descendant_prefix = format!("{hinted}/");
-    let nominated: Vec<String> = files
-        .iter()
-        .filter(|file| {
-            file.input.as_ref().is_some_and(|input| input.claims(hinted))
-                || file.relative_path == hinted
-                // macOS FSEvents commonly reports only the containing
-                // directory. An ancestor hint nominates its admitted children;
-                // their cursor anchors still decide whether any source work is
-                // actually needed.
-                || file.relative_path.starts_with(&descendant_prefix)
-                || physical_snapshot_path(file) == Some(hinted)
-        })
-        .map(|file| file.relative_path.clone())
-        .collect();
+    // An unbound transcript needs admission if any entry with its path is
+    // nominated. Index just those paths, keeping nominations in roster order
+    // even when a directory covers the entire roster.
+    let mut unbound = HashSet::new();
+    let mut nominated = Vec::new();
+    for file in files {
+        if file
+            .input
+            .as_ref()
+            .is_some_and(|input| input.segments.is_empty())
+        {
+            unbound.insert(file.relative_path.as_str());
+        }
+        if file.relative_path == hinted
+            // macOS FSEvents commonly reports only the containing directory.
+            || file.relative_path.starts_with(&descendant_prefix)
+            || file.input.as_ref().is_some_and(|input| input.claims(hinted))
+            || physical_snapshot_path(file) == Some(hinted)
+        {
+            nominated.push(file.relative_path.clone());
+        }
+    }
     if !nominated.is_empty() {
         return HintMapping {
             needs_admission: snapshot.is_some()
-                || files.iter().any(|file| {
-                    nominated.contains(&file.relative_path)
-                        && file
-                            .input
-                            .as_ref()
-                            .is_some_and(|input| input.segments.is_empty())
-                }),
+                || (!unbound.is_empty()
+                    && nominated.iter().any(|path| unbound.contains(path.as_str()))),
             nominated,
         };
     }

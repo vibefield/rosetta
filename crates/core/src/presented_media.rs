@@ -44,6 +44,31 @@ pub const fn upgrade_mutation(ordinal: u32) -> u32 {
 
 const PATH_MAX_BYTES: usize = 16384;
 
+/// Accept a local drive spelling verbatim. Reject device names, alternate
+/// streams and components that Win32 would rewrite before opening.
+pub fn windows_file_path(path: &str) -> bool {
+    crate::ids::has_drive_root(path)
+        && path[3..].split(['/', '\\']).all(|part| {
+            if part.is_empty() || part.ends_with([' ', '.']) || part.contains([':', '\0']) {
+                return false;
+            }
+            let stem = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_uppercase();
+            !matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            ) && !["COM", "LPT"].iter().any(|prefix| {
+                stem.strip_prefix(prefix).is_some_and(|suffix| {
+                    matches!(suffix, "¹" | "²" | "³") || matches!(suffix.as_bytes(), [b'0'..=b'9'])
+                })
+            })
+        })
+}
+
 /// Whether an absolute path is the device or process tree, or lies under
 /// one. Opening such a path can act on the reader itself: `/dev/fd/N` is a
 /// duplicate of its own descriptor N. Letter case is ignored because the
@@ -88,7 +113,7 @@ impl PresentedMedia {
         if self.correlation_key.is_empty() {
             return Err("presented media has no correlation key");
         }
-        if !self.path.starts_with('/')
+        if (!self.path.starts_with('/') && !windows_file_path(&self.path))
             || self.path.starts_with("//")
             || self.path.contains('\0')
             || self.path.len() > PATH_MAX_BYTES
@@ -173,6 +198,28 @@ mod tests {
                 mutation_index: upgrade_mutation(0),
             },
             at: Some(7),
+        }
+    }
+
+    #[test]
+    fn windows_media_requires_an_ordinary_drive_path() {
+        assert!(windows_file_path(r"C:\work\clip.mp4"));
+        assert!(windows_file_path("d:/data/one file.png"));
+        for path in [
+            r"C:clip.png",
+            r"\\server\share\a.png",
+            r"\\?\C:\a.png",
+            r"\\.\pipe\name",
+            r"C:\x.png:stream",
+            r"C:\dir\..\clip.mp4",
+            r"C:\.\clip.mp4",
+            r"C:\NUL.png",
+            r"C:\com1",
+            r"C:\lpt².txt",
+            r"C:\aux .mp4",
+            r"C:\dir.\clip.mp4",
+        ] {
+            assert!(!windows_file_path(path), "{path}");
         }
     }
 

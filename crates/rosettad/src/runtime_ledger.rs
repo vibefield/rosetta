@@ -100,8 +100,7 @@ pub(crate) fn stamp_directory(dir: &Path, runtime: &RuntimeRow) -> Result<(), St
     let temporary = dir.join(format!("{STAMP_FILE}.tmp-{}", std::process::id()));
     std::fs::write(&temporary, payload)
         .map_err(|error| format!("writing runtime stamp {}: {error}", temporary.display()))?;
-    std::fs::File::open(&temporary)
-        .and_then(|file| file.sync_all())
+    crate::publication::sync_file(&temporary)
         .map_err(|error| format!("syncing runtime stamp {}: {error}", temporary.display()))?;
     std::fs::rename(&temporary, &destination).map_err(|error| {
         format!(

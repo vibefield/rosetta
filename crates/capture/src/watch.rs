@@ -18,7 +18,8 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::Duration;
 
-use notify::{RecursiveMode, Watcher};
+use notify::event::{AccessKind, AccessMode};
+use notify::{EventKind, RecursiveMode, Watcher};
 
 use crate::CaptureError;
 
@@ -171,6 +172,16 @@ fn forward(
         Ok(event) => {
             if event.need_rescan() {
                 let _ = sender.send(SourceEvent::Rescan);
+            } else if matches!(
+                event.kind,
+                EventKind::Access(
+                    AccessKind::Open(_) | AccessKind::Read | AccessKind::Close(AccessMode::Read)
+                )
+            ) {
+                // Linux reports IN_OPEN for our own directory walks and tail
+                // reads. Forwarding either schedules the same work again.
+                // Keep write-close hints and give explicit rescans priority.
+                return;
             } else {
                 for path in &event.paths {
                     let _ = sender.send(to_hint(root, path));
@@ -222,6 +233,47 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn scanning_the_root_and_reading_a_transcript_do_not_wake_the_writer() {
+        let root = Path::new("/sources");
+        let wake = SourceWake::default();
+        let (sender, receiver) = channel();
+        for kind in [
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Open(AccessMode::Read),
+            AccessKind::Read,
+            AccessKind::Close(AccessMode::Read),
+        ] {
+            for path in [root.to_owned(), root.join("s.jsonl")] {
+                let event = notify::Event::new(EventKind::Access(kind)).add_path(path);
+                forward(root, &sender, Ok(event), Some(&wake.sender));
+                assert!(!wake.wait(Duration::ZERO));
+                assert!(receiver.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn write_close_and_explicit_rescans_still_wake_the_writer() {
+        let root = Path::new("/sources");
+        let wake = SourceWake::default();
+        let (sender, receiver) = channel();
+        let closed = EventKind::Access(AccessKind::Close(AccessMode::Write));
+        let event = notify::Event::new(closed).add_path(root.join("s.jsonl"));
+        forward(root, &sender, Ok(event), Some(&wake.sender));
+        assert!(wake.wait(Duration::ZERO));
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            SourceEvent::Changed("s.jsonl".into())
+        );
+
+        let opened = EventKind::Access(AccessKind::Open(AccessMode::Any));
+        let event = notify::Event::new(opened).set_flag(notify::event::Flag::Rescan);
+        forward(root, &sender, Ok(event), Some(&wake.sender));
+        assert!(wake.wait(Duration::ZERO));
+        assert_eq!(receiver.try_recv().unwrap(), SourceEvent::Rescan);
+    }
 
     #[test]
     fn shared_wake_coalesces_runtimes_without_losing_their_hints() {

@@ -96,9 +96,10 @@ jobs:
           persist-credentials: false
       # rustup uses rust-toolchain.toml. Keep the scope here to the portable
       # History tests. Other suites require Unix signals and permission modes.
-      - run: 'cargo test --locked -p rosetta-capture --lib tailer:: -- --test-threads=2'
-      - run: 'cargo test --locked -p rosetta-capture --lib windows:: -- --test-threads=2'
-      - run: cargo test --locked -p rosettad --test closed_family --test managed_scratch
+      - run: cargo test --locked -p rosetta-capture --lib --test managed_scratch -- --test-threads=2
+      - run: 'cargo test --locked -p rosettad --bin rosettad -- footprint:: stores::split::space::'
+      - run: cargo test --locked -p rosettad --test closed_family --test managed_scratch --test stores_serve --test stores_split -- --test-threads=2
+      - run: cargo test --locked -p rosettad --test stores_delete --test stores_rebuild --test stores_reload -- --test-threads=2
 
   swift:
     name: Swift client

@@ -936,3 +936,6 @@ mod real_agents;
 
 #[path = "take_in_sqlite/refused.rs"]
 mod refused;
+
+#[path = "take_in_sqlite/stamps.rs"]
+mod stamps;

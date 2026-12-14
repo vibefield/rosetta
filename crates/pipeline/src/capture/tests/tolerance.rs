@@ -512,6 +512,7 @@ fn snapshot_and_document_groups_lost_before_capture_close_skipped() {
 /// that a reader took the byte; only then does it put the next FIFO at the
 /// path and close the old one. A reader's end of file therefore always
 /// follows its `open()`, and its next read finds the new FIFO.
+#[cfg(unix)]
 struct UnstableDocument {
     path: PathBuf,
     stop: Arc<AtomicBool>,
@@ -520,11 +521,13 @@ struct UnstableDocument {
 
 /// A FIFO with its byte in it: the write end that holds it open, and a read
 /// end that never reads, through which the writer sees the pipe's count.
+#[cfg(unix)]
 struct PrimedFifo {
     _write: std::fs::File,
     read: std::fs::File,
 }
 
+#[cfg(unix)]
 impl PrimedFifo {
     /// Make a FIFO at `path`, open both its ends without waiting, and write
     /// its byte.
@@ -575,6 +578,7 @@ impl PrimedFifo {
     }
 }
 
+#[cfg(unix)]
 impl UnstableDocument {
     fn at(path: &Path) -> Self {
         // Each FIFO is primed beside the path, then renamed over it.
@@ -609,6 +613,7 @@ impl UnstableDocument {
     }
 }
 
+#[cfg(unix)]
 impl Drop for UnstableDocument {
     fn drop(&mut self) {
         // The writer never blocks, so it sees the stop flag within one pause
@@ -643,8 +648,10 @@ impl Drop for UnstableDocument {
 
 /// How long one read, or the writer's stop, may take before the test calls
 /// it blocked: far longer than either takes here, however loaded the machine.
+#[cfg(unix)]
 const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+#[cfg(unix)]
 #[test]
 fn unstable_document_never_delivers_an_empty_stable_read() {
     let root = TempDir::new().unwrap();
@@ -686,6 +693,7 @@ fn unstable_document_never_delivers_an_empty_stable_read() {
     drop(document);
 }
 
+#[cfg(unix)]
 #[test]
 fn unstable_document_cleanup_does_not_wait_for_other_writers() {
     let root = TempDir::new().unwrap();
@@ -715,6 +723,7 @@ fn unstable_document_cleanup_does_not_wait_for_other_writers() {
 /// read, under every retry — closes its group skipped like one that is gone,
 /// identically in every configuration: the build publishes with the member's
 /// session held Streaming.
+#[cfg(unix)]
 #[test]
 fn a_document_unstable_under_every_retry_closes_its_group_skipped() {
     for (version, home, root) in basic_chat_homes(&CopilotAdapter) {

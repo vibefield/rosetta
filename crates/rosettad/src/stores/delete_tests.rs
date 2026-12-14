@@ -1,8 +1,26 @@
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_dir;
 use std::sync::Arc;
 
 use rosetta_server::{Hub, HubConfig, StoreControl};
 
 use super::*;
+
+// A directory junction exercises the Windows link boundary without
+// requiring Developer Mode or an elevated symlink privilege.
+#[cfg(windows)]
+fn symlink_dir(target: &std::path::Path, link: std::path::PathBuf) -> std::io::Result<()> {
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null"])
+        .env("TEST_LINK", link)
+        .env("TEST_TARGET", target)
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other("creating test junction"));
+    }
+    Ok(())
+}
 
 /// A data root whose record (at `<home>/record.json`) is `stores` and
 /// `delete`, with a folder under `<db>.stores` for each of `folders`.
@@ -87,8 +105,8 @@ fn the_start_never_follows_a_link_and_leaves_what_is_not_a_store_folder() {
     let root = Root::new(&["alpha"]);
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("keep"), b"keep").unwrap();
-    std::os::unix::fs::symlink(outside.path(), root.stores_root().join("beta")).unwrap();
-    std::os::unix::fs::symlink(
+    symlink_dir(outside.path(), root.stores_root().join("beta")).unwrap();
+    symlink_dir(
         outside.path(),
         root.stores_root().join(".deleting-gamma-17"),
     )
@@ -110,7 +128,7 @@ fn the_door_refuses_a_named_store_the_home_store_an_unknown_name_and_a_link() {
     let root = Root::new(&["alpha", "beta"]);
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("keep"), b"keep").unwrap();
-    std::os::unix::fs::symlink(outside.path(), root.stores_root().join("gamma")).unwrap();
+    symlink_dir(outside.path(), root.stores_root().join("gamma")).unwrap();
     let stores = root.stores(root.record(&["alpha", "beta"], &[]));
 
     assert!(matches!(

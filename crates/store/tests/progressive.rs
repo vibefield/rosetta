@@ -316,6 +316,123 @@ fn live_mutation_after_progressive_gate_creates_one_coalesced_repair() {
 }
 
 #[test]
+fn live_unindexed_appends_skip_search_but_replacements_still_repair() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .apply(&Batch {
+            ops: vec![
+                IngestOp::Runtime(runtime()),
+                IngestOp::SessionMeta(session(StreamState::Indexed)),
+            ],
+            checkpoints: vec![CheckpointUpdate {
+                runtime_id: "rt".into(),
+                stream: "transcript".into(),
+                path: "session.jsonl".into(),
+                session_id: Some("s".into()),
+                expected: None,
+                next: "opaque".into(),
+                updated_at: None,
+            }],
+            source: None,
+        })
+        .unwrap();
+    let cursor_id = queries::cursor_state(store.conn(), "rt", "session.jsonl")
+        .unwrap()
+        .unwrap()
+        .id;
+    let batch = |mode, generation, ops| Batch {
+        ops,
+        source: Some(SourceWrite {
+            cursor_id,
+            session_id: "s".into(),
+            generation,
+            first_sequence: 0,
+            mode,
+        }),
+        ..Batch::default()
+    };
+    let op = |id: &str, kind| {
+        let mut row = message("some text");
+        row.timeline_id = id.into();
+        row.src_cursor = Some(cursor_id);
+        row.kind = kind;
+        message_op(row)
+    };
+    let revision = |store: &Store| {
+        queries::projection_state(store.conn())
+            .unwrap()
+            .search_revision
+    };
+    store
+        .apply(&batch(
+            SourceMode::Activate,
+            1,
+            vec![op("reply", MessageKind::Agent)],
+        ))
+        .unwrap();
+    let state = queries::projection_state(store.conn()).unwrap();
+    store
+        .acknowledge_search(&state.projection_epoch, state.search_revision)
+        .unwrap();
+
+    for ops in [
+        vec![],
+        vec![op("reason", MessageKind::Thinking)],
+        vec![op("reason", MessageKind::Thinking)],
+    ] {
+        store.apply(&batch(SourceMode::Append, 1, ops)).unwrap();
+    }
+    assert_eq!(revision(&store), state.search_revision);
+    assert_eq!(queries::search_document_count(store.conn()).unwrap(), 1);
+    assert!(
+        queries::search_repairs(store.conn(), 0, revision(&store))
+            .unwrap()
+            .is_empty()
+    );
+
+    // The incoming kind alone cannot tell us whether an old hit disappeared.
+    store
+        .apply(&batch(
+            SourceMode::Append,
+            1,
+            vec![op("reply", MessageKind::Thinking)],
+        ))
+        .unwrap();
+    assert_eq!(revision(&store), state.search_revision + 1);
+    assert_eq!(queries::search_document_count(store.conn()).unwrap(), 0);
+    store
+        .apply(&batch(
+            SourceMode::Append,
+            1,
+            vec![
+                op("reply", MessageKind::Agent),
+                op("prompt", MessageKind::User),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(revision(&store), state.search_revision + 2);
+    assert_eq!(queries::search_document_count(store.conn()).unwrap(), 2);
+    store
+        .apply(&batch(
+            SourceMode::Stage,
+            2,
+            vec![op("replacement", MessageKind::Thinking)],
+        ))
+        .unwrap();
+    assert_eq!(revision(&store), state.search_revision + 2);
+    store
+        .apply(&batch(SourceMode::Activate, 2, vec![]))
+        .unwrap();
+    assert_eq!(revision(&store), state.search_revision + 3);
+    assert_eq!(queries::search_document_count(store.conn()).unwrap(), 0);
+    let repairs =
+        queries::search_repairs(store.conn(), state.search_revision, revision(&store)).unwrap();
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0].key, "s");
+    assert_eq!(repairs[0].revision, revision(&store));
+}
+
+#[test]
 fn live_noop_runtime_and_session_metadata_do_not_dirty_search() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("projection.sqlite");

@@ -318,6 +318,56 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactEntry> {
     })
 }
 
+// Keep the two seek keys visible to the planner. Optional predicates such
+// as `?6 IS NULL OR ...` restart a walk at the head of the order index for
+// every page. These four statement shapes share the same numbered bindings.
+fn list_sql(history: bool, after: bool) -> String {
+    let selection = if history {
+        "a.artifact_id=?4"
+    } else {
+        "NOT EXISTS (SELECT 1 FROM html_artifact newer JOIN session ns ON ns.id=newer.session_id
+            WHERE newer.artifact_id=a.artifact_id AND (?5=0 OR ns.stream_state!='pending')
+            AND (newer.sort_at,newer.id)>(a.sort_at,a.id))"
+    };
+    let boundary = if after {
+        "AND (a.sort_at,a.id)<(?6,?7)"
+    } else {
+        ""
+    };
+    format!("SELECT {COLUMNS} {JOINS}
+        WHERE (?1 IS NULL OR instr(lower(a.title || ' ' || a.filename || ' ' || coalesce(s.title,'')),lower(?1))>0)
+        AND (?2 IS NULL OR r.kind=?2) AND (?3 IS NULL OR p.id=?3)
+        AND {selection} AND (?5=0 OR s.stream_state!='pending')
+        {boundary}
+        ORDER BY a.sort_at DESC,a.id DESC LIMIT ?8")
+}
+
+#[test]
+fn library_pages_and_histories_seek_their_ordered_indexes() {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::schema::init(&conn).unwrap();
+    for (history, after, index) in [
+        (false, true, "html_artifact_order"),
+        (true, false, "html_artifact_latest"),
+        (true, true, "html_artifact_latest"),
+    ] {
+        let sql = list_sql(history, after);
+        let steps = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([rusqlite::types::Null; 8], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.starts_with("SEARCH a USING") && step.contains(index)),
+            "{steps:#?}"
+        );
+    }
+}
+
 pub fn list(
     conn: &Connection,
     request: &ArtifactListRequest,
@@ -362,16 +412,8 @@ pub fn list(
         }
     }
     let limit = request.limit.unwrap_or(50).clamp(1, 100);
-    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} {JOINS}
-        WHERE (?1 IS NULL OR instr(lower(a.title || ' ' || a.filename || ' ' || coalesce(s.title,'')),lower(?1))>0)
-        AND (?2 IS NULL OR r.kind=?2) AND (?3 IS NULL OR p.id=?3)
-        AND (?4 IS NULL OR a.artifact_id=?4)
-        AND (?4 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM html_artifact newer JOIN session ns ON ns.id=newer.session_id
-            WHERE newer.artifact_id=a.artifact_id AND (?5=0 OR ns.stream_state!='pending')
-            AND (newer.sort_at,newer.id)>(a.sort_at,a.id)))
-        AND (?5=0 OR s.stream_state!='pending')
-        AND (?6 IS NULL OR (a.sort_at,a.id)<(?6,?7))
-        ORDER BY a.sort_at DESC,a.id DESC LIMIT ?8"))?;
+    let mut stmt =
+        conn.prepare_cached(&list_sql(request.artifact_id.is_some(), cursor.is_some()))?;
     let mut entries = stmt
         .query_map(
             params![

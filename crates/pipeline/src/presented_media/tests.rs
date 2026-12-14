@@ -261,9 +261,12 @@ fn every_file_ends_with_the_status_of_what_was_there() {
     let folder = dir.path().join("folder.mp4");
     std::fs::create_dir(&folder).unwrap();
     let folder = folder.to_str().unwrap().to_owned();
-    let link = dir.path().join("link.mp4");
-    std::os::unix::fs::symlink(&ok, &link).unwrap();
-    let link = link.to_str().unwrap().to_owned();
+    #[cfg(unix)]
+    let link = {
+        let link = dir.path().join("link.mp4");
+        std::os::unix::fs::symlink(&ok, &link).unwrap();
+        link.to_str().unwrap().to_owned()
+    };
     // Neither exists: a claim over the limit is decided before any open.
     let huge_video = dir.path().join("huge.mp4").to_str().unwrap().to_owned();
     let huge_image = dir.path().join("huge.png").to_str().unwrap().to_owned();
@@ -278,6 +281,7 @@ fn every_file_ends_with_the_status_of_what_was_there() {
         (text.as_str(), 64, "video/mp4", Status::Unsupported),
         (mislabeled.as_str(), 64, "image/png", Status::Unsupported),
         (folder.as_str(), 64, "video/mp4", Status::Unsupported),
+        #[cfg(unix)]
         (link.as_str(), 64, "video/mp4", Status::Unsupported),
         (
             huge_video.as_str(),
@@ -358,6 +362,28 @@ fn every_file_ends_with_the_status_of_what_was_there() {
         assert_eq!(document.status, Status::Unsupported, "{path}");
         assert!(document.bytes.is_empty() && projected.is_empty(), "{path}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_drive_path_cannot_reach_media_through_a_junction() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("media");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&target).unwrap();
+    let file = write(&target, "clip.mp4", &mp4(64, 1));
+    assert!(open_regular(&file).is_ok());
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null"])
+        .env("TEST_LINK", &link)
+        .env("TEST_TARGET", &target)
+        .status().unwrap();
+    assert!(status.success());
+    assert!(matches!(
+        open_regular(link.join("clip.mp4").to_str().unwrap()),
+        Err(Status::Unsupported)
+    ));
 }
 
 #[cfg(unix)]

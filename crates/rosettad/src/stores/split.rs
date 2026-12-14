@@ -77,6 +77,7 @@ use rosetta_protocol::{LegacyState, LegacyStore, SplitState, StoreSplit};
 use rosetta_server::StoreSelection;
 use serde_json::json;
 
+use crate::publication::sync_directory;
 use crate::runtime_ledger::{ledger_runtimes_each, open_runtime_ledger};
 use crate::stores::Record;
 use crate::stores::paths::{LegacyPaths, StorePaths, stores_root};
@@ -1133,12 +1134,6 @@ fn write<T>(
         failed.insert(store, error.to_string());
         ledgers.remove(&store);
     }
-}
-
-fn sync_directory(path: &Path) -> Result<(), String> {
-    std::fs::File::open(path)
-        .and_then(|folder| folder.sync_all())
-        .map_err(|error| format!("syncing {}: {error}", path.display()))
 }
 
 #[cfg(test)]

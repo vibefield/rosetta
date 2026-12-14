@@ -195,8 +195,9 @@ fn synced_unless_stopped(path: &Path, stop: &AtomicBool) -> Result<(), SearchErr
     if stop.load(Ordering::SeqCst) {
         return Err(interrupted());
     }
-    let file = File::open(path)
-        .map_err(|error| backend(format!("opening private search generation: {error}")))?;
+    let open = || File::options().read(true).write(cfg!(windows)).open(path);
+    let file =
+        open().map_err(|error| backend(format!("opening private search generation: {error}")))?;
     let (done, synced) = std::sync::mpsc::channel();
     let helper = std::thread::Builder::new()
         .name("rosetta-search-sync".into())
@@ -205,7 +206,7 @@ fn synced_unless_stopped(path: &Path, stop: &AtomicBool) -> Result<(), SearchErr
         });
     if helper.is_err() {
         // No helper: the sync runs here, and a stop waits for it.
-        File::open(path)
+        open()
             .and_then(|file| file.sync_all())
             .map_err(|error| backend(format!("syncing private search generation: {error}")))?;
         return Ok(());

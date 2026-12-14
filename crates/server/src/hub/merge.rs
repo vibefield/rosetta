@@ -97,6 +97,12 @@ impl Merged {
         self.sessions.values().map(|owned| &owned.row)
     }
 
+    pub(super) fn sessions_with_owners(&self) -> impl Iterator<Item = (&str, &SessionRow)> {
+        self.sessions
+            .values()
+            .map(|owned| (owned.owner.as_str(), &owned.row))
+    }
+
     pub(super) fn projects(&self) -> impl Iterator<Item = &ProjectRow> {
         self.projects.values()
     }

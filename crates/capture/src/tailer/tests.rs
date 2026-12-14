@@ -164,6 +164,31 @@ fn same_size_prefix_rewrite_starts_a_new_generation() {
 }
 
 #[test]
+fn windows_cursor_preserves_the_released_wire_key_and_reads_early_vault_snapshots() {
+    let volume = 0x0102_0304_0506_0708u64;
+    let file_id = *b"0123456789abcdef";
+    let native = FileIdentity::Windows { volume, file_id };
+    let mut key = b"\0win32".to_vec();
+    key.extend_from_slice(&volume.to_be_bytes());
+    key.extend_from_slice(&file_id);
+    let mut released = vec![CHECKPOINT_VERSION];
+    FileIdentity::Path(key).encode_into(&mut released);
+    let mut encoded = vec![CHECKPOINT_VERSION];
+    native.encode_into(&mut encoded);
+    assert_eq!(encoded, released);
+
+    let mut pilot = vec![CHECKPOINT_VERSION, 3];
+    pilot.extend_from_slice(&volume.to_be_bytes());
+    pilot.extend_from_slice(&file_id);
+    for bytes in [released, pilot] {
+        let (mut reader, _) =
+            ByteReader::versioned(&bytes, b"", CHECKPOINT_VERSION..=CHECKPOINT_VERSION).unwrap();
+        assert_eq!(FileIdentity::decode_from(&mut reader).unwrap(), native);
+        reader.finish().unwrap();
+    }
+}
+
+#[test]
 fn checkpoint_identity_tags_survive_cross_platform_recovery() {
     let file = NamedTempFile::new().unwrap();
     let mut checkpoint = batch(tailer().read(file.path(), None, false).unwrap()).checkpoint;

@@ -236,6 +236,7 @@ fn sidecar_preserves_legacy_fts_ranking_and_snippets() {
 fn sidecar_indexes_no_tool_lane_under_prompt_and_reply_coverage() {
     let dir = tempfile::TempDir::new().unwrap();
     let (path, mut store) = canonical(&dir);
+    let before = search_revision(&store);
     store
         .apply(&Batch {
             ops: vec![
@@ -267,6 +268,7 @@ fn sidecar_indexes_no_tool_lane_under_prompt_and_reply_coverage() {
             ..Batch::default()
         })
         .unwrap();
+    assert_eq!(search_revision(&store), before);
     let search = Fts5SidecarSearch::new(&path);
     synchronize_fts5_once(&search, &AtomicBool::new(false))
         .unwrap()

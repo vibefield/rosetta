@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { conversationStart, readConversationPage, withinHistoryWindow } from '../../room/src/lib/transcript/history-window.ts';
+import { conversationStart, indexHistoryWindow, readConversationPage } from '../../room/src/lib/transcript/history-window.ts';
 import { documentTurns, sittings, teamChronology } from '../../room/src/lib/transcript/index.ts';
 import { documentPlan } from '../../room/src/components/transcript/document-plan.ts';
 import { activityPlan, activityCuts } from '../../room/src/components/transcript/activity-plan.ts';
@@ -50,9 +50,37 @@ describe('one covered conversation window', () => {
     assert.deepEqual(teamChronology([], shared, { hasEarlier: true, ready: false }).rows, []);
     assert.deepEqual(teamChronology(parent, shared, { hasEarlier: true, ready: true }).rows.map(r => r.timeline_id),
       ['p1', 'p100', 'covered', 'p101']);
-    assert.equal(withinHistoryWindow(null, parent, false), false);
-    assert.equal(withinHistoryWindow(null, [chat(1), action(2)], false), true);
-    assert.equal(withinHistoryWindow(null, [chat(1), action(2)], true), false);
+    assert.equal(indexHistoryWindow(parent).contains(null, false), false);
+    const contiguous = indexHistoryWindow([chat(1), action(2)]);
+    assert.equal(contiguous.contains(null, false), true);
+    assert.equal(contiguous.contains(null, true), false);
+  });
+
+  it('keeps native order across timestamp ties, regressions, undated parents and anchor gaps', () => {
+    const parent = [chat(1), chat(4), { ...chat(5), at: now + 2000 }, { ...chat(6), at: null }, chat(7)];
+    const events = [
+      team('undated', null), team('after', now + 7000), team('middle', now + 4000),
+      team('gap', now + 3000), team('tie', now + 1000), team('early', now),
+    ];
+    const shared = new Map([['worker', events]]);
+    const ids = (rows, hasEarlier) =>
+      teamChronology(rows, shared, { hasEarlier, ready: true }).rows.map(r => r.timeline_id);
+    assert.deepEqual(ids(parent, true), ['p1', 'tie', 'p4', 'p5', 'p6', 'middle', 'p7', 'after']);
+    assert.deepEqual(ids([parent[0], chat(2), chat(3), ...parent.slice(1)], false),
+      ['early', 'p1', 'tie', 'p2', 'p3', 'gap', 'p4', 'p5', 'p6', 'middle', 'p7', 'after', 'undated']);
+  });
+
+  it('tests coverage before delivery deduplication and places events among the retained parents', () => {
+    const delivery = (id, ordinal, at) => {
+      const copy = { ...team(id, now + at), ordinal, session_id: 'parent' };
+      copy.body.event.delivery_id = 'same';
+      return copy;
+    };
+    const parent = [delivery('original', 1, 1000), delivery('copy', 2, 5000), chat(3), chat(4)];
+    const shared = new Map([['worker', [team('event', now + 3500)]]]);
+    const result = teamChronology(parent, shared, { hasEarlier: true, ready: true });
+    assert.deepEqual(result.rows.map(r => r.timeline_id), ['original', 'p3', 'event', 'p4']);
+    assert.equal(result.duplicateRepresentatives.get('copy'), 'original');
   });
 
   it('uses authored time, retains excluded deliveries in their source, and admits them when history reaches them', () => {

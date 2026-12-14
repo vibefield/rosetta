@@ -506,7 +506,7 @@ fn filter_set(filter: FilterFile, clause: &str) -> Result<FilterSet, String> {
     if let Some(index) = filter
         .projects
         .iter()
-        .position(|project| !Path::new(project).is_absolute() || project.contains('\0'))
+        .position(|project| !CwdExclusions::valid_project(project))
     {
         return Err(format!(
             "{clause}.projects[{index}]: a project is an absolute path"

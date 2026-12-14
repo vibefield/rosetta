@@ -575,7 +575,7 @@ impl Ledger {
         }
         for path in self.unsynced_segments.iter().chain(current.iter()) {
             let file =
-                File::open(path).map_err(|error| io_error("opening for sync", path, error))?;
+                open_for_sync(path).map_err(|error| io_error("opening for sync", path, error))?;
             self.write_stats.syncs = self.write_stats.syncs.saturating_add(1);
             let started = Instant::now();
             let synced = file.sync_data();
@@ -869,15 +869,20 @@ fn directory_creation_barrier(dir: &Path) -> Vec<PathBuf> {
     barriers
 }
 
+/// FlushFileBuffers requires a writable handle on Windows. Never create
+/// a missing segment or truncate the evidence while reopening for sync.
+pub(crate) fn open_for_sync(path: &Path) -> std::io::Result<File> {
+    File::options().read(true).write(cfg!(windows)).open(path)
+}
+
 #[cfg(unix)]
-fn sync_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-// Windows persists directory-entry metadata through the file handle barrier;
-// opening a directory with std::fs::File is not portable there.
+// Windows has no equivalent directory barrier via std::fs::File.
 #[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

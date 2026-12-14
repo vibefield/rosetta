@@ -261,7 +261,11 @@ impl AssetStore {
     pub(crate) fn finish_pending(&mut self) -> Result<u64, StoreError> {
         let started = Instant::now();
         for path in &self.pending_sync {
-            File::open(path)?.sync_all()?;
+            File::options()
+                .read(true)
+                .write(cfg!(windows))
+                .open(path)?
+                .sync_all()?;
         }
         if !self.pending_sync.is_empty()
             && let Some(root) = &self.root
@@ -373,7 +377,10 @@ fn magic_matches(media_type: &str, bytes: &[u8]) -> bool {
 }
 
 fn sync_directory(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
     File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

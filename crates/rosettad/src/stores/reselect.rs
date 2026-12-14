@@ -121,7 +121,8 @@ mod tests {
     use super::*;
 
     fn record(stores: serde_json::Value) -> Record {
-        let text = serde_json::json!({ "format": 2, "stores": stores }).to_string();
+        let text =
+            crate::stores::fixture_record(serde_json::json!({ "format": 2, "stores": stores }));
         crate::stores::parse(
             &text,
             Path::new("/r/record.json"),

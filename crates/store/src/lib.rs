@@ -552,13 +552,13 @@ impl Store {
         let asset_stats = self
             .assets
             .materialize_batch(batch, self.mode != StoreMode::Bulk)?;
-        let ram_delta = self.ram_reconciliation.prepare(
+        let mut ram_delta = self.ram_reconciliation.prepare(
             &self.conn,
             batch,
             matches!(self.mode, StoreMode::Bulk | StoreMode::Progressive),
             self.mode != StoreMode::Bulk,
         )?;
-        let projected_batch = self.ram_reconciliation.projected_batch(batch, &ram_delta);
+        let projected_batch = ram_delta.take_projected_batch(batch);
         let canonical_batch = projected_batch.as_ref().unwrap_or(batch);
         let bulk_delta = if self.mode == StoreMode::Bulk {
             apply::BulkReconciliationDelta::from_batch(batch, &self.conn, false)?
@@ -605,7 +605,11 @@ impl Store {
         stats.asset_bytes = asset_stats.bytes;
         stats.asset_write_nanos = asset_stats.nanos;
         if let Some(search_before) = search_before {
-            search_sync::record_batch(&tx, canonical_batch, search_before)?;
+            let sessions = stats
+                .search_sessions
+                .take()
+                .expect("live apply tracks search");
+            search_sync::record_batch(&tx, canonical_batch, search_before, sessions)?;
         }
         // RO-35: one library revision step per transaction that moved a
         // publication or its capture, in every mode. A cold build's library
@@ -626,7 +630,7 @@ impl Store {
             self.bulk_reconciliation.commit(delta);
         }
         self.ram_reconciliation.commit(ram_outcome);
-        self.ram_reconciliation.commit_delta(&ram_delta);
+        self.ram_reconciliation.commit_delta(ram_delta);
         if let Some(source) = &batch.source {
             // Capture has resumed. A newly incomplete generation must pass
             // the ordinary publication gate again.

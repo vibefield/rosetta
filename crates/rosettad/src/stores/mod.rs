@@ -29,6 +29,33 @@ use crate::enroll::{
 };
 pub(crate) use spec::Record;
 
+#[cfg(test)]
+fn fixture_root(root: &str) -> String {
+    if cfg!(windows) && root.starts_with('/') {
+        format!("V:{root}")
+    } else {
+        root.to_owned()
+    }
+}
+
+/// Give only local source roots a drive on Windows. The shared enrollment
+/// fixtures also contain historical project paths and invalid relative roots.
+#[cfg(test)]
+fn fixture_record(mut record: serde_json::Value) -> String {
+    if let Some(stores) = record["stores"].as_array_mut() {
+        for store in stores {
+            if let Some(sources) = store["sources"].as_array_mut() {
+                for source in sources {
+                    if let Some(root) = source["root"].as_str() {
+                        source["root"] = fixture_root(root).into();
+                    }
+                }
+            }
+        }
+    }
+    record.to_string()
+}
+
 /// Read the record at `path`, in either format. A format-1 record is one
 /// store, `_home`, and keeps its [`Enrollment`] in [`Record::format1`].
 pub(crate) fn load(

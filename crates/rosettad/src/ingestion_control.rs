@@ -501,11 +501,7 @@ fn persist(path: &Path, record: &impl Serialize) -> Result<(), String> {
         .and_then(|()| file.as_file().sync_all())
         .map_err(|e| e.to_string())?;
     file.persist(path).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    std::fs::File::open(parent)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    crate::publication::sync_directory(parent)
 }
 
 #[cfg(test)]

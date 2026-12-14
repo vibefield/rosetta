@@ -14,12 +14,14 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
+
+use crate::publication::sync_directory;
 
 const RECOVERY_FORMAT: u64 = 1;
 pub(crate) const RECOVERY_ROOT: &str = "recovery";
@@ -615,12 +617,6 @@ fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
             temp.display()
         )
     })
-}
-
-fn sync_directory(path: &Path) -> Result<(), String> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| format!("syncing directory {}: {error}", path.display()))
 }
 
 #[cfg(test)]

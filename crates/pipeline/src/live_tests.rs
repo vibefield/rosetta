@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use rosetta_adapter_claude_code::ClaudeCodeAdapter;
 use rosetta_bench_corpus::{Agent, CorpusSpec, generate};
 use rosetta_capture::ScriptedEvents;
+use rosetta_capture::input::{InputCandidate, InputEncoding, InputSource};
 use rosetta_store::queries;
 use tempfile::TempDir;
 
@@ -246,6 +247,103 @@ fn set_modified(path: &Path, at: SystemTime) {
 
 fn later(path: &Path) -> SystemTime {
     std::fs::metadata(path).unwrap().modified().unwrap() + Duration::from_secs(90)
+}
+
+#[test]
+fn directory_hints_keep_roster_order_and_only_readmit_nominated_unbound_paths() {
+    let mut files = backfilled().files;
+    let expected: Vec<_> = files
+        .iter()
+        .map(|file| file.relative_path.clone())
+        .collect();
+    let mapping = map_hint(&ClaudeCodeAdapter, &files, "projects");
+    assert_eq!(mapping.nominated, expected);
+    assert!(!mapping.needs_admission);
+
+    let mut unbound = files[0].clone();
+    unbound.input = Some(InputSource {
+        prefix: vec![],
+        segments: vec![],
+    });
+    files[0].input = Some(InputSource::single(vec![InputCandidate {
+        path: "archive/transcript.jsonl".into(),
+        encoding: InputEncoding::Plain,
+    }]));
+    files.push(unbound);
+    let alias = map_hint(&ClaudeCodeAdapter, &files, "archive");
+    assert_eq!(alias.nominated, expected[..1]);
+    assert!(alias.needs_admission);
+    let other = map_hint(&ClaudeCodeAdapter, &files, &expected[1]);
+    assert_eq!(other.nominated, expected[1..2]);
+    assert!(!other.needs_admission);
+}
+
+#[test]
+fn duplicate_hints_count_individually_and_only_coalesce_within_one_drain() {
+    let mut h = backfilled();
+    let target = &h.files[0];
+    let path = h.root.join(&target.relative_path);
+    let mut events = ScriptedEvents::default();
+    for _ in 0..2 {
+        events.push_changed(&target.relative_path);
+        events.push_changed("unclaimed/noise");
+    }
+    events.push_quiet();
+    events.push_changed(&target.relative_path);
+    let mut live = runner(&h, events);
+    let before = h.instrument.get(Metric::LiveHintSources);
+    append_user_line(&path, &target.native_session_id, "first write");
+    live.tick_ready(&mut h.store, &h.instrument).unwrap();
+    assert_eq!(live.report().events, 4);
+    assert_eq!(live.report().hints_ignored, 2);
+    assert_eq!(h.instrument.get(Metric::LiveHintSources), before + 2);
+    assert_eq!(live.report().stream.stats.messages_inserted, 1);
+    append_user_line(&path, &target.native_session_id, "second write");
+    live.tick_ready(&mut h.store, &h.instrument).unwrap();
+    assert_eq!(live.report().stream.stats.messages_inserted, 2);
+}
+
+#[test]
+fn admission_compares_every_previous_plan_at_the_same_path() {
+    let mut h = backfilled();
+    let mut live = runner(&h, ScriptedEvents::default());
+    let unbound = Some(InputSource {
+        prefix: vec![],
+        segments: vec![],
+    });
+    let mut extra = live.files[0].clone();
+    extra.input = unbound.clone();
+    live.files.push(extra);
+    live.files[1].input = unbound;
+    let mut changed = BTreeSet::new();
+    live.admit(&mut h.store, &mut changed, &h.instrument)
+        .unwrap();
+    assert_eq!(changed, paths(&[&h.files[1]]));
+}
+
+#[test]
+fn a_stale_normalizer_still_reserves_its_checkpoint_generation() {
+    let mut h = backfilled();
+    let target = &h.files[0];
+    let before = queries::cursor_state(h.store.conn(), &h.runtime.id, &target.relative_path)
+        .unwrap()
+        .unwrap();
+    let mut checkpoint = PipeCheckpoint::decode(&before.checkpoint).unwrap();
+    checkpoint.normalizer_version -= 1;
+    checkpoint.source_generation = before.highest_generation + 4;
+    h.store
+        .conn()
+        .execute(
+            "UPDATE ingest_cursor SET checkpoint = ?1 WHERE id = ?2",
+            rusqlite::params![checkpoint.encode(), before.id],
+        )
+        .unwrap();
+    let mut live = runner(&h, ScriptedEvents::default());
+    live.catch_up(&mut h.store, &h.instrument).unwrap();
+    let after = queries::cursor_state(h.store.conn(), &h.runtime.id, &target.relative_path)
+        .unwrap()
+        .unwrap();
+    assert!(after.active_generation > checkpoint.source_generation);
 }
 
 #[test]

@@ -12,12 +12,19 @@ pub struct CwdExclusions {
 }
 
 impl CwdExclusions {
+    /// A session may have been recorded on a different host. These paths
+    /// are only compared as strings, never used to open a local data root.
+    pub fn valid_project(path: &str) -> bool {
+        !path.contains('\0')
+            && (path.starts_with('/') || Path::new(path).is_absolute() || ids::has_drive_root(path))
+    }
+
     /// Validate absolute folders and normalize separators, dots and trailing
     /// slashes using the same lexical rules as canonical session cwd.
     pub fn new(paths: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut roots = BTreeSet::new();
         for (index, path) in paths.into_iter().enumerate() {
-            if !Path::new(&path).is_absolute() || path.contains('\0') {
+            if !Self::valid_project(&path) {
                 return Err(format!(
                     "exclude_cwds[{}] ({path:?}) must be an absolute folder path (`~` forms are refused)",
                     index
@@ -177,6 +184,19 @@ mod tests {
         // What a list reads back builds the same policy again.
         let again = CwdExclusions::new(policy.roots().map(str::to_owned)).unwrap();
         assert_eq!(again, policy);
+    }
+
+    #[test]
+    fn historical_projects_can_come_from_either_platform() {
+        let policy = CwdExclusions::new([r"C:\work\client".into(), "/srv/project".into()]).unwrap();
+        assert!(policy.excludes("C:/work/client/sub"));
+        assert!(policy.excludes("/srv/project/sub"));
+        assert!(!policy.excludes("D:/work/client"));
+        assert!(!policy.excludes("C:/work/client-other"));
+        assert!(CwdExclusions::new(["C:relative".into()]).is_err());
+        let drive = CwdExclusions::new([r"C:\".into()]).unwrap();
+        assert_eq!(drive.roots().collect::<Vec<_>>(), ["C:/"]);
+        assert!(drive.excludes(r"C:\..\work"));
     }
 
     #[test]
