@@ -17,6 +17,8 @@ pub mod segment_index;
 pub mod sqlite;
 pub mod tailer;
 pub mod watch;
+#[cfg(windows)]
+pub mod windows;
 
 pub use discovery::{
     FirstRecord, HeadTail, RecordScan, ScannedFile, WalkReport, first_record, head_tail,

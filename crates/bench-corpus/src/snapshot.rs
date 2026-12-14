@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,6 +47,15 @@ impl Job {
 /// Write `plan` into `out` (which must not exist) with `threads` writers and
 /// return `snapshot.json`'s value.
 pub fn materialize(plan: &ShapePlan, out: &Path, threads: usize) -> io::Result<Value> {
+    // The daemon's portable tests use the generator without requesting a
+    // frozen snapshot. Reject such snapshots before creating any files when
+    // their required Unix modes cannot be guaranteed.
+    if !cfg!(unix) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "frozen benchmark snapshots require Unix permissions",
+        ));
+    }
     if out.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -164,7 +172,7 @@ pub fn materialize(plan: &ShapePlan, out: &Path, threads: usize) -> io::Result<V
         .collect();
     let summary = summary(plan, &files, &sums);
     for entry in &files {
-        fs::set_permissions(&entry.abs, fs::Permissions::from_mode(0o444))?;
+        freeze(&entry.abs, 0o444)?;
     }
     write_frozen(&out.join("SHA256SUMS"), sums.as_bytes())?;
     let text = serde_json::to_string_pretty(&summary).map_err(io::Error::other)?;
@@ -172,7 +180,7 @@ pub fn materialize(plan: &ShapePlan, out: &Path, threads: usize) -> io::Result<V
     let mut dirs = directories_below(out)?;
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for dir in dirs {
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))?;
+        freeze(&dir, 0o555)?;
     }
     Ok(summary)
 }
@@ -364,7 +372,18 @@ fn write_frozen(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+    freeze(path, 0o444)
+}
+
+#[cfg(unix)]
+fn freeze(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn freeze(_path: &Path, _mode: u32) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub fn set_mtime(path: &Path, ms: i64) -> io::Result<()> {

@@ -13,7 +13,7 @@
 //! their targets from `enabled_agents` and `runtime_roots` as before.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -430,7 +430,7 @@ fn path_exists(path: &Path) -> Result<bool, String> {
 
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> Result<(), String> {
-    File::open(path)
+    std::fs::File::open(path)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("syncing directory {}: {error}", path.display()))
 }

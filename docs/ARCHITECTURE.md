@@ -4647,8 +4647,19 @@ A named store also charges its own recovery archives to `archive_bytes`.
 The format-1 store never walks unrelated siblings. A missing or replaced store
 parent, or an I/O error during a walk, makes the next sample unknown. Missing
 optional trees on a present store still count zero. Hard links across categories
-within a store count once on Unix. On non-Unix platforms these figures use
-file lengths. A separate inventory must account for scratch and files shared
+within a store count once on Unix and Windows. Unix charges allocated blocks.
+Windows queries FileStandardInfo on each regular file for its allocation and
+link count, deduplicating multiply linked files by volume serial number and
+128-bit FileIdInfo. It excludes directory overhead and reparse points. A file
+system error leaves the sample unknown. Other targets use file lengths.
+
+The tailer also obtains FileIdInfo from the opened Windows transcript handle.
+It reopens the current name to detect replacement during a read. A legacy
+path-only cursor remains decodable and replays once to establish native
+identity. An unavailable or invalid ID fails the read before cursor advance.
+Synthetic segmented input continues to use a representation stamp.
+
+A separate inventory must account for scratch and files shared
 between stores. The legacy split's remnant and copy estimate retain logical
 lengths. An incomplete measurement leaves the remnant size unknown and blocks
 a measured split. The split probes caller-available bytes on the destination

@@ -139,6 +139,35 @@ fn a_closed_format_one_family_requires_intact_ledger_projection_and_members() {
 }
 
 #[test]
+fn completed_split_keeps_the_legacy_ledger_and_all_named_projections_verifiable() {
+    let home = Home::new();
+    let other = home.root("another", &["tool-use"]);
+    home.write_record_text(
+        &json!({"format":1, "enabled_kinds":["claude-code"],
+            "runtimes":[{"kind":"claude-code", "data_root":other}]})
+        .to_string(),
+    );
+    succeeded(&home.serve_once(&[]));
+    home.write_record(json!([{"name":"active","sources":[{"kind":"claude-code"}]}]));
+    succeeded(&home.serve_once(&[]));
+    let record = Some(home.record.as_path());
+    let family = check(&home.db, record);
+    assert_eq!(family["stores"][0]["name"], "_legacy");
+    assert_eq!(family["stores"][0]["sessions"], 2);
+    assert_eq!(family["stores"][1]["name"], "active");
+    assert_eq!(family["stores"][1]["sessions"], 1);
+    let stage = home.path().join("restore");
+    let db = stage.join("rosetta.db");
+    copy_tree(&home.stores_root(), &stage.join("rosetta.db.stores"));
+    let output = run(&db, record, family["digest"].as_str());
+    let rebound: Value = serde_json::from_str(&succeeded(&output)).unwrap();
+    assert_eq!(family["contentDigest"], rebound["contentDigest"]);
+    assert_eq!(check(&db, record), rebound);
+    fs::remove_file(stage.join("rosetta.db.stores/.legacy/rosetta.db")).unwrap();
+    refused(run(&db, record, None), "missing History projection");
+}
+
+#[test]
 fn refuses_live_writer_and_does_not_claim_an_unrelated_sibling() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

@@ -99,6 +99,7 @@ impl TailConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileIdentity {
     Unix { device: u64, inode: u64 },
+    Windows { volume: u64, file_id: [u8; 16] },
     Path(Vec<u8>),
 }
 
@@ -115,6 +116,11 @@ impl FileIdentity {
                 out.extend_from_slice(&(key.len() as u64).to_be_bytes());
                 out.extend_from_slice(key);
             }
+            Self::Windows { volume, file_id } => {
+                out.push(3);
+                out.extend_from_slice(&volume.to_be_bytes());
+                out.extend_from_slice(file_id);
+            }
         }
     }
 
@@ -127,6 +133,12 @@ impl FileIdentity {
             2 => {
                 let len = reader.len_u64()?;
                 Ok(Self::Path(reader.take(len)?.to_vec()))
+            }
+            3 => {
+                let volume = reader.u64()?;
+                let mut file_id = [0; 16];
+                file_id.copy_from_slice(reader.take(16)?);
+                Ok(Self::Windows { volume, file_id })
             }
             tag => Err(CaptureError::InvalidCheckpoint(format!(
                 "unknown file identity tag {tag}"
@@ -145,8 +157,47 @@ pub fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> FileIdentity
 }
 
 #[cfg(not(unix))]
+#[cfg_attr(windows, deprecated(note = "use handle_identity for native file IDs"))]
 pub fn file_identity(path: &Path, _metadata: &std::fs::Metadata) -> FileIdentity {
     FileIdentity::Path(path.to_string_lossy().into_owned().into_bytes())
+}
+
+/// Identity for the opened file. Never silently resume by pathname if a
+/// Windows volume cannot return a stable ID.
+#[cfg(windows)]
+pub fn handle_identity(
+    file: &File,
+    path: &Path,
+    _metadata: &std::fs::Metadata,
+) -> Result<FileIdentity, CaptureError> {
+    let (volume, file_id) = crate::windows::file_id(file)
+        .map_err(|e| io_error("reading file identity for", path, e))?;
+    Ok(FileIdentity::Windows { volume, file_id })
+}
+
+#[cfg(not(windows))]
+pub fn handle_identity(
+    _file: &File,
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<FileIdentity, CaptureError> {
+    Ok(file_identity(path, metadata))
+}
+
+#[cfg(windows)]
+fn current_file(path: &Path) -> std::io::Result<(FileIdentity, u64)> {
+    let file = File::open(path)?;
+    let (volume, file_id) = crate::windows::file_id(&file)?;
+    Ok((
+        FileIdentity::Windows { volume, file_id },
+        file.metadata()?.len(),
+    ))
+}
+
+#[cfg(not(windows))]
+fn current_file(path: &Path) -> std::io::Result<(FileIdentity, u64)> {
+    let metadata = std::fs::metadata(path)?;
+    Ok((file_identity(path, &metadata), metadata.len()))
 }
 
 /// How this read relates to the previous checkpoint. Anything but `Continued`
@@ -453,7 +504,7 @@ impl Tailer {
         let metadata = file
             .metadata()
             .map_err(|e| io_error("reading metadata for", path, e))?;
-        let identity = file_identity(path, &metadata);
+        let identity = handle_identity(&file, path, &metadata)?;
         self.read_handle(
             &mut file,
             path,
@@ -579,15 +630,14 @@ impl Tailer {
             return Ok(TailRead::Retry);
         }
         if !pinned {
-            let path_metadata = match std::fs::metadata(path) {
+            let (named_identity, named_len) = match current_file(path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(TailRead::Retry);
                 }
                 Err(error) => return Err(io_error("rechecking path for", path, error)),
             };
-            if file_identity(path, &path_metadata) != identity || path_metadata.len() < snapshot_len
-            {
+            if named_identity != identity || named_len < snapshot_len {
                 return Ok(TailRead::Retry);
             }
         }
@@ -639,7 +689,7 @@ impl Tailer {
         let metadata = file
             .metadata()
             .map_err(|error| io_error("reading metadata for", path, error))?;
-        if file_identity(path, &metadata) != previous.identity {
+        if handle_identity(&file, path, &metadata)? != previous.identity {
             return Ok(CommittedVerification::IdentityChanged);
         }
         if metadata.len() < previous.committed_offset {

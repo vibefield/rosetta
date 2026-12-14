@@ -86,6 +86,20 @@ jobs:
       - uses: ./.github/actions/rust
       - run: cargo test --workspace --all-features --locked
 
+  windows-history:
+    name: History storage on Windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup uses rust-toolchain.toml. Keep the scope here to the portable
+      # History tests. Other suites require Unix signals and permission modes.
+      - run: 'cargo test --locked -p rosetta-capture --lib tailer:: -- --test-threads=2'
+      - run: 'cargo test --locked -p rosetta-capture --lib windows:: -- --test-threads=2'
+      - run: cargo test --locked -p rosettad --test closed_family --test managed_scratch
+
   swift:
     name: Swift client
     # The Swift client's rows read the protocol crate's wire golden from the checkout (clients/swift/README.md).

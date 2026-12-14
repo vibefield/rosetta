@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::tailer::{FileIdentity, file_identity};
+use crate::tailer::{FileIdentity, handle_identity};
 use crate::{CaptureError, io_error};
 
 const BUFFER_BYTES: usize = 128 * 1024;
@@ -180,12 +180,13 @@ impl InputSource {
             && segment.start == 0
             && segment.end.is_none()
         {
-            let identity = file_identity(
+            let identity = handle_identity(
+                file,
                 path,
                 &file
                     .metadata()
                     .map_err(|e| io_error("reading input metadata", path, e))?,
-            );
+            )?;
             let expected = segment.header_hash;
             let (_, _, path, mut file) = opened.pop().expect("one input");
             if let Some(expected) = expected {
@@ -422,7 +423,7 @@ fn hash_metadata(
     hash.update(
         format!(
             "{:?}:{}:{:?}",
-            file_identity(path, &metadata),
+            handle_identity(file, path, &metadata)?,
             metadata.len(),
             metadata.modified().ok()
         )

@@ -164,6 +164,49 @@ fn same_size_prefix_rewrite_starts_a_new_generation() {
 }
 
 #[test]
+fn checkpoint_identity_tags_survive_cross_platform_recovery() {
+    let file = NamedTempFile::new().unwrap();
+    let mut checkpoint = batch(tailer().read(file.path(), None, false).unwrap()).checkpoint;
+    for identity in [
+        FileIdentity::Path(b"legacy".to_vec()),
+        FileIdentity::Unix {
+            device: 1,
+            inode: 2,
+        },
+        FileIdentity::Windows {
+            volume: u64::MAX,
+            file_id: *b"0123456789abcdef",
+        },
+    ] {
+        checkpoint.identity = identity;
+        assert_eq!(
+            TailCheckpoint::decode_hex(&checkpoint.encode_hex()).unwrap(),
+            checkpoint
+        );
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn path_only_checkpoint_replays_once_to_acquire_a_native_id() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"row\n").unwrap();
+    let path = file.path();
+    let mut old = batch(tailer().read(path, None, false).unwrap()).checkpoint;
+    old.identity = FileIdentity::Path(path.to_string_lossy().into_owned().into_bytes());
+    let replay = batch(tailer().read(path, Some(&old), false).unwrap());
+    assert_eq!(replay.transition, Transition::IdentityChanged);
+    assert_eq!(payloads(&replay.items), vec![b"row".to_vec()]);
+    let next = batch(
+        tailer()
+            .read(path, Some(&replay.checkpoint), false)
+            .unwrap(),
+    );
+    assert_eq!(next.transition, Transition::Continued);
+    assert!(next.items.is_empty());
+}
+
+#[test]
 fn atomic_identity_replacement_starts_a_new_generation() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("stream.jsonl");

@@ -233,9 +233,14 @@ impl Drop for FootprintMeter {
     }
 }
 
+#[cfg(windows)]
+type FileId = rosetta_capture::windows::FileId;
+#[cfg(not(windows))]
+type FileId = (u64, u64);
+
 /// Bytes allocated under every path, each a file or a tree, links never
 /// followed and every inode counted once.
-fn allocated(paths: &[PathBuf], seen: &mut HashSet<(u64, u64)>) -> std::io::Result<u64> {
+fn allocated(paths: &[PathBuf], seen: &mut HashSet<FileId>) -> std::io::Result<u64> {
     let mut total = 0_u64;
     for path in paths {
         let meta = match std::fs::symlink_metadata(path) {
@@ -243,7 +248,12 @@ fn allocated(paths: &[PathBuf], seen: &mut HashSet<(u64, u64)>) -> std::io::Resu
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        total = total.saturating_add(counted(&meta, seen));
+        total = total.saturating_add(counted(
+            &meta,
+            seen,
+            #[cfg(windows)]
+            path,
+        )?);
         if !descend(&meta) {
             continue;
         }
@@ -261,7 +271,12 @@ fn allocated(paths: &[PathBuf], seen: &mut HashSet<(u64, u64)>) -> std::io::Resu
                 if descend(&meta) {
                     pending.push(entry.path());
                 }
-                total = total.saturating_add(counted(&meta, seen));
+                total = total.saturating_add(counted(
+                    &meta,
+                    seen,
+                    #[cfg(windows)]
+                    &entry.path(),
+                )?);
             }
         }
     }
@@ -280,17 +295,39 @@ fn descend(meta: &Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn counted(meta: &Metadata, seen: &mut HashSet<(u64, u64)>) -> u64 {
+fn counted(meta: &Metadata, seen: &mut HashSet<FileId>) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
     if meta.nlink() > 1 && !meta.is_dir() && !seen.insert((meta.dev(), meta.ino())) {
-        return 0;
+        return Ok(0);
     }
-    meta.blocks().saturating_mul(512)
+    Ok(meta.blocks().saturating_mul(512))
 }
 
-#[cfg(not(unix))]
-fn counted(meta: &Metadata, _seen: &mut HashSet<(u64, u64)>) -> u64 {
-    meta.len()
+#[cfg(windows)]
+fn counted(
+    meta: &Metadata,
+    seen: &mut HashSet<FileId>,
+    path: &std::path::Path,
+) -> std::io::Result<u64> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(0);
+    }
+    let (size, id) = match rosetta_capture::windows::allocation(path) {
+        Ok(info) => info,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if id.is_some_and(|key| !seen.insert(key)) {
+        return Ok(0);
+    }
+    Ok(size)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn counted(meta: &Metadata, _seen: &mut HashSet<FileId>) -> std::io::Result<u64> {
+    Ok(meta.len())
 }
 
 #[cfg(test)]
@@ -380,9 +417,9 @@ mod tests {
         assert!(other.measure().is_some());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn the_same_inode_in_different_parts_is_charged_once() {
+    fn the_same_file_in_different_parts_is_charged_once() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("store.db");
         let ledger = tmp.path().join("store.ledger");
