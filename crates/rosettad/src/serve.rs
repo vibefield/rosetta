@@ -35,6 +35,34 @@ use crate::ingestion_control::ColdControl;
 use crate::stores::engine;
 use rosetta_capture::{NotifyEvents, SourceWake};
 
+/// A Windows supervisor cannot deliver Unix SIGINT. It opts into a private
+/// pipe and closes its write end on shutdown (also closed on parent exit).
+/// Only serve owns that pipe. Interactive invocations retain Ctrl+C.
+async fn stop_requested() -> std::io::Result<()> {
+    #[cfg(windows)]
+    if std::env::var_os("ROSETTAD_STOP_ON_STDIN_EOF").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // A blocking task in the runtime would keep it alive after Ctrl+C.
+        if let Err(error) = std::thread::Builder::new()
+            .name("rosetta-host".into())
+            .spawn(move || {
+                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                let _ = tx.send(());
+            })
+        {
+            // An unmonitored child could outlive its owner. Drain immediately.
+            eprintln!("cannot monitor supervisor pipe: {error}");
+            return Ok(());
+        }
+        tokio::select! {
+            _ = rx => return Ok(()),
+            signal = tokio::signal::ctrl_c() => return signal,
+        }
+    }
+    tokio::signal::ctrl_c().await
+}
+
 #[cfg(test)]
 mod command_stage_tests;
 pub(crate) mod commands;
@@ -396,7 +424,7 @@ impl engine::Transport for ServeTransport<'_> {
             let stop = parts.stop.clone();
             let cancel = parts.cancel.clone();
             tokio_runtime.spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
+                if stop_requested().await.is_ok() {
                     stop.store(true, Ordering::SeqCst);
                     if let Some(cancel) = &cancel {
                         cancel.store(true, Ordering::SeqCst);
@@ -1681,8 +1709,7 @@ fn publish_fresh_ram_projection(
             .map_err(|error| format!("opening staged durable projection: {error}"))?;
         make_single_file(&finished, "staged durable projection")?;
         drop(finished);
-        std::fs::File::open(&*temp)
-            .and_then(|file| file.sync_all())
+        crate::publication::sync_file(&temp)
             .map_err(|error| format!("syncing staged durable projection: {error}"))?;
 
         // Past the first rename the publication must finish as a unit. Until

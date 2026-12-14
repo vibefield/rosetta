@@ -158,7 +158,13 @@ fn a_record_of_stores_never_waits_for_consent() {
         !phases.iter().any(|phase| phase == "awaiting_consent"),
         "{phases:?}"
     );
-    let discoveries = daemon.get("/api/discoveries");
+    // The daemon starts the store engines before publishing the roll call.
+    // A store can already be live while the census is still running.
+    let discoveries = daemon.wait_for("/api/discoveries", "the roll call", |body| {
+        body["discoveries"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    });
     let claude = discoveries["discoveries"]
         .as_array()
         .unwrap()
@@ -223,7 +229,7 @@ fn a_source_with_an_include_leaves_its_runtime_disabled_across_restarts() {
     }
 }
 
-/// One SIGINT stops every engine and the process exits 0; while it ran, a
+/// One stop request drains every engine and the process exits 0. While it ran, a
 /// second daemon over the same data root was refused (the home lock), and
 /// once it is gone a second daemon starts.
 #[test]
@@ -234,8 +240,10 @@ fn one_interrupt_stops_every_engine_and_the_home_lock_holds_while_it_runs() {
         { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
         { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
     ]));
-    let daemon = home.spawn(&[]);
+    let dir = home.path().join("announcements");
+    let daemon = home.spawn(&["--announce", "--announce-dir", dir.to_str().unwrap()]);
     daemon.wait_for("/api/stores", "both stores live", every_store_live);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     let second = home.serve_once(&[]);
     assert!(!second.status.success(), "a second daemon must be refused");
     let refusal = String::from_utf8_lossy(&second.stderr);
@@ -243,6 +251,7 @@ fn one_interrupt_stops_every_engine_and_the_home_lock_holds_while_it_runs() {
 
     let status = daemon.interrupt();
     assert!(status.success(), "{status:?}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     succeeded(&home.serve_once(&[]));
 }
 
@@ -311,6 +320,7 @@ fn ledger_with_a_record_of_stores_is_refused_before_anything_is_made() {
     assert!(!home.db.exists());
 }
 
+#[cfg(unix)]
 fn superuser() -> bool {
     std::process::Command::new("id")
         .arg("-u")
@@ -318,6 +328,7 @@ fn superuser() -> bool {
         .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "0")
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -326,6 +337,7 @@ fn set_mode(path: &Path, mode: u32) {
 /// A store whose source selects one session of two reads only that one: the
 /// other's file is never opened (it is unreadable for the run). A pass under
 /// a selection says once per runtime what it could not do.
+#[cfg(unix)]
 #[test]
 fn a_store_that_selects_one_session_of_two_reads_only_that_one() {
     if superuser() {
@@ -504,7 +516,7 @@ fn a_daemon_of_one_store_lists_its_store_with_the_sources_it_reads() {
     assert!(
         enrolled["root"]
             .as_str()
-            .is_some_and(|spelled| spelled.ends_with("roots/other")),
+            .is_some_and(|spelled| Path::new(spelled).ends_with("roots/other")),
         "{stores}"
     );
     assert_eq!(enrolled["state"], "active", "{stores}");

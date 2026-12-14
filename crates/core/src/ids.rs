@@ -36,14 +36,28 @@ pub fn project_id(normalized_root: &str, worktree_group: Option<&str>) -> String
     derive("rosetta/project/root", &[identity])
 }
 
+/// A fully qualified drive path in a transcript, independent of the reader's OS.
+pub fn has_drive_root(path: &str) -> bool {
+    matches!(
+        path.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+    )
+}
+
 /// Lexically normalize an agent-reported workspace path without requiring it
 /// to still exist. Both meta and stream phases use this exact transform so a
 /// cwd transition cannot mint a second spelling of the same project.
 pub fn normalize_root(path: &str) -> String {
     let portable = path.replace('\\', "/");
-    let absolute = portable.starts_with('/');
+    // A drive root bounds ".." just like "/" and must round-trip as "C:/".
+    let (drive, rest) = if has_drive_root(&portable) {
+        portable.split_at(2)
+    } else {
+        ("", portable.as_str())
+    };
+    let absolute = rest.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
-    for part in portable.split('/') {
+    for part in rest.split('/') {
         match part {
             "" | "." => {}
             ".." if parts.last().is_some_and(|last| *last != "..") => {
@@ -56,7 +70,7 @@ pub fn normalize_root(path: &str) -> String {
     }
     let joined = parts.join("/");
     if absolute {
-        format!("/{joined}")
+        format!("{drive}/{joined}")
     } else {
         joined
     }
@@ -64,7 +78,7 @@ pub fn normalize_root(path: &str) -> String {
 
 pub fn project_name(normalized_root: &str) -> String {
     normalized_root
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .find(|segment| !segment.is_empty())
         .unwrap_or(normalized_root)
         .to_string()
@@ -115,6 +129,9 @@ mod tests {
     fn roots_normalize_without_filesystem_access() {
         assert_eq!(normalize_root("/w/./project/../rosetta/"), "/w/rosetta");
         assert_eq!(normalize_root(r"C:\\w\\rosetta"), "C:/w/rosetta");
+        assert_eq!(normalize_root(r"C:\w\..\..\client"), "C:/client");
+        assert_eq!(normalize_root("C:/w/.."), "C:/");
+        assert_eq!(normalize_root("C:relative"), "C:relative");
     }
 
     #[test]

@@ -75,6 +75,18 @@ const live = client.subscribeSession(sessions[0].id, {
 });
 ```
 
+### Windows hosts
+
+Build with the MSVC toolchain on NTFS. A supervisor launching `rosettad serve`
+can set `ROSETTAD_STOP_ON_STDIN_EOF=1` and give the child a private stdin pipe.
+Closing the writer requests the same graceful shutdown as Ctrl+C. Wait for
+the process to exit before opening its stores again. Interactive use requires
+no environment variable.
+
+File flushes use writable handles on Windows. Unix also syncs the parent
+directory after publication. Windows lacks that directory barrier here, so
+test recovery after power loss separately from orderly stop and restart.
+
 ## Many agents, one vocabulary
 
 <p align="center">

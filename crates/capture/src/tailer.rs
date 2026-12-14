@@ -146,7 +146,59 @@ pub fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> FileIdentity
 
 #[cfg(not(unix))]
 pub fn file_identity(path: &Path, _metadata: &std::fs::Metadata) -> FileIdentity {
+    #[cfg(windows)]
+    if let Ok(file) = File::open(path)
+        && let Some(id) = windows_identity(&file)
+    {
+        return id;
+    }
     FileIdentity::Path(path.to_string_lossy().into_owned().into_bytes())
+}
+
+/// Use the file we actually opened, even if another file has since taken
+/// its name. Only the stability check should resolve the path again.
+pub(crate) fn handle_identity(
+    path: &Path,
+    _file: &File,
+    metadata: &std::fs::Metadata,
+) -> FileIdentity {
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        windows_identity(_file)
+            .unwrap_or_else(|| FileIdentity::Path(path.to_string_lossy().into_owned().into_bytes()))
+    }
+    #[cfg(not(windows))]
+    file_identity(path, metadata)
+}
+
+#[cfg(windows)]
+fn windows_identity(file: &File) -> Option<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: file owns the handle for the duration of the call. FileIdInfo
+    // writes exactly one FILE_ID_INFO into the supplied buffer on success.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // Keep the existing opaque key encoding. NUL separates a volume/file
+    // key from both pre-existing path checkpoints and input digest strings.
+    let mut key = b"\0win32".to_vec();
+    key.extend_from_slice(&info.VolumeSerialNumber.to_be_bytes());
+    key.extend_from_slice(&info.FileId.Identifier);
+    Some(FileIdentity::Path(key))
 }
 
 /// How this read relates to the previous checkpoint. Anything but `Continued`
@@ -453,7 +505,7 @@ impl Tailer {
         let metadata = file
             .metadata()
             .map_err(|e| io_error("reading metadata for", path, e))?;
-        let identity = file_identity(path, &metadata);
+        let identity = handle_identity(path, &file, &metadata);
         self.read_handle(
             &mut file,
             path,
@@ -639,7 +691,7 @@ impl Tailer {
         let metadata = file
             .metadata()
             .map_err(|error| io_error("reading metadata for", path, error))?;
-        if file_identity(path, &metadata) != previous.identity {
+        if handle_identity(path, &file, &metadata) != previous.identity {
             return Ok(CommittedVerification::IdentityChanged);
         }
         if metadata.len() < previous.committed_offset {

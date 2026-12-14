@@ -769,7 +769,7 @@ fn run_transport(
     let stopping = Arc::new(AtomicBool::new(false));
     let stop_signal = stopping.clone();
     runtime.spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
+        if super::stop_requested().await.is_ok() {
             // Said first: a store that lists its flags after this copy reads
             // it and stops itself.
             stop_signal.store(true, Ordering::SeqCst);

@@ -39,7 +39,7 @@ pub struct PresentedFile<'a> {
 /// is its native index, so a skipped file never shifts a later file's slot.
 /// A file is skipped when its type is not a presented type, its size is
 /// zero, its path is HTML (the publication seam owns those), is a network
-/// path, holds a backslash, does not resolve lexically to an absolute path,
+/// path, holds a backslash in a POSIX name, does not resolve to an absolute path,
 /// or repeats; and when the finished fact does not validate (a device or
 /// process path, an over-long one), so nothing emitted here can fail a store
 /// batch.
@@ -102,35 +102,8 @@ fn fact(
 ) -> Option<PresentedMedia> {
     let media_type = media::presented_media_type(file.media_type)?;
     let kind = media::presented_kind(media_type)?;
-    if file.len == 0
-        || file.path.contains(['\0', '\\'])
-        || file.path.starts_with("//")
-        || rosetta_core::html_artifacts::is_html_path(file.path)
-    {
-        return None;
-    }
-    let Ok(ResourceRef::File {
-        path,
-        resolved: true,
-    }) = tool::lexical_resource(file.path, file.cwd, false)
-    else {
-        return None;
-    };
-    if !path.starts_with('/') || rosetta_core::html_artifacts::is_html_path(&path) {
-        return None;
-    }
-    // Resolution may only join a relative path to its `cwd`. It never
-    // collapses a component of either: see `push`.
-    let as_written = if file.path.starts_with('/') {
-        path == file.path
-    } else {
-        file.cwd.is_some_and(|cwd| {
-            path.strip_prefix(cwd)
-                .and_then(|rest| rest.strip_prefix('/'))
-                == Some(file.path)
-        })
-    };
-    if !as_written {
+    let path = recorded_path(file)?;
+    if file.len == 0 || rosetta_core::html_artifacts::is_html_path(&path) {
         return None;
     }
     let mut attachment = AttachmentRef::new(
@@ -143,7 +116,10 @@ fn fact(
             },
         },
     );
-    attachment.name = path.rsplit('/').next().and_then(media::bounded_name);
+    attachment.name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .and_then(media::bounded_name);
     attachment.media_type = Some(media_type.to_owned());
     attachment.byte_len = Some(file.len);
     let evidence = ctx.evidence(upgrade_mutation(u32::try_from(ordinal).ok()?));
@@ -160,6 +136,39 @@ fn fact(
     };
     fact.validate().ok()?;
     Some(fact)
+}
+
+fn recorded_path(file: &PresentedFile<'_>) -> Option<String> {
+    use rosetta_core::{ids::has_drive_root, presented_media::windows_file_path};
+    if has_drive_root(file.path) {
+        return windows_file_path(file.path).then(|| file.path.to_owned());
+    }
+    if !file.path.starts_with(['/', '\\'])
+        && let Some(cwd) = file.cwd.filter(|cwd| has_drive_root(cwd))
+    {
+        let joined = format!("{cwd}/{}", file.path);
+        return windows_file_path(&joined).then_some(joined);
+    }
+    if file.path.contains(['\0', '\\']) || file.path.starts_with("//") {
+        return None;
+    }
+    let ResourceRef::File {
+        path,
+        resolved: true,
+    } = tool::lexical_resource(file.path, file.cwd, false).ok()?
+    else {
+        return None;
+    };
+    let as_written = if file.path.starts_with('/') {
+        path == file.path
+    } else {
+        file.cwd.is_some_and(|cwd| {
+            path.strip_prefix(cwd)
+                .and_then(|rest| rest.strip_prefix('/'))
+                == Some(file.path)
+        })
+    };
+    (as_written && path.starts_with('/')).then_some(path)
 }
 
 #[cfg(test)]
@@ -321,7 +330,7 @@ mod tests {
             file("relative/b.png", "image/png"),      // 8 relative, no cwd
             file("//server/share/c.png", "image/png"), // 9 network path
             file("\\\\server\\share\\c.png", "image/png"), // 10 network path
-            file("C:/Users/me/d.png", "image/png"),   // 11 not rooted at /
+            file("C:/Users/me/d.png", "image/png"),   // 11 kept: local drive
             file("/work/nul\0.png", "image/png"),     // 12 NUL
             file(&long_name, "image/png"),            // 13 over-long name
             file(&long_path, "image/png"),            // 14 over-long path
@@ -354,7 +363,7 @@ mod tests {
         let (_, attachments) = update(&ops);
         assert_eq!(
             attachments.iter().map(|a| a.id.clone()).collect::<Vec<_>>(),
-            [format!("{scope}:sent-0"), format!("{scope}:sent-20")]
+            [0, 11, 20].map(|ordinal| format!("{scope}:sent-{ordinal}"))
         );
         assert_eq!(
             facts
@@ -363,6 +372,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ("/work/a.png", upgrade_mutation(0)),
+                ("C:/Users/me/d.png", upgrade_mutation(11)),
                 ("/work/sub/g.mov", upgrade_mutation(20)),
             ]
         );
@@ -385,7 +395,7 @@ mod tests {
             file("/work/link/../b.png", "image/png"),   // 2 `..` after a directory
             file("/\\server/share/x.png", "image/png"), // 3 `/\server`
             file("\\work\\c.png", "image/png"),         // 4 backslash-rooted
-            file("C:\\Users\\me\\d.png", "image/png"),  // 5 a drive path
+            file("C:relative.png", "image/png"),        // 5 drive-relative
             file("/work/./e.png", "image/png"),         // 6 a `.` component
             file("/work//f.png", "image/png"),          // 7 an empty component
             file("/work/g.png/", "image/png"),          // 8 a trailing slash
@@ -449,6 +459,26 @@ mod tests {
             );
         }
         assert_eq!(attachments[1].name.as_deref(), Some("l.png"));
+    }
+
+    #[test]
+    fn windows_media_keeps_the_recorded_spelling() {
+        let absolute = file(r"C:\Work\A.png", "image/png");
+        let relative = PresentedFile {
+            cwd: Some(r"D:\Work"),
+            ..file(r"out\b.png", "image/png")
+        };
+        let facts = push(
+            &ctx(),
+            "tool",
+            "result",
+            &[absolute, relative],
+            Some(7),
+            &mut Vec::new(),
+        );
+        assert_eq!(facts[0].path, r"C:\Work\A.png");
+        assert_eq!(facts[0].attachment.name.as_deref(), Some("A.png"));
+        assert_eq!(facts[1].path, r"D:\Work/out\b.png");
     }
 
     /// Opening `/dev/fd/N` duplicates the reader's own descriptor; a device

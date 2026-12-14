@@ -817,9 +817,7 @@ impl ColdLedgerStage {
             )
         })?;
         for path in &self.publication_barriers {
-            std::fs::File::open(path)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|error| format!("syncing ledger directory {}: {error}", path.display()))?;
+            crate::publication::sync_directory(path)?;
         }
         Ok(())
     }
@@ -2385,8 +2383,7 @@ fn publish_private_projection(
             std::fs::set_permissions(&*temp, permissions)
                 .map_err(|error| format!("preserving projection permissions: {error}"))?;
         }
-        std::fs::File::open(&*temp)
-            .and_then(|file| file.sync_all())
+        crate::publication::sync_file(&temp)
             .map_err(|error| format!("syncing private projection: {error}"))?;
         before_install()?;
         install_rebuilt_projection(db, temp.as_ref())?;
@@ -2454,9 +2451,7 @@ fn install_rebuilt_projection(db: &std::path::Path, temp: &std::path::Path) -> R
             temp.display()
         )
     })?;
-    std::fs::File::open(projection_parent(db))
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| format!("syncing {}: {error}", projection_parent(db).display()))?;
+    crate::publication::sync_directory(projection_parent(db))?;
     Ok(())
 }
 

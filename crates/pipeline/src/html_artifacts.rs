@@ -120,12 +120,54 @@ fn is_device_path(path: &str) -> bool {
     root.eq_ignore_ascii_case("dev") || root.eq_ignore_ascii_case("proc")
 }
 
+// A transcript is untrusted. Check the spelling before any filesystem
+// lookup, then reject mapped drives and reparse points along the path.
+#[cfg(windows)]
+fn check_local_file(path: &str) -> Result<(), Status> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
+    use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
+    if !rosetta_core::presented_media::windows_file_path(path) {
+        return Err(Status::Unsupported);
+    }
+    let drive = [u16::from(path.as_bytes()[0]), b':' as u16, b'\\' as u16, 0];
+    // SAFETY: drive is a live, NUL-terminated UTF-16 root with a trailing slash.
+    if !matches!(
+        unsafe { GetDriveTypeW(drive.as_ptr()) },
+        DRIVE_FIXED | DRIVE_REMOVABLE
+    ) {
+        return Err(Status::Unsupported);
+    }
+    let mut current = std::path::PathBuf::new();
+    for component in Path::new(path).components() {
+        current.push(component);
+        if !matches!(component, std::path::Component::Normal(_)) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&current).map_err(open_status)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Status::Unsupported);
+        }
+    }
+    Ok(())
+}
+
+fn open_status(error: std::io::Error) -> Status {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Status::Missing
+    } else {
+        Status::Unsupported
+    }
+}
+
 /// Open the file a transcript names, for one bounded observation. `Err` is
 /// the status the observation ends with: `Missing` when nothing is there,
 /// `Unsupported` for a path that is not absolute (or is a network path), a
 /// device or process path, any other open error, and anything that is not a
 /// regular file.
 pub(crate) fn open_regular(path: &str) -> Result<File, Status> {
+    #[cfg(windows)]
+    check_local_file(path)?;
     if !Path::new(path).is_absolute() || path.starts_with("//") {
         return Err(Status::Unsupported);
     }
@@ -140,6 +182,7 @@ pub(crate) fn open_regular(path: &str) -> Result<File, Status> {
     // symlinked directory: `O_NOFOLLOW` guards the last component alone, so
     // the directory is resolved first. A directory that does not resolve is
     // left to the open below, which reports what is wrong with it.
+    #[cfg(not(windows))]
     if let Some(parent) = Path::new(path).parent()
         && let Ok(resolved) = std::fs::canonicalize(parent)
         && is_device_path(&resolved.to_string_lossy())
@@ -155,14 +198,24 @@ pub(crate) fn open_regular(path: &str) -> Result<File, Status> {
         // stall the ingest worker. Reject non-regular descriptors below.
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Status::Missing
-        } else {
-            Status::Unsupported
-        }
-    })?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(open_status)?;
     match file.metadata() {
+        #[cfg(windows)]
+        Ok(metadata)
+            if {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            } =>
+        {
+            Err(Status::Unsupported)
+        }
         Ok(metadata) if metadata.is_file() => Ok(file),
         _ => Err(Status::Unsupported),
     }

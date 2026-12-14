@@ -5,6 +5,30 @@ use std::path::Path;
 use rusqlite::Connection;
 use rusqlite::backup::{Backup, StepResult};
 
+/// Unix also flushes directory entries after rename. Windows cannot open
+/// directories this way. The staged files must be flushed before publishing.
+#[cfg(unix)]
+pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
+    std::fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("syncing directory {}: {error}", path.display()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_directory(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Flush an existing file without creating or truncating it. FlushFileBuffers
+/// needs a writable handle on Windows. Preserve the old read-only open on Unix.
+pub(crate) fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::File::options()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
+}
+
 /// The writer holds this projection's exclusive lock. A killed backup can
 /// leave part of a database on disk; replace just this projection's private
 /// scratch files on the next attempt. A pause/resume uses the same name, so
