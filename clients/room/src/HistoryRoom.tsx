@@ -56,8 +56,10 @@ import { ConversationFold } from "./lib/conversation-readiness";
 import { isAwaitingConsent, isIngestActive } from "./lib/ingest";
 import {
   UNASSIGNED_PROJECT_ID,
+  activityCalendar,
   buildProjectViewModelFromSessions,
   getActivityGridStartTimestamp,
+  getViewerUtcOffsetMinutes,
   indexSessionsByProject,
   projectKey,
   rootSessionsOfProject,
@@ -452,15 +454,17 @@ function RoomBody({
   const sessionsByProject = useMemo(() => indexSessionsByProject(meta?.sessions ?? []), [meta]);
   // A metadata-only row is known by its children, which may sit in any project.
   const sessionParents = useMemo(() => parentIds(meta?.sessions ?? []), [meta]);
+  const offsetMinutes = getViewerUtcOffsetMinutes();
+  const calendar = useMemo(() => activityCalendar(nowMs, offsetMinutes), [nowMs, offsetMinutes]);
   const projectViewModels: ProjectViewModel[] = useMemo(
     () =>
       projectRows.map((p) =>
         buildProjectViewModelFromSessions(
-          p, sessionsOfProject(sessionsByProject, p.id), stats.get(p.id), kindOf, nowMs, tintOf,
+          p, sessionsOfProject(sessionsByProject, p.id), stats.get(p.id), kindOf, calendar, tintOf,
           figuresFailed.has(p.id),
         ),
       ),
-    [projectRows, sessionsByProject, stats, figuresFailed, kindOf, nowMs, tintOf],
+    [projectRows, sessionsByProject, stats, figuresFailed, kindOf, calendar, tintOf],
   );
   const projectById = useMemo(
     () => new Map(projectViewModels.map((project) => [project.row.id, project])),

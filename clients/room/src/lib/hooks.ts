@@ -269,6 +269,23 @@ export function useProjectStats(
         return next;
       });
     };
+    // Publish the workers' answers together on the next paint. A background
+    // window can pause frames while a slow project keeps the round open.
+    let pending = new Map<string, ProjectStats>();
+    let frame: number | undefined;
+    let fallback: number | undefined;
+    const cancelFlush = () => {
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
+      window.clearTimeout(fallback);
+      frame = fallback = undefined;
+    };
+    const flush = () => {
+      cancelFlush();
+      if (pending.size === 0) return;
+      land(pending);
+      // The React updater may still be reading the previous map.
+      pending = new Map();
+    };
     /** One ask of every target; resolves to the ones that failed. */
     async function round(targets: readonly string[]): Promise<Set<string>> {
       const span = { sinceMs: getActivityGridStartTimestamp(Date.now()), offsetMinutes: getViewerUtcOffsetMinutes() };
@@ -290,21 +307,32 @@ export function useProjectStats(
       }
       const left = new Set(targets);
       const drawn = priorityRef.current?.order() ?? [];
+      let drawnAt = 0;
+      const rest = left.values();
       const next = (): string | undefined => {
         const first = priorityRef.current?.first ?? null;
         if (first !== null && left.delete(first)) return first;
-        for (const id of drawn) if (left.delete(id)) return id;
-        const rest = left.values().next();
-        if (rest.done) return undefined;
-        left.delete(rest.value);
-        return rest.value;
+        while (drawnAt < drawn.length) {
+          const id = drawn[drawnAt++]!;
+          if (left.delete(id)) return id;
+        }
+        const item = rest.next();
+        if (item.done) return undefined;
+        left.delete(item.value);
+        return item.value;
       };
       async function worker() {
         while (!cancelled) {
           const id = next();
           if (id === undefined) return;
           try {
-            land(new Map([[id, await catalog.projectStats(id, span, controller.signal)]]));
+            const figures = await catalog.projectStats(id, span, controller.signal);
+            if (cancelled) return;
+            pending.set(id, figures);
+            if (fallback === undefined) {
+              frame = window.requestAnimationFrame?.(flush);
+              fallback = window.setTimeout(flush, 100);
+            }
           } catch {
             // an unfigured project degrades honestly — and earns a retry
             missed.add(id);
@@ -312,6 +340,7 @@ export function useProjectStats(
         }
       }
       await Promise.all(Array.from({ length: Math.min(4, targets.length) }, () => worker()));
+      flush();
       return missed;
     }
     async function load(targets: readonly string[], failures: number) {
@@ -329,6 +358,7 @@ export function useProjectStats(
     return () => {
       cancelled = true;
       controller.abort();
+      cancelFlush();
       window.clearTimeout(timer);
     };
   }, [catalog, key, ready]);

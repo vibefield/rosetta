@@ -107,6 +107,8 @@ pub(crate) struct IngestPass {
     path: PathBuf,
     input_root: PathBuf,
     input: Option<rosetta_capture::input::OpenedInput>,
+    /// Used only when opening a resumed logical transcript for the first time.
+    previous_input_stamp: Option<String>,
     cursor_id: i64,
     /// The planner's exact stored checkpoint: the next batch's CAS expectation.
     prev_blob: String,
@@ -179,23 +181,23 @@ impl IngestPass {
         let cursor_id = cursor.id;
         let prev_blob = cursor.checkpoint;
         let active_generation = cursor.active_generation;
+        // Decode the adapter state once. Even a stale normalizer reserves
+        // its generation when the checkpoint belongs to this source.
+        let checkpoint = PipeCheckpoint::decode(&prev_blob).filter(|checkpoint| {
+            checkpoint.session_id == file.session_id && checkpoint.stream_id == file.stream_id
+        });
         let highest_generation = cursor.highest_generation.max(
-            PipeCheckpoint::decode(&prev_blob)
-                .filter(|checkpoint| {
-                    checkpoint.session_id == file.session_id
-                        && checkpoint.stream_id == file.stream_id
-                })
+            checkpoint
+                .as_ref()
                 .map_or(0, |checkpoint| checkpoint.source_generation),
         );
 
         // An expired blob (undecodable, foreign version, or a cursor row that
         // belongs to a different session id) means full replay from byte zero —
         // deterministic ids make the replay idempotent.
-        let resumed = PipeCheckpoint::decode(&prev_blob)
+        let resumed = checkpoint
             .filter(|checkpoint| {
-                checkpoint.session_id == file.session_id
-                    && checkpoint.stream_id == file.stream_id
-                    && checkpoint.normalizer_version == adapter.normalizer_version()
+                checkpoint.normalizer_version == adapter.normalizer_version()
                     // An unactivated generation may have process-local tool join
                     // state. After restart, replay it from byte zero instead of
                     // pretending SQLite was its reconciliation journal.
@@ -238,11 +240,13 @@ impl IngestPass {
             .ok_or_else(|| PipelineError::Config("source generation overflowed".to_string()))?;
         let mut next_source_sequence = 0_u64;
         let mut generation_clean = true;
+        let mut previous_input_stamp = None;
         if let Some((checkpoint, state)) = resumed {
             // Ledger replay restores a logical cursor but has no native tail.
             // A read from byte zero must start the normalizer at byte zero too.
             // A later batch of that re-read has its own tail and adapter state.
             if tail.is_some() {
+                previous_input_stamp = checkpoint.snapshot_stamp;
                 ctx.next_ordinal = checkpoint.next_ordinal;
                 if let Some(last) = checkpoint.cumulative {
                     ctx.cumulative = CumulativeUsage::resume(last);
@@ -291,6 +295,7 @@ impl IngestPass {
             path: root.join(&file.relative_path),
             input_root: root.to_path_buf(),
             input: None,
+            previous_input_stamp,
             cursor_id,
             prev_blob,
             active_generation,
@@ -451,10 +456,7 @@ impl IngestPass {
                             input.cancel = opts.cancel.clone();
                         }
                         if let (Some(input), Some(previous)) = (&mut self.input, &self.tail)
-                            && PipeCheckpoint::decode(&self.prev_blob)
-                                .and_then(|c| c.snapshot_stamp)
-                                .as_deref()
-                                != Some(input.stamp.as_str())
+                            && self.previous_input_stamp.as_deref() != Some(input.stamp.as_str())
                             && input
                                 .file
                                 .metadata()

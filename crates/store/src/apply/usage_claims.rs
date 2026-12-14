@@ -178,6 +178,7 @@ fn claim(
                             tx,
                             &timeline_id,
                             restore.as_ref(),
+                            stats,
                             maintenance,
                             dirty_buckets,
                             effects.as_deref_mut(),
@@ -218,12 +219,15 @@ fn undo_row(
     tx: &Transaction,
     timeline_id: &str,
     restore: Option<&(RowStamp<String>, RowStamp<String>)>,
+    stats: &mut ApplyStats,
     maintenance: Maintenance,
     dirty_buckets: &mut BTreeSet<BucketKey>,
     effects: Option<&mut Effects>,
 ) -> Result<bool, StoreError> {
     let current = tx
-        .prepare_cached("SELECT id, session_id, model, ts FROM message WHERE timeline_id = ?1")?
+        .prepare_cached(
+            "SELECT id, session_id, model, ts, type FROM message WHERE timeline_id = ?1",
+        )?
         .query_row(params![timeline_id], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -232,17 +236,23 @@ fn undo_row(
                     model: row.get::<_, Option<String>>(2)?,
                     ts: row.get::<_, Option<Ms>>(3)?,
                 },
+                crate::queries::SEARCH_KINDS.contains(&row.get_ref(4)?.as_str()?),
             ))
         })
         .optional()?;
     // A sweep removed the row; a re-projection inserts it without usage.
-    let Some((id, session_id, current)) = current else {
+    let Some((id, session_id, current, searchable)) = current else {
         return Ok(false);
     };
     let next = match restore {
         Some((prior, written)) if current == *written => prior.clone(),
         _ => current.clone(),
     };
+    // A late owner can undo a timestamp in a different session, which
+    // changes that session's time-filtered search results.
+    if searchable && next.ts != current.ts {
+        stats.note_search_change(&session_id);
+    }
     mark_bucket(
         dirty_buckets,
         maintenance,

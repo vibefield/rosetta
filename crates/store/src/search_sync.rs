@@ -72,38 +72,16 @@ fn affected_sessions(
     tx: &Transaction<'_>,
     batch: &Batch,
     before: BeforeBatch,
+    mut sessions: BTreeSet<String>,
 ) -> Result<BTreeSet<String>, StoreError> {
-    let mut sessions = BTreeSet::new();
-
-    // Source stages and abandons do not change canonical search documents.
-    // Appends and activations can add, replace, or remove any document owned
-    // by that source, so their canonical session is the repair grain.
-    let source_applied = batch
-        .source
-        .as_ref()
-        .is_some_and(|source| matches!(source.mode, SourceMode::Append | SourceMode::Activate));
-    if source_applied
-        && let Some(source) = &batch.source
+    // Appends and direct writes recorded old and new indexed rows at the
+    // mutation sites. Activation can also sweep documents without inserting
+    // any replacements, even when its final batch contains no messages.
+    if let Some(source) = &batch.source
+        && source.mode == SourceMode::Activate
         && session_metadata(tx, &source.session_id)?.is_some()
     {
         sessions.insert(source.session_id.clone());
-    }
-
-    // Direct message/result batches are search text mutations. Source-bound
-    // equivalents are already covered at session grain above; inspecting
-    // their ops would incorrectly dirty staged replacement chunks.
-    if batch.source.is_none() {
-        for op in &batch.ops {
-            match op {
-                IngestOp::Message(row) => {
-                    sessions.insert(row.session_id.clone());
-                }
-                IngestOp::ToolUpdate { session_id, .. } => {
-                    sessions.insert(session_id.clone());
-                }
-                _ => {}
-            }
-        }
     }
 
     // Only runtime kind is materialized in the search sidecar. A repeated
@@ -136,8 +114,9 @@ pub(crate) fn record_batch(
     tx: &Transaction<'_>,
     batch: &Batch,
     before: BeforeBatch,
+    sessions: BTreeSet<String>,
 ) -> Result<(), StoreError> {
-    let sessions = affected_sessions(tx, batch, before)?;
+    let sessions = affected_sessions(tx, batch, before, sessions)?;
     if sessions.is_empty() {
         return Ok(());
     }

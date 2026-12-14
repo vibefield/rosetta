@@ -973,6 +973,12 @@ mod tests {
         for (name, sql) in STATEMENTS {
             let lines = plan(&conn, sql);
             println!("{name}: {lines:?}");
+            if name == "LATEST_END_AFTER" {
+                assert!(
+                    lines.iter().any(|line| line.contains("message_turn_end")),
+                    "the probe must skip rows without end notices: {lines:#?}"
+                );
+            }
             assert!(
                 lines.iter().all(|line| !line.contains("SCAN message")),
                 "{name} scans the message table: {lines:#?}"

@@ -129,6 +129,9 @@ pub struct ApplyStats {
     pub profile: ApplyProfile,
     /// Transaction-local cold timestamp maxima; drained before returning stats.
     session_touches: Option<BTreeMap<String, Ms>>,
+    /// Only live writes collect session keys for the detached search worker.
+    /// Drained into the transaction's coalesced repairs before commit.
+    pub(crate) search_sessions: Option<BTreeSet<String>>,
 }
 
 /// Statement-level attribution within [`ApplyStats::canonical_apply_nanos`],
@@ -177,8 +180,17 @@ pub struct ApplyProfile {
 }
 
 impl ApplyStats {
+    fn note_search_change(&mut self, session_id: &str) {
+        if let Some(sessions) = &mut self.search_sessions
+            && !sessions.contains(session_id)
+        {
+            sessions.insert(session_id.to_owned());
+        }
+    }
+
     pub fn merge_from(&mut self, batch: &Self) {
         debug_assert!(batch.session_touches.is_none());
+        debug_assert!(batch.search_sessions.is_none());
         self.projection_assets += batch.projection_assets;
         self.asset_files_written += batch.asset_files_written;
         self.asset_files_reused += batch.asset_files_reused;
@@ -278,6 +290,8 @@ mod drift;
 mod metadata;
 mod ram_reconcile;
 mod rows;
+#[cfg(test)]
+mod seek_tests;
 mod usage_claims;
 mod usage_owners;
 
@@ -911,18 +925,21 @@ fn profile_renumber_session(
 /// must re-rank the session before this commit can be read. Single-source
 /// sessions, the overwhelmingly common case, skip this entirely.
 fn append_needs_renumber(tx: &Transaction, source: &SourceWrite) -> Result<bool, StoreError> {
+    // Two covering seeks on message_session_source. A single != predicate
+    // visits every row of a single-source session to prove the negative.
     Ok(tx
-        .prepare_cached(
-            "SELECT EXISTS(
-               SELECT 1 FROM message
-               WHERE session_id = ?2 AND src_cursor != ?1
-               LIMIT 1
-             )",
-        )?
+        .prepare_cached(APPEND_HAS_SIBLING)?
         .query_row(params![source.cursor_id, source.session_id], |row| {
             row.get::<_, bool>(0)
         })?)
 }
+
+const APPEND_HAS_SIBLING: &str = "SELECT EXISTS(
+    SELECT 1 FROM message WHERE session_id = ?2 AND src_cursor > ?1
+    UNION ALL
+    SELECT 1 FROM message WHERE session_id = ?2 AND src_cursor < ?1
+    LIMIT 1
+)";
 
 fn progressive_source_needs_renumber(
     tx: &Transaction,
@@ -1384,7 +1401,10 @@ fn apply_batch_ops(
     // in RAM and write only its final canonical row. Progressive/public and
     // live paths use the Store's process-local reconciliation buffer.
     let defer_bulk_reconciliation = bulk_load && !progressive_public;
-    let mut stats = ApplyStats::default();
+    let mut stats = ApplyStats {
+        search_sessions: (!bulk_load).then(BTreeSet::new),
+        ..ApplyStats::default()
+    };
     if defer_bulk_reconciliation && batch.source.is_some() {
         // Source batches cannot contain SessionMeta, so no intervening
         // metadata write can change the meaning of these timestamp maxima.
@@ -1522,7 +1542,7 @@ fn apply_batch_ops(
                     apply_checkpoint(tx, checkpoint, drift)?;
                 }
                 flush_session_touches(tx, &mut stats)?;
-                fold_dirty_buckets(tx, dirty_buckets, &mut stats)?;
+                fold_dirty_buckets(tx, batch, dirty_buckets, &mut stats)?;
                 return Ok(stats);
             }
 
@@ -1736,23 +1756,40 @@ fn apply_batch_ops(
         apply_checkpoint(tx, checkpoint, drift)?;
     }
     flush_session_touches(tx, &mut stats)?;
-    fold_dirty_buckets(tx, dirty_buckets, &mut stats)?;
+    fold_dirty_buckets(tx, batch, dirty_buckets, &mut stats)?;
     Ok(stats)
 }
 
 /// Recompute every hourly bucket a batch touched.
 fn fold_dirty_buckets(
     tx: &Transaction,
+    batch: &Batch,
     dirty_buckets: BTreeSet<BucketKey>,
     stats: &mut ApplyStats,
 ) -> Result<(), StoreError> {
     let started = Instant::now();
+    // Only a single successful insert can reuse the previous recorded sum.
+    // The projected batch includes drained late usage. Any such merge, replay,
+    // source swap, or other operation keeps the full recomputation below.
+    let inserted = match batch.ops.as_slice() {
+        [IngestOp::Message(row)]
+            if stats.messages_inserted == 1
+                && dirty_buckets.len() == 1
+                && batch
+                    .source
+                    .as_ref()
+                    .is_none_or(|s| s.mode == SourceMode::Append) =>
+        {
+            Some(row.timeline_id.as_str())
+        }
+        _ => None,
+    };
     let sessions: BTreeSet<_> = dirty_buckets
         .iter()
         .map(|key| key.session_id.clone())
         .collect();
     for key in dirty_buckets {
-        rebuild_bucket(tx, &key.session_id, key.hour_ts, &key.model)?;
+        rebuild_bucket(tx, &key.session_id, key.hour_ts, &key.model, inserted)?;
         stats.bucket_rebuilds += 1;
     }
     crate::usage_totals::reconcile_sessions(tx, &sessions)?;

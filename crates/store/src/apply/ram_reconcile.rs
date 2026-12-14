@@ -62,6 +62,23 @@ struct PendingEntry {
     source: Option<SourceKey>,
 }
 
+#[derive(Debug)]
+struct StagedGeneration {
+    generation: u64,
+    ops: BTreeMap<u64, IngestOp>,
+}
+
+#[derive(Debug, Default)]
+enum StagingChange {
+    #[default]
+    Unchanged,
+    Extend {
+        source: SourceKey,
+        ops: Vec<(u64, IngestOp)>,
+    },
+    Clear(i64),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RamReconciliationBuffer {
     pending: BTreeMap<PendingKey, PendingEntry>,
@@ -69,9 +86,9 @@ pub(crate) struct RamReconciliationBuffer {
     /// changes with `pending` after the SQL commit; target lookups use the
     /// primary map's ordering and need no second copy of every orphan key.
     by_source: BTreeMap<SourceKey, BTreeSet<PendingKey>>,
-    /// Complete normalized source positions for a not-yet-active live
-    /// replacement. This is deliberately not serialized.
-    staged: BTreeMap<SourceKey, BTreeMap<u64, IngestOp>>,
+    /// Each cursor has at most one unactivated replacement. Key by cursor so
+    /// superseding a generation never visits unrelated sources.
+    staged: BTreeMap<i64, StagedGeneration>,
 }
 
 #[derive(Debug, Default)]
@@ -82,8 +99,19 @@ pub(crate) struct RamReconciliationDelta {
     observed: BTreeMap<PendingKey, PendingEntry>,
     drained: BTreeSet<PendingKey>,
     invalidated: BTreeSet<PendingKey>,
-    stage: Vec<(SourceKey, u64, IngestOp)>,
-    clear_cursor: Option<i64>,
+    staging: StagingChange,
+}
+
+impl RamReconciliationDelta {
+    /// Transfer only the transaction's projected ops. The committed staging
+    /// buffer stays untouched until the checkpoint and SQL writes succeed.
+    pub(crate) fn take_projected_batch(&mut self, batch: &Batch) -> Option<Batch> {
+        self.projected_ops.take().map(|ops| Batch {
+            ops,
+            checkpoints: batch.checkpoints.clone(),
+            source: batch.source.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -93,6 +121,13 @@ pub(crate) struct RamReconciliationOutcome {
 }
 
 impl RamReconciliationBuffer {
+    fn staged_ops(&self, source: SourceKey) -> Option<&BTreeMap<u64, IngestOp>> {
+        self.staged
+            .get(&source.cursor_id)
+            .filter(|staged| staged.generation == source.generation)
+            .map(|staged| &staged.ops)
+    }
+
     pub(crate) fn prepare(
         &self,
         conn: &Connection,
@@ -114,17 +149,27 @@ impl RamReconciliationBuffer {
         };
 
         let mut projected_ops = None;
-        let mut stage = Vec::new();
-        let mut clear_cursor = None;
+        let mut staging = StagingChange::Unchanged;
         match batch.source.as_ref().map(|source| source.mode) {
             None | Some(SourceMode::Append) => {}
             Some(_) if progressive_direct => {}
             Some(SourceMode::Stage) => {
                 let source = batch.source.as_ref().expect("source mode came from source");
                 let source_key = source_key(source.cursor_id, source.generation);
+                let staged = self.staged_ops(source_key);
+                let mut ops = Vec::new();
                 for (sequence, op) in positioned_ops(source, &batch.ops)? {
-                    validate_staged_position(self.staged.get(&source_key), source, sequence, op)?;
-                    stage.push((source_key, sequence, op.clone()));
+                    if let Some(previous) = staged.and_then(|ops| ops.get(&sequence)) {
+                        validate_staged_position(previous, source, sequence, op)?;
+                    } else {
+                        ops.push((sequence, op.clone()));
+                    }
+                }
+                if !ops.is_empty() {
+                    staging = StagingChange::Extend {
+                        source: source_key,
+                        ops,
+                    };
                 }
                 // The checkpoint/generation watermark still commits, but no
                 // normalized payload is projected before activation.
@@ -133,22 +178,21 @@ impl RamReconciliationBuffer {
             Some(SourceMode::Activate | SourceMode::Abandon) => {
                 let source = batch.source.as_ref().expect("source mode came from source");
                 let source_key = source_key(source.cursor_id, source.generation);
-                let mut complete = self.staged.get(&source_key).cloned().unwrap_or_default();
-                for (sequence, op) in positioned_ops(source, &batch.ops)? {
-                    if let Some(previous) = complete.get(&sequence) {
-                        if previous != op {
-                            return Err(StoreError::SourceConflict {
-                                cursor_id: source.cursor_id,
-                                generation: source.generation,
-                                sequence,
-                            });
+                // Validate positions even for a one-batch generation. Without
+                // an earlier stage, the caller already owns the ordered ops.
+                let positions = positioned_ops(source, &batch.ops)?;
+                if let Some(staged) = self.staged_ops(source_key) {
+                    let mut complete = staged.clone();
+                    for (sequence, op) in positions {
+                        if let Some(previous) = complete.get(&sequence) {
+                            validate_staged_position(previous, source, sequence, op)?;
+                        } else {
+                            complete.insert(sequence, op.clone());
                         }
-                    } else {
-                        complete.insert(sequence, op.clone());
                     }
+                    projected_ops = Some(complete.into_values().collect());
                 }
-                projected_ops = Some(complete.into_values().collect());
-                clear_cursor = Some(source.cursor_id);
+                staging = StagingChange::Clear(source.cursor_id);
             }
         }
 
@@ -242,20 +286,7 @@ impl RamReconciliationBuffer {
             observed,
             drained,
             invalidated,
-            stage,
-            clear_cursor,
-        })
-    }
-
-    pub(crate) fn projected_batch(
-        &self,
-        batch: &Batch,
-        delta: &RamReconciliationDelta,
-    ) -> Option<Batch> {
-        delta.projected_ops.as_ref().map(|ops| Batch {
-            ops: ops.clone(),
-            checkpoints: batch.checkpoints.clone(),
-            source: batch.source.clone(),
+            staging,
         })
     }
 
@@ -352,19 +383,26 @@ impl RamReconciliationBuffer {
         }
     }
 
-    pub(crate) fn commit_delta(&mut self, delta: &RamReconciliationDelta) {
-        if let Some(cursor_id) = delta.clear_cursor {
-            self.staged.retain(|key, _| key.cursor_id != cursor_id);
-        }
-        for (source, sequence, op) in &delta.stage {
-            // A newer staged attempt supersedes an older unactivated attempt.
-            self.staged
-                .retain(|key, _| key.cursor_id != source.cursor_id || key == source);
-            self.staged
-                .entry(*source)
-                .or_default()
-                .entry(*sequence)
-                .or_insert_with(|| op.clone());
+    pub(crate) fn commit_delta(&mut self, delta: RamReconciliationDelta) {
+        match delta.staging {
+            StagingChange::Unchanged => {}
+            StagingChange::Clear(cursor_id) => {
+                self.staged.remove(&cursor_id);
+            }
+            StagingChange::Extend { source, ops } => {
+                let staged =
+                    self.staged
+                        .entry(source.cursor_id)
+                        .or_insert_with(|| StagedGeneration {
+                            generation: source.generation,
+                            ops: BTreeMap::new(),
+                        });
+                if staged.generation != source.generation {
+                    staged.generation = source.generation;
+                    staged.ops.clear();
+                }
+                staged.ops.extend(ops);
+            }
         }
     }
 }
@@ -399,14 +437,12 @@ fn positioned_ops<'a>(
 }
 
 fn validate_staged_position(
-    staged: Option<&BTreeMap<u64, IngestOp>>,
+    previous: &IngestOp,
     source: &super::SourceWrite,
     sequence: u64,
     op: &IngestOp,
 ) -> Result<(), StoreError> {
-    if let Some(previous) = staged.and_then(|ops| ops.get(&sequence))
-        && previous != op
-    {
+    if previous != op {
         return Err(StoreError::SourceConflict {
             cursor_id: source.cursor_id,
             generation: source.generation,
@@ -484,4 +520,104 @@ fn insert_observed(
     // identity validation above permits only exact retry replacement.
     target.insert(key, entry);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceWrite;
+    use rosetta_core::ProjectionAsset;
+
+    fn batch(cursor_id: i64, generation: u64, mode: SourceMode, texts: &[&str]) -> Batch {
+        Batch {
+            source: Some(SourceWrite {
+                cursor_id,
+                generation,
+                first_sequence: 0,
+                session_id: "session".into(),
+                mode,
+            }),
+            ops: texts
+                .iter()
+                .map(|text| IngestOp::ProjectionAsset {
+                    asset: ProjectionAsset::text(*text),
+                })
+                .collect(),
+            ..Batch::default()
+        }
+    }
+
+    fn bytes(op: &IngestOp) -> &[u8] {
+        let IngestOp::ProjectionAsset { asset } = op else {
+            panic!("expected asset")
+        };
+        &asset.bytes
+    }
+
+    #[test]
+    fn staging_and_projection_move_asset_buffers() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ram = RamReconciliationBuffer::default();
+        let stage = batch(7, 1, SourceMode::Stage, &["payload"]);
+        let mut delta = ram.prepare(&conn, &stage, false, true).unwrap();
+        assert!(delta.take_projected_batch(&stage).unwrap().ops.is_empty());
+        let StagingChange::Extend { ops, .. } = &delta.staging else {
+            panic!("expected stage")
+        };
+        let staged_bytes = bytes(&ops[0].1).as_ptr();
+        ram.commit_delta(delta);
+        assert_eq!(bytes(&ram.staged[&7].ops[&0]).as_ptr(), staged_bytes);
+
+        let activate = batch(7, 1, SourceMode::Activate, &[]);
+        let mut delta = ram.prepare(&conn, &activate, false, true).unwrap();
+        let projected_bytes = bytes(&delta.projected_ops.as_ref().unwrap()[0]).as_ptr();
+        let projected = delta.take_projected_batch(&activate).unwrap();
+        assert_eq!(bytes(&projected.ops[0]).as_ptr(), projected_bytes);
+        // A failed transaction drops its delta. The same stage must be retryable.
+        drop(delta);
+        let mut retry = ram.prepare(&conn, &activate, false, true).unwrap();
+        assert_eq!(
+            retry.take_projected_batch(&activate).unwrap().ops,
+            stage.ops
+        );
+        ram.commit_delta(retry);
+        assert!(ram.staged.is_empty());
+    }
+
+    #[test]
+    fn supersession_and_abandon_only_change_the_committed_cursor() {
+        let conn = Connection::open_in_memory().unwrap();
+        let mut ram = RamReconciliationBuffer::default();
+        for stage in [
+            batch(7, 1, SourceMode::Stage, &["old", "old tail"]),
+            batch(9, 1, SourceMode::Stage, &["other"]),
+            batch(7, 2, SourceMode::Stage, &["new"]),
+        ] {
+            let delta = ram.prepare(&conn, &stage, false, true).unwrap();
+            ram.commit_delta(delta);
+        }
+        assert!(ram.staged_ops(source_key(7, 1)).is_none());
+        let abandon = batch(7, 2, SourceMode::Abandon, &[]);
+        let mut delta = ram.prepare(&conn, &abandon, false, true).unwrap();
+        let projected = delta.take_projected_batch(&abandon).unwrap();
+        assert_eq!(projected.ops.len(), 1);
+        assert_eq!(bytes(&projected.ops[0]), b"new");
+        ram.commit_delta(delta);
+        assert!(!ram.staged.contains_key(&7));
+        assert_eq!(bytes(&ram.staged[&9].ops[&0]), b"other");
+    }
+
+    #[test]
+    fn single_batch_activation_borrows_ops_and_checks_sequence_overflow() {
+        let conn = Connection::open_in_memory().unwrap();
+        let ram = RamReconciliationBuffer::default();
+        let mut activate = batch(7, 1, SourceMode::Activate, &["first", "second"]);
+        let mut delta = ram.prepare(&conn, &activate, false, true).unwrap();
+        assert!(delta.take_projected_batch(&activate).is_none());
+        activate.source.as_mut().unwrap().first_sequence = u64::MAX;
+        assert!(matches!(
+            ram.prepare(&conn, &activate, false, true),
+            Err(StoreError::SourceState { cursor_id: 7, .. })
+        ));
+    }
 }

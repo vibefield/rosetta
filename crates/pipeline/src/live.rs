@@ -458,12 +458,15 @@ impl<'a> LiveRunner<'a> {
         }
         // Older callers can hand over only the admitted roster. Bootstrap
         // its withheld dependencies once before any policy-protected capture.
-        let mut needs_admission = !self.opts.folder_policy_is_empty(&self.runtime.id)
-            && !self.admission_sources.is_complete();
+        let plain = self.opts.folder_policy_is_empty(&self.runtime.id);
+        let mut needs_admission = !plain && !self.admission_sources.is_complete();
         let mut poll_due = force_poll || self.last_poll.elapsed() >= self.live.poll_interval;
 
         let mut budget = self.live.max_coalesced;
         let mut wait = initial_wait;
+        // The roster stays fixed throughout this bounded drain. Reuse the
+        // first nomination of each path while still counting every hint.
+        let mut mapped = HashMap::new();
         while budget > 0 {
             let Some(event) = self.events.next_event(wait) else {
                 break;
@@ -474,14 +477,20 @@ impl<'a> LiveRunner<'a> {
             self.report.events += 1;
             match event {
                 SourceEvent::Changed(path) => {
+                    if let Some(&(sources, ignored)) = mapped.get(&path) {
+                        instrument.add(Metric::LiveHintSources, sources);
+                        self.report.hints_ignored += ignored;
+                        continue;
+                    }
                     let mut mapping = instrument.time(Metric::LiveHintNanos, || {
-                        if self.opts.folder_policy_is_empty(&self.runtime.id) {
+                        if plain {
                             map_hint(self.adapter, &self.files, &path)
                         } else {
                             map_changed_hint(self.adapter, &self.files, &self.root, &path)
                         }
                     });
-                    instrument.add(Metric::LiveHintSources, mapping.nominated.len() as u64);
+                    let sources = mapping.nominated.len() as u64;
+                    instrument.add(Metric::LiveHintSources, sources);
                     // A path no roster entry covers asks for an admission
                     // only where the runner's names admit it: under a
                     // selection that opens only chosen sessions, anything
@@ -493,8 +502,13 @@ impl<'a> LiveRunner<'a> {
                     {
                         mapping.needs_admission = false;
                     }
-                    if mapping.nominated.is_empty() && !mapping.needs_admission {
-                        self.report.hints_ignored += 1;
+                    let ignored =
+                        u64::from(mapping.nominated.is_empty() && !mapping.needs_admission);
+                    self.report.hints_ignored += ignored;
+                    // Under a folder policy, a directory hint can depend on
+                    // fresh stats. Repeat that check if the directory recurs.
+                    if plain || mapping.needs_admission || mapping.nominated.contains(&path) {
+                        mapped.insert(path, (sources, ignored));
                     }
                     changed.extend(mapping.nominated);
                     needs_admission |= mapping.needs_admission;
@@ -545,7 +559,7 @@ impl<'a> LiveRunner<'a> {
         audit: bool,
         instrument: &Instrument,
     ) -> Result<(), PipelineError> {
-        if !needs_admission {
+        if !needs_admission && !changed.is_empty() {
             for file in self
                 .files
                 .iter()
@@ -872,21 +886,13 @@ impl<'a> LiveRunner<'a> {
             .iter()
             .map(|file| file.relative_path.as_str())
             .collect();
-        let missing_snapshots: BTreeSet<String> = self
-            .files
-            .iter()
-            .filter_map(physical_snapshot_path)
-            .filter(|path| !present.contains(path))
-            .map(str::to_owned)
-            .collect();
-        for physical in missing_snapshots {
-            changed.extend(
-                self.files
-                    .iter()
-                    .filter(|file| physical_snapshot_path(file) == Some(physical.as_str()))
-                    .map(|file| file.relative_path.clone()),
-            );
-            *needs_admission = true;
+        for file in &self.files {
+            if let Some(physical) = physical_snapshot_path(file)
+                && !present.contains(physical)
+            {
+                changed.insert(file.relative_path.clone());
+                *needs_admission = true;
+            }
         }
         Ok(())
     }
@@ -913,12 +919,20 @@ impl<'a> LiveRunner<'a> {
         // An admission is a whole inventory: the roster is no longer only
         // what the projection held.
         self.known_only = false;
+        // A roster can hold multiple input plans at one path. A fresh plan
+        // is known if it matches any of them, independent of roster order.
+        let mut plans: HashMap<_, Vec<_>> = HashMap::with_capacity(self.files.len());
+        for old in &self.files {
+            plans
+                .entry(&old.relative_path)
+                .or_default()
+                .push(old.input.as_ref());
+        }
         for file in &fresh {
             self.opts.check_cancelled()?;
-            let known = self
-                .files
-                .iter()
-                .any(|old| old.relative_path == file.relative_path && old.input == file.input);
+            let known = plans
+                .get(&file.relative_path)
+                .is_some_and(|inputs| inputs.contains(&file.input.as_ref()));
             if !known {
                 changed.insert(file.relative_path.clone());
             }

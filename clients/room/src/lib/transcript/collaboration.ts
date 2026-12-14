@@ -14,7 +14,7 @@ import type {
 import type { LedgerLine } from "./ledger";
 import { linkedChildSessionIds } from "./ledger";
 import { canonicalText } from "./vocabulary";
-import { withinHistoryWindow } from "./history-window";
+import { indexHistoryWindow } from "./history-window";
 
 export type RuntimeProfileBasis = "observed" | "varies" | "configured" | "unknown";
 
@@ -375,12 +375,12 @@ export function teamChronology(
   const seenTimelineIds = new Set(parentRows.map((row) => row.timeline_id));
   const duplicateRepresentatives = new Map<string, string>();
 
+  const parentWindow = coverage?.ready ? indexHistoryWindow(parentRows) : null;
   const candidates: TimelineEntry[] = [];
   for (const rows of rowsBySession.values()) {
     for (const row of rows) {
       if (row.body.type !== "collaboration") continue;
-      if (coverage !== undefined && (!coverage.ready ||
-        !withinHistoryWindow(collaborationStamp(row).at, parentRows, coverage.hasEarlier))) continue;
+      if (coverage !== undefined && !parentWindow?.contains(collaborationStamp(row).at, coverage.hasEarlier)) continue;
       if (
         row.body.event.channel === "coordinator" &&
         row.body.event.kind === "assignment"
@@ -453,27 +453,21 @@ export function teamChronology(
     };
   }
 
-  const buckets = Array.from(
-    { length: retainedParent.length + 1 },
-    () => [] as TimelineEntry[],
-  );
-  // One bucket before each retained parent row and one after the last, so
-  // every index from 0 to retainedParent.length names a bucket.
-  const bucketAt = (index: number): TimelineEntry[] => buckets[index]!;
+  // Additions are already in timestamp order. Once a parent precedes one
+  // addition it precedes every later one, even when parent times regress.
+  const merged: TimelineEntry[] = [];
+  let next = 0;
   for (const row of additions) {
     const at = collaborationStamp(row).at;
-    const before =
-      at === null
-        ? -1
-        : retainedParent.findIndex((parent) => parent.at !== null && parent.at > at);
-    bucketAt(before === -1 ? retainedParent.length : before).push(row);
+    while (next < retainedParent.length) {
+      const parent = retainedParent[next]!;
+      if (at !== null && parent.at !== null && parent.at > at) break;
+      merged.push(parent);
+      next++;
+    }
+    merged.push(row);
   }
-
-  const merged: TimelineEntry[] = [];
-  for (const [at, parent] of retainedParent.entries()) {
-    merged.push(...bucketAt(at), parent);
-  }
-  merged.push(...bucketAt(retainedParent.length));
+  while (next < retainedParent.length) merged.push(retainedParent[next++]!);
   return { rows: merged, duplicateRepresentatives };
 }
 

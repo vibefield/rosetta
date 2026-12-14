@@ -206,6 +206,100 @@ async fn no_grant_opens_a_store_route() {
 }
 
 #[tokio::test]
+async fn bounded_session_lists_match_the_filtered_full_sort() {
+    use rosetta_core::rows::{ProjectRow, SessionRole, SessionRow};
+    use rosetta_protocol::SessionsResponse;
+
+    let mut ops = vec![IngestOp::Project(ProjectRow {
+        id: "p2".into(),
+        name: "other".into(),
+        root_paths: vec!["/w/other".into()],
+        git_repo: None,
+    })];
+    // Many equal timestamps and some unknowns, interspersed with another
+    // project. Even the smallest page has to break ties by id.
+    for i in 0..33 {
+        let id = format!("s{i:02}");
+        let mut row = session(&id);
+        if i % 3 == 0 {
+            row.project_id = Some("p2".into());
+        }
+        ops.push(IngestOp::SessionMeta(row));
+        if i % 4 != 0 {
+            ops.push(prompt(&id, &format!("prompt-{i}"), 0, "same activity"));
+        }
+    }
+    let mut child = session("child");
+    child.parent_session_id = Some("s01".into());
+    child.root_session_id = "s01".into();
+    child.role = SessionRole::Subagent;
+    ops.push(IngestOp::SessionMeta(child));
+    ops.push(prompt("child", "child-prompt", 0, "child activity"));
+    let t = two(db(&[], ops), db(&["s01", "beta"], vec![]), None);
+    let mut expected = t.hub.sessions();
+    expected
+        .retain(|row| row.parent_session_id.is_none() && row.project_id.as_deref() == Some("p1"));
+    expected.sort_by(SessionRow::compare_recent);
+    for limit in [1, 2, 3, 8, 12, 23, 24] {
+        let page = get(&t.app, &format!("/api/sessions?project=p1&limit={limit}")).await;
+        let page: SessionsResponse = serde_json::from_value(page.body).unwrap();
+        assert_eq!(page.sessions, expected[..limit.min(expected.len())]);
+    }
+    let page = get(&t.app, "/api/sessions?project=p1&native_session_id=native-s03,native-child,%20native-child,native-s02&limit=2").await;
+    let page: SessionsResponse = serde_json::from_value(page.body).unwrap();
+    assert_eq!(
+        page.sessions
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        ["child", "s02"]
+    );
+}
+
+#[test]
+fn session_scope_and_store_pages_keep_ownership_and_explicit_ancestry() {
+    let mut ops = Vec::new();
+    for (id, parent) in [("child", "root"), ("branch", "child"), ("leaf", "branch")] {
+        let mut row = session(id);
+        row.parent_session_id = Some(parent.into());
+        row.root_session_id = "root".into();
+        row.role = rosetta_core::rows::SessionRole::Subagent;
+        ops.push(IngestOp::SessionMeta(row));
+    }
+    let t = two(
+        db(&["root", "shared"], ops),
+        db(&["shared", "z", "t", "w", "v"], vec![]),
+        None,
+    );
+    let hub = &t.hub;
+    assert_eq!(
+        hub.session_scope(&["child".into(), "missing".into()]),
+        ["child", "missing", "branch"]
+    );
+    let mut all = hub.session_scope(&["root".into(), "child".into()]);
+    all.sort();
+    assert_eq!(all, ["branch", "child", "leaf", "root"]);
+    let page = |name: &str, after: Option<&str>| {
+        let (rows, more) = hub.owned_sessions_after(name, after, 2);
+        (rows.into_iter().map(|row| row.id).collect::<Vec<_>>(), more)
+    };
+    assert_eq!(
+        page("alpha", None),
+        (vec!["root".into(), "shared".into()], false)
+    );
+    assert_eq!(page("beta", None), (vec!["t".into(), "v".into()], true));
+    assert_eq!(
+        page("beta", Some("v")),
+        (vec!["w".into(), "z".into()], false)
+    );
+    hub.set_stores(vec!["beta".into(), "alpha".into()]);
+    assert_eq!(
+        page("beta", None),
+        (vec!["shared".into(), "t".into()], true)
+    );
+}
+
+#[tokio::test]
 async fn a_state_without_control_lists_what_it_serves_and_changes_nothing() {
     let home = db(&["s2", "s1"], Vec::new());
     let hub = Arc::new(Hub::new(HubConfig::default(), 1));

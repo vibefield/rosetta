@@ -30,6 +30,9 @@ use crate::meta::SessionFile;
 use crate::stream::{StreamReport, cursor_row, merge_stats};
 use crate::{IngestOptions, PipelineError, SelectionFor};
 
+mod stamps;
+use stamps::StampBatch;
+
 const CHUNK_OPS: usize = 512;
 
 /// Native snapshot readers and ledger replay must hash exactly the same
@@ -320,6 +323,10 @@ pub(crate) fn stream_snapshot_group_bounded(
         .snapshot_plan_for_tables(&group[0].stream_id, &tables)
         .unwrap_or(plan);
 
+    // All members of this copy share one stable stamp. Batch only the
+    // checkpoint-only refreshes, keeping each replacement in pass order.
+    let mut finish = |file: &SessionFile, clean| mark(file, clean, file_health, session_health);
+    let mut stamps = StampBatch::new(&mut finish);
     for (file, cursor) in group.iter().zip(cursors) {
         opts.check_cancelled()?;
         let mut records = Vec::new();
@@ -332,7 +339,7 @@ pub(crate) fn stream_snapshot_group_bounded(
                 records.push(format!("{{\"query\":{name},\"row\":{row}}}").into_bytes());
             }
         }
-        let complete = apply_snapshot_records(
+        apply_snapshot_member(
             adapter,
             runtime,
             store,
@@ -344,10 +351,10 @@ pub(crate) fn stream_snapshot_group_bounded(
             ledger,
             instrument,
             report,
+            &mut stamps,
         )?;
-        mark(file, complete, file_health, session_health);
     }
-    Ok(())
+    stamps.flush(store, opts, instrument, report)
 }
 
 /// The members of one database a pass that opens only chosen sessions
@@ -465,6 +472,44 @@ pub(crate) fn apply_snapshot_records(
     instrument: &Instrument,
     report: &mut StreamReport,
 ) -> Result<bool, PipelineError> {
+    // Documents, missing sources and selected in-place reads each finish
+    // independently, even when the next read is busy or missing.
+    let mut complete = false;
+    let mut finish = |_: &SessionFile, clean| complete = clean;
+    let mut stamps = StampBatch::new(&mut finish);
+    apply_snapshot_member(
+        adapter,
+        runtime,
+        store,
+        file,
+        cursor,
+        records,
+        stamp,
+        opts,
+        ledger,
+        instrument,
+        report,
+        &mut stamps,
+    )?;
+    stamps.flush(store, opts, instrument, report)?;
+    Ok(complete)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_snapshot_member<'a>(
+    adapter: &dyn AgentAdapter,
+    runtime: &rosetta_core::rows::RuntimeRow,
+    store: &mut Store,
+    file: &'a SessionFile,
+    cursor: &queries::CursorState,
+    records: &[Vec<u8>],
+    stamp: &str,
+    opts: &IngestOptions,
+    ledger: &mut Option<&mut rosetta_capture::Ledger>,
+    instrument: &Instrument,
+    report: &mut StreamReport,
+    stamps: &mut StampBatch<'a, '_>,
+) -> Result<(), PipelineError> {
     let mut hasher = SnapshotRevision::default();
     let mut payload_bytes = 0;
     for record in records {
@@ -483,55 +528,41 @@ pub(crate) fn apply_snapshot_records(
         .map_or(0, |checkpoint| checkpoint.source_generation);
     let checkpoint = checkpoint
         .filter(|checkpoint| checkpoint.normalizer_version == adapter.normalizer_version());
-    if let Some(previous) = &checkpoint
+    if let Some(mut previous) = checkpoint
         && previous.snapshot_revision.as_deref() == Some(revision.as_str())
         && cursor.active_generation == previous.source_generation
     {
-        if previous.snapshot_stamp.as_deref() != Some(stamp) {
-            let mut next = previous.clone();
-            next.snapshot_stamp = Some(stamp.to_string());
-            let applied = instrument.apply(
-                store,
-                &Batch {
-                    ops: vec![],
-                    checkpoints: vec![CheckpointUpdate {
-                        runtime_id: runtime.id.clone(),
-                        stream: file.stream_id.clone(),
-                        path: file.relative_path.clone(),
-                        session_id: file.projected_session_id(),
-                        expected: Some(cursor.checkpoint.clone()),
-                        next: next.encode(),
-                        updated_at: Some(file.modified_ms),
-                    }],
-                    source: None,
+        if previous.snapshot_stamp.as_deref() == Some(stamp) {
+            stamps.finish(file, previous.generation_clean);
+        } else {
+            let replay = previous
+                .snapshot_stamp
+                .is_none()
+                .then_some((records.len() as u64, payload_bytes));
+            previous.snapshot_stamp = Some(stamp.to_string());
+            stamps.push(
+                CheckpointUpdate {
+                    runtime_id: runtime.id.clone(),
+                    stream: file.stream_id.clone(),
+                    path: file.relative_path.clone(),
+                    session_id: file.projected_session_id(),
+                    expected: Some(cursor.checkpoint.clone()),
+                    next: previous.encode(),
+                    updated_at: Some(file.modified_ms),
                 },
+                file,
+                previous.generation_clean,
+                replay,
             );
-            match applied {
-                Ok(stats) => {
-                    merge_stats(&mut report.stats, &stats);
-                    report.batches += 1;
-                    // Replay has a content revision but no physical stamp.
-                    // Credit it once, after the native revision matched.
-                    if previous.snapshot_stamp.is_none() {
-                        report.records += records.len() as u64;
-                        report.payload_bytes += payload_bytes;
-                        instrument.add(Metric::RecordsFramed, records.len() as u64);
-                        instrument.add(Metric::PayloadBytes, payload_bytes);
-                        if let Some(progress) = &opts.progress {
-                            progress.source_bytes(file, payload_bytes);
-                        }
-                    }
-                }
-                Err(StoreError::CheckpointConflict { .. }) => {
-                    report.conflicts += 1;
-                    return Ok(false);
-                }
-                Err(error) => return Err(error.into()),
+            if stamps.full() {
+                stamps.flush(store, opts, instrument, report)?;
             }
         }
-        return Ok(previous.generation_clean);
+        return Ok(());
     }
 
+    stamps.flush(store, opts, instrument, report)?;
+    opts.check_cancelled()?;
     if cursor.active_generation > 0 {
         report.generations_restarted += 1;
     }
@@ -736,9 +767,9 @@ pub(crate) fn apply_snapshot_records(
     }
     if conflicted {
         report.conflicts += 1;
-        return Ok(false);
     }
-    Ok(generation_clean)
+    stamps.finish(file, !conflicted && generation_clean);
+    Ok(())
 }
 
 pub(crate) fn seal_generation(

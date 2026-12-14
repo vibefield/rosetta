@@ -553,6 +553,37 @@ fn the_converged_copies_hold_no_usage_and_their_own_stamps() {
 }
 
 #[test]
+fn search_repairs_only_the_session_whose_usage_changed_an_indexed_time() {
+    use rosetta_store::queries::{projection_state, search_repairs};
+
+    let (mut store, _) = live(
+        &[
+            row(FORK, "b", 0, None, Some(OPUS)),
+            row(ORIGIN, "b", 0, Some(T), Some(OPUS)),
+        ],
+        StreamState::Indexed,
+    );
+    let start = projection_state(store.conn()).unwrap().search_revision;
+    // The first usage fills in the fork's missing timestamp. A token
+    // correction does not affect search. Then the earlier origin claims
+    // the identity and the fork's timestamp returns to NULL.
+    for (owner, tokens, expected) in [(FORK, 1, 1), (FORK, 2, 1), (ORIGIN, 3, 2)] {
+        store
+            .apply(&Batch {
+                ops: vec![usage(owner, "b", T, Some(OPUS), io(tokens, 1), ID_B)],
+                ..Batch::default()
+            })
+            .unwrap();
+        let revision = projection_state(store.conn()).unwrap().search_revision;
+        assert_eq!(revision, start + expected);
+        let repairs = search_repairs(store.conn(), start, revision).unwrap();
+        assert_eq!(repairs.len(), 1);
+        assert_eq!(repairs[0].key, FORK);
+        assert_eq!(repairs[0].revision, revision);
+    }
+}
+
+#[test]
 fn a_copy_landing_first_reports_the_sessions_it_displaced() {
     let lists = per_session();
     let copy_first: Vec<IngestOp> = [2, 1, 0]

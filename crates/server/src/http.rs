@@ -9,6 +9,7 @@
 //! `queries::session_watermark` at first page and answers HTTP 410
 //! (`cursor_expired`) on any mismatch — never a silent rebase.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -1140,22 +1141,20 @@ struct SessionListQuery {
     native_session_id: Option<String>,
 }
 
-/// Comma-separated selector values, trimmed, deduplicated, with blank entries
-/// refused rather than silently matching nothing.
-fn selector_list(raw: &str, name: &str) -> Result<Vec<String>, Failure> {
-    let mut values: Vec<String> = Vec::new();
-    for part in raw.split(',') {
+/// Comma-separated selector values, trimmed, with blank entries refused.
+fn selector_values<'a>(
+    raw: &'a str,
+    name: &'a str,
+) -> impl Iterator<Item = Result<&'a str, Failure>> {
+    raw.split(',').map(move |part| {
         let value = part.trim();
         if value.is_empty() {
             return Err(Failure::bad_request(format!(
                 "{name} must be a comma-separated list of non-blank values"
             )));
         }
-        if !values.iter().any(|known| known == value) {
-            values.push(value.to_owned());
-        }
-    }
-    Ok(values)
+        Ok(value)
+    })
 }
 
 async fn sessions(
@@ -1163,25 +1162,22 @@ async fn sessions(
     Query(query): Query<SessionListQuery>,
 ) -> Result<Json<SessionsResponse>, Failure> {
     let limit = clamp_limit(query.limit, DEFAULT_LIST_LIMIT) as usize;
-    let mut sessions = state.hub.sessions();
-    if let Some(raw) = query.native_session_id.as_deref() {
-        // A native-id lookup answers children as well: the caller resolves the
-        // navigable root through `root_session_id`, and a provider may have
-        // minted the id the caller holds for a delegated child.
-        let natives = selector_list(raw, "native_session_id")?;
-        sessions.retain(|session| natives.contains(&session.native_session_id));
-    } else {
-        // Child sessions are transcript structure, not browseable top-level
-        // history. Parent absence is the authoritative navigation fact; some
-        // native formats reveal an immediate parent before the denormalized root
-        // can be transitively refined. Children remain addressable by id.
-        sessions.retain(|session| session.parent_session_id.is_none());
-    }
-    if let Some(project) = &query.project {
-        sessions.retain(|session| session.project_id.as_deref() == Some(project));
-    }
-    sessions.sort_by(rosetta_core::SessionRow::compare_recent);
-    sessions.truncate(limit);
+    let natives = query
+        .native_session_id
+        .as_deref()
+        .map(|raw| selector_values(raw, "native_session_id").collect::<Result<HashSet<_>, _>>())
+        .transpose()?;
+    let (sessions, _) = state.hub.recent_sessions(limit, |session| {
+        if query.project.is_some() && query.project != session.project_id {
+            return false;
+        }
+        match &natives {
+            // A provider may have minted the id for a delegated child.
+            Some(ids) => ids.contains(session.native_session_id.as_str()),
+            // Parent absence governs browsing even before the root is refined.
+            None => session.parent_session_id.is_none(),
+        }
+    });
     Ok(Json(SessionsResponse { sessions }))
 }
 
@@ -1194,7 +1190,15 @@ fn expand_session_scope(state: &AppState, raw: Option<&str>) -> Result<Vec<Strin
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
-    let requested = selector_list(raw, "sessions")?;
+    // Keep first occurrence order for the search backend.
+    let mut seen = HashSet::new();
+    let mut requested = Vec::new();
+    for id in selector_values(raw, "sessions") {
+        let id = id?;
+        if seen.insert(id) {
+            requested.push(id.to_owned());
+        }
+    }
     if requested.len() > rosetta_search::MAX_SEARCH_SESSIONS {
         return Err(Failure::bad_request(format!(
             "sessions exceeds {} ids",

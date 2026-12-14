@@ -7,8 +7,9 @@ use rusqlite::Connection;
 
 use crate::StoreError;
 
-/// Bump on any DDL or incompatible projection-semantic change. Existing
-/// nonzero versions fail closed.
+/// Bump on any incompatible DDL or projection-semantic change. Existing
+/// nonzero versions fail closed. Additive, optional indexes like
+/// `ingest_cursor_session` can be installed on open without a rebuild.
 ///
 /// 30 (2026-11-05): `html_artifact` keeps the publish's `description` and its
 /// `dropped_files` count (RO-33, RO-34a), and `projection_state` carries the
@@ -494,6 +495,8 @@ DROP INDEX IF EXISTS session_runtime;
 DROP INDEX IF EXISTS task_session;
 DROP INDEX IF EXISTS message_bucket_key;
 DROP INDEX IF EXISTS message_searchable;
+DROP INDEX IF EXISTS message_session_source;
+DROP INDEX IF EXISTS message_turn_end;
 DROP INDEX IF EXISTS timeline_meta_message;
 DROP INDEX IF EXISTS session_usage_bucket_key;
 DROP INDEX IF EXISTS file_edit_session;
@@ -516,6 +519,13 @@ CREATE INDEX IF NOT EXISTS message_bucket_key ON message(
 -- order for the full search scan. Only projected search kinds enter it.
 CREATE INDEX IF NOT EXISTS message_searchable ON message(id, type)
   WHERE type IN ('user', 'agent');
+-- A live append checks for another source in either direction. Keep
+-- message_src for generation sweeps, which know only the cursor.
+CREATE INDEX IF NOT EXISTS message_session_source ON message(session_id, src_cursor);
+-- An older turn page may need the latest recorded end anywhere beyond it.
+-- Sessions with no ends should cost one empty probe per page.
+CREATE INDEX IF NOT EXISTS message_turn_end ON message(session_id, ordinal)
+  WHERE type = 'notice' AND json_extract(detail, '$.notice.type') = 'turn_ended';
 CREATE INDEX IF NOT EXISTS timeline_meta_message ON message(session_id, ordinal)
   WHERE tool_kind IN ('task', 'plan', 'artifact');
 CREATE INDEX IF NOT EXISTS session_usage_bucket_key ON session_usage(
