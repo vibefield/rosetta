@@ -139,6 +139,97 @@ fn a_closed_format_one_family_requires_intact_ledger_projection_and_members() {
 }
 
 #[test]
+fn a_valid_raw_prefix_without_the_active_generation_seal_is_not_a_checkpoint() {
+    use rosetta_capture::{Ledger, LedgerEntry, SegmentCodec, scan_ledger};
+    let home = Home::new();
+    home.write_record_text(r#"{"format":1,"enabled_kinds":["claude-code"]}"#);
+    succeeded(&home.serve_once(&[]));
+    let db = &home.db;
+    let ledger = db.parent().unwrap().join("rosetta.ledger/claude-code");
+    assert_eq!(check(db, None)["stores"][0]["cursors"], 1);
+
+    // Re-encode every raw record but omit the final activation marker. Every surviving
+    // frame is well formed, yet replay cannot activate this cursor's generation.
+    let prefix = home.path().join("prefix");
+    let mut writer = Ledger::open(&prefix)
+        .unwrap()
+        .with_codec(SegmentCodec::Plain);
+    let mut seals = 0;
+    for entry in scan_ledger(&ledger).unwrap().entries {
+        match entry {
+            LedgerEntry::Raw {
+                source,
+                generation,
+                start_offset,
+                payload,
+            } => writer
+                .append_raw_owned(&source, generation, vec![(start_offset, payload)])
+                .unwrap(),
+            LedgerEntry::Meta {
+                schema_version,
+                payload,
+            } => writer.append_meta(schema_version, &payload).unwrap(),
+            LedgerEntry::GenerationComplete { .. } => seals += 1,
+            LedgerEntry::Document { .. } => panic!("unexpected document in basic-chat"),
+        }
+    }
+    assert_eq!(seals, 1);
+    writer.flush().unwrap();
+    drop(writer);
+    let segment = "00000000.rledger";
+    fs::copy(prefix.join(segment), ledger.join(segment)).unwrap();
+    assert_eq!(
+        rosetta_capture::verify_ledger(&ledger)
+            .unwrap()
+            .torn_segments(),
+        0
+    );
+    refused(run(db, None, None), "committed cursor");
+}
+
+#[test]
+fn a_prior_sealed_ledger_cannot_back_a_later_append_in_the_same_generation() {
+    use support::stores::{BASIC_SESSION, transcript};
+
+    let home = Home::new();
+    home.write_record_text(r#"{"format":1,"enabled_kinds":["claude-code"]}"#);
+    succeeded(&home.serve_once(&[]));
+    let db = &home.db;
+    let ledger = db.with_extension("ledger");
+    let saved = home.path().join("saved");
+    copy_tree(&ledger, &saved);
+    let before = check(db, None);
+    let file = transcript(&home.home.join(".claude"), BASIC_SESSION);
+    let mut lines = fs::read_to_string(&file).unwrap();
+    let mut turn: Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+    turn["type"] = json!("user");
+    turn["uuid"] = json!("44444444-4444-4444-4444-444444444444");
+    turn["timestamp"] = json!("2026-08-25T02:35:20.000Z");
+    turn["message"] = json!({"role": "user", "content": "one more turn"});
+    lines.push_str(&turn.to_string());
+    // The tail offset includes both delimiter bytes. The raw payload omits the CR.
+    lines.push_str("\r\n");
+    fs::write(file, lines).unwrap();
+    succeeded(&home.serve_once(&[]));
+    let after = check(db, None);
+    let messages = |report: &Value| report["stores"][0]["messages"].as_u64().unwrap();
+    assert_eq!(messages(&after), messages(&before) + 1);
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let generation: i64 = conn
+        .query_row("SELECT active_generation FROM ingest_cursor", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(generation, 1);
+    drop(conn);
+    fs::rename(&ledger, home.path().join("newer")).unwrap();
+    fs::rename(saved, ledger).unwrap();
+    refused(run(db, None, None), "committed cursor");
+}
+
+#[test]
 fn completed_split_keeps_the_legacy_ledger_and_all_named_projections_verifiable() {
     let home = Home::new();
     let other = home.root("another", &["tool-use"]);

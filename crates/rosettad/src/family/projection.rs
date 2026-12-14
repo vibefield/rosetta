@@ -53,10 +53,67 @@ fn immutable(db: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+struct CursorProof {
+    generation: u64,
+    session: String,
+    stream: String,
+    sealed: bool,
+    pending_end: Option<u64>,
+}
+
+/// Replay activates only a sealed generation. Appends to it have no new seal,
+/// so a clean framed cursor must also have its last committed record. Unclean
+/// streams may have skipped oversized records; snapshots have no tail, and a
+/// newer staged generation's checkpoint says nothing about the active end.
+fn observe(required: &mut BTreeMap<String, CursorProof>, entry: &LedgerEntry) {
+    let (source, generation) = match entry {
+        LedgerEntry::Raw {
+            source, generation, ..
+        }
+        | LedgerEntry::GenerationComplete {
+            source, generation, ..
+        } => (source, *generation),
+        _ => return,
+    };
+    let Some(cursor) = required.get_mut(&source.relative_path) else {
+        return;
+    };
+    if cursor.generation != generation
+        || cursor.session != source.session_id
+        || cursor.stream != source.stream_id
+    {
+        return;
+    }
+    match entry {
+        LedgerEntry::GenerationComplete { .. } => cursor.sealed = true,
+        LedgerEntry::Raw {
+            start_offset,
+            payload,
+            ..
+        } => {
+            // TailCheckpoint counts the delimiter. The ledger stores the payload
+            // alone, and the tailer can strip the CR from a CRLF terminator.
+            let payload_end = start_offset.saturating_add(payload.len() as u64);
+            if matches!(
+                cursor
+                    .pending_end
+                    .and_then(|end| end.checked_sub(payload_end)),
+                Some(1 | 2)
+            ) {
+                cursor.pending_end = None;
+            }
+        }
+        _ => {}
+    }
+    if cursor.sealed && cursor.pending_end.is_none() {
+        required.remove(&source.relative_path);
+    }
+}
+
 /// A valid prefix of a compressed segment can end exactly on a frame
 /// boundary after truncation. Require evidence for every committed cursor,
 /// even when that prefix still contains a perfectly valid metadata batch.
-fn committed(conn: &Connection, id: &str) -> Result<BTreeMap<String, (u64, String)>> {
+fn committed(conn: &Connection, id: &str) -> Result<BTreeMap<String, CursorProof>> {
     let mut cursors = BTreeMap::new();
     let mut stmt = conn.prepare(
         "SELECT path, active_generation, highest_generation, session_id, stream, checkpoint
@@ -79,7 +136,27 @@ fn committed(conn: &Connection, id: &str) -> Result<BTreeMap<String, (u64, Strin
         {
             return Err("inconsistent History cursor generation".into());
         }
-        cursors.insert(path, (active, checkpoint.session_id));
+        let pending_end = if checkpoint.source_generation == active
+            && checkpoint.generation_clean
+            && checkpoint.tail.is_some()
+        {
+            let tail = checkpoint
+                .tail_checkpoint()
+                .ok_or("invalid History cursor tail")?;
+            (tail.committed_offset > 0).then_some(tail.committed_offset)
+        } else {
+            None
+        };
+        cursors.insert(
+            path,
+            CursorProof {
+                generation: active,
+                stream,
+                session: checkpoint.session_id,
+                sealed: false,
+                pending_end,
+            },
+        );
     }
     Ok(cursors)
 }
@@ -153,24 +230,13 @@ pub(super) fn check(
         for runtime in runtimes {
             let mut required = committed(&conn, &runtime.runtime.id)?;
             let evidence = rosetta_capture::ledger::verify_with(&runtime.dir, &mut |entry| {
-                if let LedgerEntry::Raw {
-                    source, generation, ..
-                }
-                | LedgerEntry::GenerationComplete {
-                    source, generation, ..
-                } = entry
-                    && required
-                        .get(&source.relative_path)
-                        .is_some_and(|(active, session)| {
-                            active == generation && *session == source.session_id
-                        })
-                {
-                    required.remove(&source.relative_path);
-                }
+                observe(&mut required, entry);
             })
             .map_err(|_| "cannot decode a History ledger")?;
             if !required.is_empty() {
-                return Err("History ledger is missing a committed cursor generation".into());
+                return Err(
+                    "History ledger is missing a committed cursor generation seal or tail".into(),
+                );
             }
             if evidence.torn_segments() != 0
                 || evidence
