@@ -4602,6 +4602,29 @@ creation/compression was excluded. This small warm-filesystem measurement is
 not an estimate for a full user archive or long shared prefixes. Reproduce with
 `cargo test --release -p rosetta-pipeline --test codex_storage frozen_representation_benchmark -- --ignored --nocapture`.
 
+### Managed capture scratch
+
+A supervisor can launch one daemon per attachment with
+`rosettad serve --db D/data/rosetta.db --scratch-root D/work/history`. Both
+directories must already exist and both paths must be absolute. The supervisor
+owns the private directories and their permissions. The optional scratch flag
+applies to legacy and named stores and is accepted by `rebuild` too. Startup
+verifies the directory and a write probe before discovery. A managed
+`serve --json` reports `capture_scratch: 1` in its ready event. A host that
+requested capture scratch must refuse a child without this acknowledgment. All capture workers use this binding for decoded
+transcript spools and private SQLite source snapshots. The existing 64 GiB
+decoded-source limit still applies. A missing or replaced scratch directory
+fails the next allocation. No fallback or root creation occurs. Standalone
+invocations without the flag retain the platform temporary directory.
+
+Hold the attachment private for the child's lifetime. Stop the child and
+confirm exit before moving data or changing any root. The handle checks detect
+persistent replacement. They do not provide a hostile-filesystem sandbox or
+a disk reservation. Pass temporary-directory environment variables for other
+libraries separately. SQLite internal spills and other growth still need
+independent accounting. Keep enrollment, auth and announcements in the
+supervisor's profile. The database location does not retarget source discovery.
+
 ### The daemon's footprint, and the room's import sign (2026-11-23)
 
 `/api/status` carries two additive blocks on `daemon`, unknown from older daemons.
@@ -4619,6 +4642,17 @@ the last walk and, when that is due, wakes one utility-QoS thread. A walk waits
 fifty times its own duration behind the last, never less than 5 s nor more than
 60 s, so a walk of up to 1.2 s costs at most 2% of one thread (a longer one waits
 60 s and costs more); nobody asking means no walk.
+
+A named store also charges its own recovery archives to `archive_bytes`.
+The format-1 store never walks unrelated siblings. A missing or replaced store
+parent, or an I/O error during a walk, makes the next sample unknown. Missing
+optional trees on a present store still count zero. Hard links across categories
+within a store count once on Unix. On non-Unix platforms these figures use
+file lengths. A separate inventory must account for scratch and files shared
+between stores. The legacy split's remnant and copy estimate retain logical
+lengths. An incomplete measurement leaves the remnant size unknown and blocks
+a measured split. The split probes caller-available bytes on the destination
+with statfs on macOS, statvfs on Linux and GetDiskFreeSpaceExW on Windows.
 
 The room's R11 host input (`importSign`) hands a host that draws the import's sign
 in its own chrome the room's reading of it as plain data (`ImportSign`: tone, step,

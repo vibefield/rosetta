@@ -250,6 +250,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), String> {
 /// to the last closing line, is [`engine::run`].
 pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
     let db = flags.db.clone().ok_or("serve needs --db PATH")?;
+    // Both single-store and format-2 service pass through here, before
+    // discovery, startup recovery, database creation and listener readiness.
+    flags.configure_scratch(&db)?;
     // The starter-slice budget is the tunable under sweep: unset = the
     // blessed default, `--slice-budget 0` = whole files, anything else = a
     // byte target with the default record floor.
@@ -527,6 +530,11 @@ fn announce_ready(
                 "origins": auth.extra_origins(),
             },
         });
+        if flags.scratch_root.is_some() {
+            // Acknowledge only this binding. Never put a local path or an
+            // unimplemented capacity/lease protocol on the ready line.
+            ready["capture_scratch"] = serde_json::json!(1);
+        }
         if let Some(guard) = &announcement {
             ready["announce"] = serde_json::Value::from(guard.path().display().to_string());
         }

@@ -11,6 +11,7 @@ pub mod document;
 pub mod input;
 pub mod ledger;
 mod recompress;
+mod scratch;
 pub mod segment;
 pub mod segment_index;
 pub mod sqlite;
@@ -29,6 +30,7 @@ pub use ledger::{
     visit as visit_ledger, visit_segments as visit_ledger_segments,
 };
 pub use recompress::{RecompressOutcome, recompress_segment, recompress_segment_controlled};
+pub use scratch::configure_scratch_root;
 pub use segment::{FrameCompressor, SMALLEST_COMPRESSED_BATCH, SegmentCodec, sniff_segment};
 pub use segment_index::{
     IndexedSource, SegmentFilter, SegmentIndexLine, candidate_segments, rebuild_segment_index,

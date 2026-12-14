@@ -134,8 +134,9 @@ pub fn is_db_sidecar(relative_path: &str) -> bool {
 
 /// A stable private copy of one database, queryable until dropped.
 pub struct DbSnapshot {
-    _dir: tempfile::TempDir,
+    // Drop the connection before removing its directory, including on Windows.
     conn: rusqlite::Connection,
+    _dir: tempfile::TempDir,
     stamp: DbStamp,
 }
 
@@ -151,7 +152,7 @@ pub fn snapshot(db_path: &Path) -> Result<SnapshotOutcome, CaptureError> {
     let Some(stamp) = db_stamp(db_path)? else {
         return Ok(SnapshotOutcome::Missing);
     };
-    let dir = tempfile::TempDir::new()
+    let dir = crate::scratch::snapshot_dir()
         .map_err(|error| io_error("creating snapshot dir for", db_path, error))?;
     let copy = dir.path().join("snapshot.db");
     let source = match rusqlite::Connection::open_with_flags(

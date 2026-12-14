@@ -1477,6 +1477,7 @@ dependencies = [
  "blake3",
  "notify",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
@@ -1666,12 +1667,14 @@ dependencies = [
  "rosetta-server",
  "rosetta-store",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tower",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

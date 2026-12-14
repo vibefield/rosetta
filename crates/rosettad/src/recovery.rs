@@ -22,7 +22,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 const RECOVERY_FORMAT: u64 = 1;
-const RECOVERY_ROOT: &str = "recovery";
+pub(crate) const RECOVERY_ROOT: &str = "recovery";
 const PERMANENT_MANIFEST: &str = "recovery.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

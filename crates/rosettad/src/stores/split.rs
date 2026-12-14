@@ -61,6 +61,10 @@
 //! with less room than the old set's size copies nothing that start, so a
 //! disk is never filled by a copy that cannot finish.
 
+#[path = "space.rs"]
+mod space;
+use space::{folder_bytes, free_bytes};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,8 +252,11 @@ fn folder_holds_anything(folder: &Path) -> bool {
 
 impl Split {
     fn new(db: &Path, record: &Record, builds: BTreeSet<String>, phase: Phase) -> Self {
-        let legacy_bytes = (phase == Phase::Kept)
-            .then(|| folder_bytes(&LegacyPaths::of(db, &legacy_ledger(db)).folder));
+        let legacy_bytes = if phase == Phase::Kept {
+            folder_bytes(&LegacyPaths::of(db, &legacy_ledger(db)).folder).ok()
+        } else {
+            None
+        };
         Self {
             db: db.to_path_buf(),
             legacy_ledger: legacy_ledger(db),
@@ -415,7 +422,7 @@ impl Split {
         // old set, which stays until the end: a volume with less room than
         // the old set's size copies nothing this start.
         if let Some(free) = free
-            && let Err(short) = room(self.old_set_bytes(), free)
+            && let Err(short) = self.old_set_bytes().and_then(|needed| room(needed, free))
         {
             println!(
                 "split: {short}; nothing is copied this start, the old index stays served, and the next start measures again"
@@ -528,9 +535,8 @@ impl Split {
         for (name, error) in &copied.failed {
             let begun = StorePaths::of(&self.db, name).ledger;
             let freed = if begun.is_dir() {
-                let bytes = folder_bytes(&begun);
                 match std::fs::remove_dir_all(&begun) {
-                    Ok(()) => format!("; what it had copied is removed ({bytes} bytes freed)"),
+                    Ok(()) => "; what it had copied is removed".to_string(),
                     Err(remove) => {
                         format!(
                             "; what it had copied stays at {}: {remove}",
@@ -661,11 +667,11 @@ impl Split {
             .and_then(|()| std::fs::rename(&temp, root.join(SPLIT_FILE)))
             .map_err(|error| format!("writing {}: {error}", root.join(SPLIT_FILE).display()))?;
         sync_directory(&root)?;
-        let bytes = folder_bytes(&legacy.folder);
+        let bytes = folder_bytes(&legacy.folder).ok();
         let mut state = self.state();
         state.phase = Phase::Done;
         state.unassigned = unassigned;
-        state.legacy_bytes = Some(bytes);
+        state.legacy_bytes = bytes;
         println!(
             "milestone: split-done stores={} unassigned_sessions={unassigned}",
             stores.len()
@@ -768,26 +774,19 @@ impl Split {
     /// The bytes of the old set the stores are built from (the projection
     /// with its sidecars, the ledger, the search sidecar, the media members),
     /// wherever each part is now. A staged generation is not copied.
-    fn old_set_bytes(&self) -> u64 {
+    fn old_set_bytes(&self) -> Result<u64, String> {
         let staged = crate::cold_stage::staged_path(&self.legacy_ledger).ok();
         LegacyPaths::of(&self.db, &self.legacy_ledger)
             .moves
             .iter()
             .filter(|(from, _)| staged.as_ref() != Some(from))
-            .map(|(from, to)| {
-                let part = if std::fs::symlink_metadata(from).is_ok() {
-                    from
-                } else {
-                    to
-                };
-                match std::fs::metadata(part) {
-                    Ok(meta) if meta.is_dir() => folder_bytes(part),
-                    Ok(meta) => meta.len(),
-                    Err(_) => 0,
-                }
+            .try_fold(0_u64, |total, (from, to)| {
+                space::part_bytes(from, to)
+                    .map(|bytes| total.saturating_add(bytes))
+                    .map_err(|error| format!("measuring {}: {error}", from.display()))
             })
-            .sum()
     }
+
     /// Every session id a store folder's projection holds.
     fn held_sessions(&self) -> BTreeSet<String> {
         let mut held = BTreeSet::new();
@@ -904,25 +903,6 @@ pub(crate) fn room(needed: u64, free: u64) -> Result<(), String> {
     ))
 }
 
-/// The bytes free to this user on the volume that holds `path`, where the
-/// platform says (macOS); elsewhere unknown, and the copy is not measured.
-#[cfg(target_os = "macos")]
-fn free_bytes(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    // SAFETY: `path` is NUL-terminated and outlives the call; `stat` is a
-    // plain C struct the call fills.
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    Some(stat.f_bavail.saturating_mul(u64::from(stat.f_bsize)))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn free_bytes(_path: &Path) -> Option<u64> {
-    None
-}
 /// How a part of the old set was read for the count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Read {
@@ -1151,22 +1131,6 @@ fn write<T>(
         failed.insert(store, error.to_string());
         ledgers.remove(&store);
     }
-}
-
-/// The bytes of every file under `folder`.
-fn folder_bytes(folder: &Path) -> u64 {
-    std::fs::read_dir(folder)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => folder_bytes(&entry.path()),
-                    Ok(_) => entry.metadata().map_or(0, |meta| meta.len()),
-                    Err(_) => 0,
-                })
-                .sum()
-        })
-        .unwrap_or(0)
 }
 
 fn sync_directory(path: &Path) -> Result<(), String> {

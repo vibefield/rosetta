@@ -208,8 +208,8 @@ impl InputSource {
                 cancel: None,
             }));
         }
-        let mut spool =
-            tempfile::tempfile().map_err(|e| io_error("creating decoded spool", root, e))?;
+        let mut spool = crate::scratch::decoded_spool()
+            .map_err(|e| io_error("creating decoded spool", root, e))?;
         if self.prefix.len() > 32 * 1024 * 1024 {
             return Err(CaptureError::LimitExceeded(
                 "transcript prefix exceeds 32 MiB".into(),
