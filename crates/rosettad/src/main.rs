@@ -110,6 +110,8 @@ mod publication;
 mod recovery;
 mod runtime_ledger;
 mod serve;
+#[cfg(all(test, unix))]
+mod split_reload;
 mod stores;
 #[cfg(test)]
 mod test_support;

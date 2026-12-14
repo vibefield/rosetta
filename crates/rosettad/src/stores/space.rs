@@ -117,6 +117,20 @@ pub(super) fn free_bytes(_path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_a_legacy_ledger_refuses_the_copy_before_it_can_block() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(temp.path().join("999999.rledger"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(folder_bytes(temp.path()).is_err());
+    }
+
     #[test]
     fn incomplete_measurement_is_unknown_and_moved_parts_count_once() {
         let temp = tempfile::tempdir().unwrap();

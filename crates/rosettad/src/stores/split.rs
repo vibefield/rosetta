@@ -389,6 +389,8 @@ impl Split {
         println!(
             "split: copying the old ledger into the stores, in the build turn of store {turn:?}"
         );
+        #[cfg(all(test, unix))]
+        crate::split_reload::wait_for_reload(&self.db);
         let selections: Vec<(String, RecordSelection)> = record
             .stores
             .iter()

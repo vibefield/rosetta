@@ -154,14 +154,31 @@ impl Home {
 
     /// `rosettad serve` over this home and record, on a free port.
     pub fn serve(&self, extra: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rosettad"));
+        let mut args = vec![
+            "--db",
+            self.db.to_str().unwrap(),
+            "--home",
+            self.home.to_str().unwrap(),
+            "--enroll",
+            self.record.to_str().unwrap(),
+            "--addr",
+            "127.0.0.1:0",
+        ];
+        args.extend_from_slice(extra);
+        if let Some(binary) = option_env!("CARGO_BIN_EXE_rosettad") {
+            let mut command = Command::new(binary);
+            command.arg("serve").args(args);
+            return command;
+        }
+        // Split reload tests run cmd_serve in a child of the unit test
+        // executable so the copy barrier is absent from the shipping binary.
+        let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .arg("serve")
-            .args(["--db", self.db.to_str().unwrap()])
-            .args(["--home", self.home.to_str().unwrap()])
-            .args(["--enroll", self.record.to_str().unwrap()])
-            .args(["--addr", "127.0.0.1:0"])
-            .args(extra);
+            .args(["--exact", "split_reload::child", "--nocapture"])
+            .env(
+                "ROSETTA_TEST_SPLIT_ARGS",
+                serde_json::to_string(&args).unwrap(),
+            );
         command
     }
 
