@@ -324,11 +324,6 @@ impl Daemon {
         ids
     }
 
-    /// The daemon's process id.
-    pub fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
     /// The exit status once the daemon has exited within `limit`, else `None`.
     pub fn exited_within(&mut self, limit: Duration) -> Option<ExitStatus> {
         let deadline = Instant::now() + limit;
@@ -343,8 +338,8 @@ impl Daemon {
         }
     }
 
-    /// Ask the daemon to drain, then wait for exit within the ceiling.
-    pub fn interrupt(mut self) -> ExitStatus {
+    /// Request the same graceful shutdown that a managed daemon receives on this OS.
+    pub fn request_stop(&mut self) {
         #[cfg(windows)]
         drop(self.child.stdin.take().expect("supervisor pipe"));
         #[cfg(not(windows))]
@@ -355,6 +350,11 @@ impl Daemon {
                 .unwrap();
             assert!(sent.success());
         }
+    }
+
+    /// Ask the daemon to drain, then wait for exit within the ceiling.
+    pub fn interrupt(mut self) -> ExitStatus {
+        self.request_stop();
         let deadline = Instant::now() + CEILING;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
