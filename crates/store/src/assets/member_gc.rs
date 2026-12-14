@@ -97,6 +97,36 @@ pub fn prune_unreferenced_members(conn: &Connection, projection: &Path) -> Resul
     Ok(doomed.len() as u64)
 }
 
+/// Check every referenced canonical member of a closed projection. Logical
+/// URLs never supply a path until the filename matches the member grammar.
+/// The caller has already validated the tree and excluded symlinks.
+pub fn verify_referenced_members(conn: &Connection, projection: &Path) -> Result<u64, StoreError> {
+    let root = super::asset_root(projection);
+    let live = named_members(conn, &root)?;
+    let mut checked = 0;
+    for name in live {
+        // Some document links describe rendition caches or non-member URLs.
+        if !is_member_name(&name) {
+            continue;
+        }
+        let path = root.join(&name);
+        if !path.symlink_metadata()?.is_file() {
+            return Err(StoreError::AssetInvalid {
+                message: "invalid canonical member".into(),
+            });
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(std::fs::File::open(path)?)?;
+        if hash.finalize().to_hex().as_str() != &name[..64] {
+            return Err(StoreError::AssetInvalid {
+                message: "canonical member failed its content hash".into(),
+            });
+        }
+        checked += 1;
+    }
+    Ok(checked)
+}
+
 /// Whether `name` is a member's: a digest, then one extension of the member
 /// table, and nothing more.
 fn is_member_name(name: &str) -> bool {
@@ -202,6 +232,33 @@ fn collect_urls(value: &serde_json::Value, live: &mut BTreeSet<String>, pending:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_check_follows_referenced_pages_and_rejects_corrupt_or_missing_members() {
+        let temp = tempfile::tempdir().unwrap();
+        let projection = temp.path().join("test.db");
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE html_artifact (asset TEXT);
+            CREATE TABLE message (id INTEGER, detail TEXT, tool_detail TEXT);
+            CREATE TABLE workflow_run (detail TEXT);",
+        )
+        .unwrap();
+        let bytes = b"<!doctype html><title>Private</title>";
+        let digest = blake3::hash(bytes).to_hex();
+        let asset = serde_json::json!({"digest":digest.as_str()});
+        db.execute("INSERT INTO html_artifact VALUES (?1)", [asset.to_string()])
+            .unwrap();
+        assert!(verify_referenced_members(&db, &projection).is_err());
+        let root = super::super::asset_root(&projection);
+        std::fs::create_dir(&root).unwrap();
+        let page = root.join(format!("{digest}.html"));
+        std::fs::write(&page, bytes).unwrap();
+        assert_eq!(verify_referenced_members(&db, &projection).unwrap(), 1);
+        std::fs::write(&page, b"corrupt").unwrap();
+        assert!(verify_referenced_members(&db, &projection).is_err());
+        assert_eq!(std::fs::read(page).unwrap(), b"corrupt");
+    }
 
     #[test]
     fn a_member_name_is_a_digest_and_one_extension_of_the_table() {

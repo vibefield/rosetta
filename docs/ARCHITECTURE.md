@@ -5157,6 +5157,58 @@ next start, while the others go live.
 moved), and no reverse path exists. A data root an older daemon must read again is restored from
 a copy taken before the first start of the record of stores.
 
+### Closed History checkpoint and relocation
+
+The caller must stop History writers and keep both roots private throughout
+the handoff. These commands are local maintenance operations. They never launch
+a daemon, access an enrolled agent root or apply deletion requests.
+
+1. Run `rosettad verify-family --db /old/data/rosetta.db --enroll /local/enrollment.json --json`.
+   The projection and enrollment paths must be absolute with real parent
+   directories. Omit `--enroll` only when no record is being handed off.
+   Keep the same choice and the same record bytes for every check.
+2. Require exit zero and one complete version-1 JSON report. Copy the
+   report's `entries` from beside `--db` to a fresh, private destination.
+   Names are top-level, relative and owned by History. Leave unrelated profile
+   data and daemon credentials in place. The report excludes the home lock.
+   SQLite `store.db.lock` files under named stores have no durable state and
+   may be omitted. Do not drop archives, retired stores or media.
+3. Verify the source again and require the same `digest` before cutover.
+   A cold-control receipt binds absolute paths. Once the private destination
+   has its final pathname, run `rosettad rebind-family --db /new/data/rosetta.db
+   --enroll /local/enrollment.json --expect-digest SOURCE_DIGEST --json`.
+   The expected digest must come from the trusted, verified source report or
+   an authenticated backup. This command writes only the staged controls,
+   after matching the exact family digest. If interrupted, preserve the
+   source and create a new private copy to retry.
+4. Require the original `contentDigest`, then repeat `verify-family` on the
+   destination and require its digest to match the post-rebind report. Only
+   then may the caller switch the local binding. Keep the source retained.
+   Enrollment validation covers structure, selections and store membership.
+   Reconnecting sources, establishing identity and reconciling newer
+   tombstones remain explicit host decisions.
+
+The digest commits to the enrollment bytes when supplied and a sorted
+sequence of length-delimited relative entry names, types and BLAKE3 file
+hashes. `contentDigest` normalizes the binding of each live cold-control
+record. Every other file, including archives and the search index, retains
+its exact bytes. The verifier checks present writer lock databases without
+creating any. It verifies the active projection schema, canonical readiness,
+SQLite integrity and foreign keys, member hashes, ledger frames and evidence
+for committed cursor generations. An optional enrollment names active stores.
+Other retained stores are checked too. Missing projections, pending recovery,
+split or deletion, a nonempty SQLite WAL or rollback journal, a torn segment,
+unsupported entries and an observed change during verification all block
+handoff. Recover on the original compatible owner before retrying.
+
+A fresh family can be empty. A verifier cannot prove a never-observed store
+once existed. Compare against the host's protected catalog and any previous
+checkpoint evidence. The commands assume a private, stable local filesystem.
+A read transaction on an existing writer lock covers the verification itself.
+It cannot stop another process from creating a new writer after the command
+exits. Portable export of other schemas or incompatible platform paths
+requires an independent import step.
+
 ### Notes for this release
 
 - `ingest_cursor_session` (an index over the cursors by session, above under the exact

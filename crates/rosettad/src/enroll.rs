@@ -156,8 +156,18 @@ impl Enrollment {
         registry: &[&'static dyn AgentAdapter],
         home: &Path,
     ) -> Result<Self, String> {
-        // Format 2 is read by `stores::load`, for `serve` alone; every other
-        // command refuses it here.
+        Self::parse_with_probes(text, path, registry, home, true)
+    }
+
+    /// A closed checkpoint validates the record without consulting the machine's
+    /// original source roots. Only live enrollment may inspect those paths.
+    pub(crate) fn parse_with_probes(
+        text: &str,
+        path: &Path,
+        registry: &[&'static dyn AgentAdapter],
+        home: &Path,
+        probe: bool,
+    ) -> Result<Self, String> {
         match enrollment_format(text, path)? {
             ENROLLMENT_FORMAT => {}
             ENROLLMENT_FORMAT_2 => {
@@ -201,13 +211,15 @@ impl Enrollment {
                     "data_root must be an absolute path (`~` forms are refused)".to_string(),
                 ));
             }
-            match std::fs::metadata(root) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => return Err(entry("data_root is not a directory".to_string())),
-                Err(error) => {
-                    return Err(entry(format!(
-                        "data_root is not an existing directory ({error}); the supervisor enrolls a root after creating it"
-                    )));
+            if probe {
+                match std::fs::metadata(root) {
+                    Ok(metadata) if metadata.is_dir() => {}
+                    Ok(_) => return Err(entry("data_root is not a directory".to_string())),
+                    Err(error) => {
+                        return Err(entry(format!(
+                            "data_root is not an existing directory ({error}); the supervisor enrolls a root after creating it"
+                        )));
+                    }
                 }
             }
             for (earlier_index, earlier) in runtimes.iter().enumerate() {

@@ -13,6 +13,8 @@
 //!   rosettad rebuild --db PATH --enroll FILE --store NAME [--scratch-root DIR]
 //!   rosettad ledger compact --db PATH [--ledger DIR] [--level N] [--long]
 //!   rosettad ledger verify --db PATH | --ledger DIR [--json]
+//!   rosettad verify-family --db PATH [--enroll FILE] --json
+//!   rosettad rebind-family --db PATH [--enroll FILE] --expect-digest HEX --json
 //!
 //! `ingest` implies consent for the selected agents (the CLI user asked);
 //! the app flow instead runs `discover`, asks, and flips `enabled` itself.
@@ -93,6 +95,7 @@ mod cold_stage;
 mod cold_stream;
 mod engine;
 mod enroll;
+mod family;
 mod footprint;
 mod image_renditions;
 mod ingest_metrics;
@@ -151,9 +154,11 @@ fn main() -> ExitCode {
         Some("serve") => serve::cmd_serve(&args[1..]),
         Some("rebuild") => cmd_rebuild(&args[1..]),
         Some("ledger") => ledger_cmd::cmd_ledger(&args[1..]),
+        Some("verify-family") => family::run(&args[1..], false),
+        Some("rebind-family") => family::run(&args[1..], true),
         _ => {
             eprintln!(
-                "usage: rosettad <discover|sources|streams|meta|brutal-ingest|ingest|watch|serve|rebuild|ledger> [options]"
+                "usage: rosettad <discover|sources|streams|meta|brutal-ingest|ingest|watch|serve|rebuild|ledger|verify-family|rebind-family> [options]"
             );
             eprintln!("  discover [--home DIR] [--agent KIND ...] [--json]");
             eprintln!("  sources [--home DIR] [--agent KIND ...] [--json]");
@@ -179,6 +184,8 @@ fn main() -> ExitCode {
                 "  ledger compact --db PATH [--ledger DIR] [--level N] [--long] [--force] [--dry-run] [--json]"
             );
             eprintln!("  ledger verify --db PATH | --ledger DIR [--json]");
+            eprintln!("  verify-family --db PATH [--enroll FILE] --json");
+            eprintln!("  rebind-family --db PATH [--enroll FILE] --expect-digest HEX --json");
             eprintln!(
                 "  (ingest and watch keep a raw ledger at <db>.ledger/ unless --ledger overrides)"
             );

@@ -225,6 +225,43 @@ fn create_plan(
     Ok(plan)
 }
 
+/// Validate preserved incomplete archives without replaying them. A recovery
+/// directory is a mixed-profile sibling, so only a complete, owned archive may
+/// be selected for a vault move.
+pub(crate) fn verify_archives(db: &Path, ledger: &Path) -> Result<u64, String> {
+    let root = artifact_parent(db)?.join(RECOVERY_ROOT);
+    let mut count = 0;
+    for archive in std::fs::read_dir(root).map_err(|e| e.to_string())? {
+        let archive = archive.map_err(|e| e.to_string())?.path();
+        let manifest = archive.join(PERMANENT_MANIFEST);
+        if !archive.is_dir()
+            || !manifest.is_file()
+            || manifest.metadata().map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024
+        {
+            return Err("incomplete recovery archive".into());
+        }
+        let plan = read_plan(&manifest, db, ledger)?;
+        if archive.file_name() != Some(plan.recovery_id.as_ref())
+            || !plan.recovery_id.starts_with("incomplete-")
+        {
+            return Err("unexpected recovery archive".into());
+        }
+        let mut names = plan.artifacts.into_iter().collect::<BTreeSet<_>>();
+        names.insert(PERMANENT_MANIFEST.to_string());
+        for part in std::fs::read_dir(&archive).map_err(|e| e.to_string())? {
+            let part = part.map_err(|e| e.to_string())?;
+            if !names.remove(part.file_name().to_string_lossy().as_ref()) {
+                return Err("unowned recovery archive entry".into());
+            }
+        }
+        if !names.is_empty() {
+            return Err("missing recovery archive entries".into());
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 fn read_plan(marker: &Path, db: &Path, ledger: &Path) -> Result<RecoveryPlan, String> {
     let bytes = std::fs::read(marker)
         .map_err(|error| format!("reading recovery marker {}: {error}", marker.display()))?;

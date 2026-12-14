@@ -1,0 +1,224 @@
+//! Read closed projections without opening the migrating writer or a live
+//! source. A non-empty journal is a recovery decision for the original owner.
+use rosetta_capture::LedgerEntry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+
+use super::Result;
+use super::tree::Tree;
+use crate::stores::paths::StorePaths;
+use crate::{ledger_runtimes, sidecar};
+
+/// Every Rosetta writer holds BEGIN EXCLUSIVE on its separate .lock database.
+/// A read transaction here competes with that writer without creating files.
+/// Only the owner can exclude a new writer where no lock file exists yet.
+pub(super) fn fence(db: &Path, tree: &Tree) -> Result<Option<Connection>> {
+    let path = sidecar(db, ".lock");
+    if !tree.present(&path) {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::ZERO)?;
+    conn.execute_batch("BEGIN; SELECT count(*) FROM sqlite_schema;")
+        .map_err(|_| "History is busy or the projection lock is damaged")?;
+    Ok(Some(conn))
+}
+
+/// SQLite's URI path parser must never treat a filename as a query string.
+/// immutable is safe only after excluding writers and pending WAL state.
+fn immutable(db: &Path) -> Result<Connection> {
+    let path = db.to_str().ok_or("invalid projection path")?;
+    #[cfg(windows)]
+    let path = format!(
+        "/{}",
+        path.strip_prefix(r"\\?\")
+            .unwrap_or(path)
+            .replace('\\', "/")
+    );
+    let path = path
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23");
+    let conn = Connection::open_with_flags(
+        format!("file:{path}?mode=ro&immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;",
+    )?;
+    Ok(conn)
+}
+
+/// A valid prefix of a compressed segment can end exactly on a frame
+/// boundary after truncation. Require evidence for every committed cursor,
+/// even when that prefix still contains a perfectly valid metadata batch.
+fn committed(conn: &Connection, id: &str) -> Result<BTreeMap<String, (u64, String)>> {
+    let mut cursors = BTreeMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT path, active_generation, highest_generation, session_id, stream, checkpoint
+         FROM ingest_cursor WHERE runtime_id=?1 AND active_generation>0",
+    )?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let active: u64 = row.get(1)?;
+        let highest: u64 = row.get(2)?;
+        let session: Option<String> = row.get(3)?;
+        let stream: String = row.get(4)?;
+        let encoded: String = row.get(5)?;
+        let checkpoint = rosetta_pipeline::PipeCheckpoint::decode(&encoded)
+            .ok_or("invalid History cursor checkpoint")?;
+        if highest < active
+            || checkpoint.source_generation > highest
+            || checkpoint.stream_id != stream
+            || session.is_some_and(|s| s != checkpoint.session_id)
+        {
+            return Err("inconsistent History cursor generation".into());
+        }
+        cursors.insert(path, (active, checkpoint.session_id));
+    }
+    Ok(cursors)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StoreReport {
+    pub(super) name: String,
+    pub(super) enrolled: Option<bool>,
+    pub(super) archives: u64,
+    schema: i64,
+    sessions: u64,
+    messages: u64,
+    cursors: u64,
+    members: u64,
+    runtimes: u64,
+    segments: u64,
+    ledger_entries: u64,
+}
+
+pub(super) fn check(
+    paths: &StorePaths,
+    tree: &Tree,
+    record: Option<&crate::stores::Record>,
+    name: &str,
+) -> Result<StoreReport> {
+    let db = &paths.db;
+    if !tree.present(db) || !db.is_file() {
+        return Err("missing History projection".into());
+    }
+    for ext in ["-wal", "-journal"] {
+        let path = sidecar(db, ext);
+        if tree.present(&path) && (!path.is_file() || path.metadata()?.len() > 0) {
+            return Err("checkpoint the pending SQLite journal on the original host first".into());
+        }
+    }
+    if tree.present(&sidecar(db, ".restart.json"))
+        || tree.present(&crate::cold_stage::staged_path(&paths.ledger)?)
+    {
+        return Err("finish pending History recovery before taking a checkpoint".into());
+    }
+    let conn = immutable(db)?;
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, u64>(0));
+    let schema: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if schema != rosetta_store::schema::SCHEMA_VERSION {
+        return Err("unsupported History schema; verify using its compatible daemon".into());
+    }
+    if count("SELECT canonical_ready FROM projection_state WHERE singleton=1")? != 1 {
+        return Err("History projection has not finished ingestion".into());
+    }
+    let check: String = conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    if check != "ok" || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err("projection failed SQLite integrity checks".into());
+    }
+    let sessions = count("SELECT count(*) FROM session")?;
+    let messages = count("SELECT count(*) FROM message")?;
+    let cursors = count("SELECT count(*) FROM ingest_cursor")?;
+    let members = rosetta_store::assets::verify_referenced_members(&conn, db)
+        .map_err(|_| "a referenced History member is missing or corrupt")?;
+
+    let mut runtime_ids = BTreeSet::new();
+    let mut segments = 0;
+    let mut ledger_entries = 0;
+    if tree.present(&paths.ledger) {
+        let runtimes = ledger_runtimes(
+            &paths.ledger,
+            &crate::registry(),
+            record.and_then(|r| r.format1.as_ref()),
+        )
+        .map_err(|_| "invalid History ledger runtime stamp")?;
+        for runtime in runtimes {
+            let mut required = committed(&conn, &runtime.runtime.id)?;
+            let evidence = rosetta_capture::ledger::verify_with(&runtime.dir, &mut |entry| {
+                if let LedgerEntry::Raw {
+                    source, generation, ..
+                }
+                | LedgerEntry::GenerationComplete {
+                    source, generation, ..
+                } = entry
+                    && required
+                        .get(&source.relative_path)
+                        .is_some_and(|(active, session)| {
+                            active == generation && *session == source.session_id
+                        })
+                {
+                    required.remove(&source.relative_path);
+                }
+            })
+            .map_err(|_| "cannot decode a History ledger")?;
+            if !required.is_empty() {
+                return Err("History ledger is missing a committed cursor generation".into());
+            }
+            if evidence.torn_segments() != 0
+                || evidence
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| s.sequence != i as u64)
+            {
+                return Err("torn or discontinuous History ledger".into());
+            }
+            if !evidence.segments.is_empty() && evidence.tally.entries > 0 {
+                runtime_ids.insert(runtime.runtime.id);
+            }
+            segments += evidence.segments.len() as u64;
+            ledger_entries += evidence.tally.entries;
+        }
+    }
+    if ledger_entries == 0 && (cursors > 0 || sessions > 0 || messages > 0 || members > 0) {
+        return Err("History projection has no supporting raw evidence".into());
+    }
+    let mut query = conn.prepare(
+        "SELECT DISTINCT runtime_id FROM ingest_cursor
+         UNION SELECT DISTINCT runtime_id FROM session",
+    )?;
+    for id in query.query_map([], |r| r.get::<_, String>(0))? {
+        if !runtime_ids.contains(&id?) {
+            return Err("missing runtime ledger for History rows".into());
+        }
+    }
+    let archives = if paths.folder.is_some()
+        && tree.present(&db.parent().unwrap().join(crate::recovery::RECOVERY_ROOT))
+    {
+        crate::recovery::verify_archives(db, &paths.ledger)
+            .map_err(|_| "invalid History recovery archive")?
+    } else {
+        0
+    };
+    Ok(StoreReport {
+        name: name.to_owned(),
+        enrolled: record.map(|r| r.store(name).is_some()),
+        archives,
+        schema,
+        sessions,
+        messages,
+        cursors,
+        members,
+        runtimes: runtime_ids.len() as u64,
+        segments,
+        ledger_entries,
+    })
+}
