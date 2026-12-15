@@ -15,7 +15,8 @@
 //! journal, and a cold build's copy while publication writes it), search
 //! (`<projection>.search`) and media (`<projection>.assets`). Sizes are the
 //! blocks allocated on disk, as `du` counts them, each inode once. A path that
-//! does not exist counts zero; one that vanishes mid-walk is skipped.
+//! does not exist counts zero when optional. A missing or replaced store
+//! parent or an incomplete walk invalidates the entire measurement.
 
 use std::collections::HashSet;
 use std::fs::Metadata;
@@ -40,6 +41,8 @@ const PACE: u32 = 50;
 /// Where each part lives.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FootprintPaths {
+    parent: PathBuf,
+    identity: Option<Arc<same_file::Handle>>,
     pub(crate) record: Vec<PathBuf>,
     pub(crate) archive: Vec<PathBuf>,
     pub(crate) search: Vec<PathBuf>,
@@ -61,7 +64,10 @@ impl FootprintPaths {
             crate::sidecar(db, "-journal"),
         ];
         archive.extend(cold_copy.map(Path::to_path_buf));
+        let parent = crate::projection_parent(db).to_path_buf();
         Self {
+            identity: same_file::Handle::from_path(&parent).ok().map(Arc::new),
+            parent,
             record,
             archive,
             search: vec![crate::sidecar(db, ".search")],
@@ -69,15 +75,35 @@ impl FootprintPaths {
         }
     }
 
-    /// One walk of every part.
-    pub(crate) fn measure(&self) -> DaemonStorage {
-        DaemonStorage {
-            record_bytes: allocated(&self.record),
-            archive_bytes: allocated(&self.archive),
-            search_bytes: allocated(&self.search),
-            media_bytes: allocated(&self.media),
-            measured_at: now_ms(),
+    /// A named store owns its entire recovery directory. The format-1
+    /// parent can hold unrelated databases, so never walk its siblings.
+    pub(crate) fn with_recovery(mut self) -> Self {
+        self.archive
+            .push(self.parent.join(crate::recovery::RECOVERY_ROOT));
+        self
+    }
+
+    fn still_attached(&self) -> bool {
+        self.identity.as_deref().is_some_and(|original| {
+            same_file::Handle::from_path(&self.parent).is_ok_and(|current| &current == original)
+        })
+    }
+
+    /// One walk of every part. Optional trees can be absent on an empty
+    /// store. Losing the store itself cannot produce four plausible zeroes.
+    pub(crate) fn measure(&self) -> Option<DaemonStorage> {
+        if !self.still_attached() {
+            return None;
         }
+        let mut seen = HashSet::new();
+        let storage = DaemonStorage {
+            record_bytes: allocated(&self.record, &mut seen).ok()?,
+            archive_bytes: allocated(&self.archive, &mut seen).ok()?,
+            search_bytes: allocated(&self.search, &mut seen).ok()?,
+            media_bytes: allocated(&self.media, &mut seen).ok()?,
+            measured_at: now_ms(),
+        };
+        self.still_attached().then_some(storage)
     }
 }
 
@@ -152,7 +178,7 @@ impl Shared {
             let storage = self.paths.measure();
             let took = started.elapsed();
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.storage = Some(storage);
+            state.storage = storage;
             state.walked = Some((Instant::now(), took));
             state.wanted = false;
         }
@@ -207,51 +233,101 @@ impl Drop for FootprintMeter {
     }
 }
 
+#[cfg(windows)]
+type FileId = rosetta_capture::windows::FileId;
+#[cfg(not(windows))]
+type FileId = (u64, u64);
+
 /// Bytes allocated under every path, each a file or a tree, links never
 /// followed and every inode counted once.
-fn allocated(paths: &[PathBuf]) -> u64 {
-    let mut seen = HashSet::new();
+fn allocated(paths: &[PathBuf], seen: &mut HashSet<FileId>) -> std::io::Result<u64> {
     let mut total = 0_u64;
     for path in paths {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            continue;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         };
-        total = total.saturating_add(counted(&meta, &mut seen));
-        if !meta.is_dir() {
+        total = total.saturating_add(counted(
+            &meta,
+            seen,
+            #[cfg(windows)]
+            path,
+        )?);
+        if !descend(&meta) {
             continue;
         }
         let mut pending = vec![path.clone()];
         while let Some(dir) = pending.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                // `DirEntry::metadata` does not traverse a symbolic link.
-                let Ok(meta) = entry.metadata() else {
-                    continue;
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                // DirEntry::metadata does not traverse symbolic links. A
+                // concurrent removal is normal during a search rebuild.
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
                 };
-                if meta.is_dir() {
+                if descend(&meta) {
                     pending.push(entry.path());
                 }
-                total = total.saturating_add(counted(&meta, &mut seen));
+                total = total.saturating_add(counted(
+                    &meta,
+                    seen,
+                    #[cfg(windows)]
+                    &entry.path(),
+                )?);
             }
         }
     }
-    total
+    Ok(total)
+}
+
+fn descend(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x0400 != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
 }
 
 #[cfg(unix)]
-fn counted(meta: &Metadata, seen: &mut HashSet<(u64, u64)>) -> u64 {
+fn counted(meta: &Metadata, seen: &mut HashSet<FileId>) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
     if meta.nlink() > 1 && !meta.is_dir() && !seen.insert((meta.dev(), meta.ino())) {
-        return 0;
+        return Ok(0);
     }
-    meta.blocks().saturating_mul(512)
+    Ok(meta.blocks().saturating_mul(512))
 }
 
-#[cfg(not(unix))]
-fn counted(meta: &Metadata, _seen: &mut HashSet<(u64, u64)>) -> u64 {
-    meta.len()
+#[cfg(windows)]
+fn counted(
+    meta: &Metadata,
+    seen: &mut HashSet<FileId>,
+    path: &std::path::Path,
+) -> std::io::Result<u64> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(0);
+    }
+    let (size, id) = match rosetta_capture::windows::allocation(path) {
+        Ok(info) => info,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if id.is_some_and(|key| !seen.insert(key)) {
+        return Ok(0);
+    }
+    Ok(size)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn counted(meta: &Metadata, _seen: &mut HashSet<FileId>) -> std::io::Result<u64> {
+    Ok(meta.len())
 }
 
 #[cfg(test)]
@@ -287,7 +363,7 @@ mod tests {
             16 * 1024,
         );
         let paths = FootprintPaths::serve(&db, &ledger, None);
-        let storage = paths.measure();
+        let storage = paths.measure().unwrap();
         assert!(storage.record_bytes >= 160 * 1024, "{storage:?}");
         assert!(storage.archive_bytes >= 64 * 1024, "{storage:?}");
         assert_eq!(storage.search_bytes, 0, "no index yet");
@@ -305,13 +381,54 @@ mod tests {
         let outside = home.path().join("outside");
         write(&outside.join("big.bin"), 256 * 1024);
         std::os::unix::fs::symlink(&outside, media.join("elsewhere")).unwrap();
-        let alone = allocated(std::slice::from_ref(&media.join("one.bin")));
-        let tree = allocated(&[media]);
+        let alone = allocated(&[media.join("one.bin")], &mut HashSet::new()).unwrap();
+        let tree = allocated(&[media], &mut HashSet::new()).unwrap();
         assert!(tree >= alone, "the tree holds the file");
         assert!(
             tree < alone * 2,
             "one inode, two names: counted once ({tree} vs {alone})"
         );
+    }
+
+    #[test]
+    fn failed_measurements_are_unknown_and_do_not_reset_a_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("profile-work");
+        let sparks = tmp.path().join("sparks");
+        let paths = |dir: &Path| {
+            std::fs::create_dir(dir).unwrap();
+            FootprintPaths::serve(&dir.join("store.db"), &dir.join("store.ledger"), None)
+        };
+        let mut profile = paths(&work);
+        let other = paths(&sparks);
+        write(&work.join("recovery/1/store.db"), 64 * 1024);
+        assert_eq!(profile.measure().unwrap().archive_bytes, 0);
+        profile = profile.with_recovery();
+        assert!(profile.measure().unwrap().archive_bytes >= 64 * 1024);
+        assert_eq!(other.measure().unwrap().archive_bytes, 0);
+        // Interior NUL is invalid everywhere. A child of a regular file
+        // returns NotFound on Windows, the same as an absent optional tree.
+        profile.media.push(work.join("invalid\0name"));
+        assert!(profile.measure().is_none());
+        profile.media.pop();
+        std::fs::rename(&work, tmp.path().join(".deleting-work")).unwrap();
+        assert!(profile.measure().is_none());
+        std::fs::create_dir(&work).unwrap();
+        assert!(profile.measure().is_none());
+        assert!(other.measure().is_some());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn the_same_file_in_different_parts_is_charged_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("store.db");
+        let ledger = tmp.path().join("store.ledger");
+        write(&db, 64 * 1024);
+        std::fs::hard_link(&db, &ledger).unwrap();
+        let sample = FootprintPaths::serve(&db, &ledger, None).measure().unwrap();
+        assert!(sample.record_bytes >= 64 * 1024);
+        assert_eq!(sample.archive_bytes, 0);
     }
 
     #[test]

@@ -44,7 +44,7 @@ use frames::{frame_checksum, frame_head, seal_body};
 use read::decode_define;
 pub(crate) use read::{FramePrefix, frame_prefix, scan_segment};
 pub use read::{LedgerScan, LedgerVisit, scan, visit, visit_segments};
-pub use verify::{EntryDigest, EntryTally, LedgerVerify, SegmentVerify, verify};
+pub use verify::{EntryDigest, EntryTally, LedgerVerify, SegmentVerify, verify, verify_with};
 use worker::{AsyncBackend, AsyncCommand};
 
 const CHECKSUM_BYTES: usize = 8;

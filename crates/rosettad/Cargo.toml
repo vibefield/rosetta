@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+rosetta-admission = { path = "../admission" }
 rosetta-adapter-antigravity = { path = "../adapters/antigravity" }
 rosetta-adapter-claude-code = { path = "../adapters/claude-code" }
 rosetta-adapter-codex = { path = "../adapters/codex" }
@@ -24,14 +25,18 @@ rosetta-server = { path = "../server" }
 rosetta-store = { path = "../store" }
 axum.workspace = true
 blake3.workspace = true
-rusqlite = { workspace = true, features = ["hooks"] }
+rusqlite = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+same-file.workspace = true
 tokio.workspace = true
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 futures-util.workspace = true

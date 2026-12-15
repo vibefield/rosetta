@@ -103,6 +103,37 @@ fn two_stores_over_two_roots_each_keep_a_folder_and_one_transport_lists_both() {
     );
 }
 
+#[test]
+fn managed_capture_keeps_agent_profiles_and_sparks_in_separate_stores() {
+    let home = Home::new();
+    let other = home.root("other", &["tool-use"]);
+    home.write_record(json!([
+        { "name": "profile-work", "sources": [{ "kind": "claude-code" }] },
+        { "name": "sparks", "sources": [{ "kind": "claude-code", "root": other }] },
+    ]));
+    let scratch = home.path().join("work/history");
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::create_dir_all(home.db.parent().unwrap()).unwrap();
+    let daemon = home.spawn(&["--scratch-root", scratch.to_str().unwrap()]);
+    let stores = daemon.wait_for("/api/stores", "both stores live", every_store_live);
+    for name in ["profile-work", "sparks"] {
+        assert_eq!(row(&stores, name)["sessions"], 1, "{stores}");
+        assert!(home.store(name).join("store.ledger").is_dir());
+    }
+    assert_eq!(daemon.session_ids().len(), 2);
+    assert!(!home.db.exists());
+    drop(daemon);
+
+    let output = home.serve_once(&["--json", "--scratch-root", scratch.to_str().unwrap()]);
+    succeeded(&output);
+    let ready = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["event"] == "ready")
+        .expect("one ready event");
+    assert_eq!(ready["capture_scratch"], 1);
+}
+
 /// A store with no source serves empty; a source whose root is not there is
 /// said once on stderr (a `warning: ` line) and listed `missing`.
 #[test]

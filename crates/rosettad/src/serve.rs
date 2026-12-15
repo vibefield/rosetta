@@ -39,6 +39,18 @@ use rosetta_capture::{NotifyEvents, SourceWake};
 /// pipe and closes its write end on shutdown (also closed on parent exit).
 /// Only serve owns that pipe. Interactive invocations retain Ctrl+C.
 async fn stop_requested() -> std::io::Result<()> {
+    if rosetta_admission::managed() {
+        // The capacity channel owns stdin, including the explicit supervised
+        // drain command on Windows. There must never be a second reader.
+        tokio::select! {
+            _ = async {
+                while !crate::admission::stopping() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            } => return Ok(()),
+            signal = tokio::signal::ctrl_c() => return signal,
+        }
+    }
     #[cfg(windows)]
     if std::env::var_os("ROSETTAD_STOP_ON_STDIN_EOF").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
@@ -278,6 +290,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), String> {
 /// to the last closing line, is [`engine::run`].
 pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
     let db = flags.db.clone().ok_or("serve needs --db PATH")?;
+    // Both single-store and format-2 service pass through here, before
+    // discovery, startup recovery, database creation and listener readiness.
+    flags.configure_scratch(&db)?;
     // The starter-slice budget is the tunable under sweep: unset = the
     // blessed default, `--slice-budget 0` = whole files, anything else = a
     // byte target with the default record floor.
@@ -555,6 +570,18 @@ fn announce_ready(
                 "origins": auth.extra_origins(),
             },
         });
+        if flags.scratch_root.is_some() {
+            // Acknowledge only this binding. Never put a local path or an
+            // unimplemented capacity/lease protocol on the ready line.
+            ready["capture_scratch"] = serde_json::json!(1);
+        }
+        if flags.capacity_stdio {
+            let (version, source) = crate::admission::sqlite_build()
+                .ok_or("missing managed SQLite build verification")?;
+            ready["vault_capacity"] = serde_json::json!(1);
+            ready["sqlite_version"] = serde_json::json!(version);
+            ready["sqlite_source_id"] = serde_json::json!(source);
+        }
         if let Some(guard) = &announcement {
             ready["announce"] = serde_json::Value::from(guard.path().display().to_string());
         }
@@ -1687,10 +1714,12 @@ fn publish_fresh_ram_projection(
     // on shutdown while the staged ledger remains the recovery source.
     let shutdown = Arc::clone(stop);
     store
-        .conn()
-        .progress_handler(16_384, Some(move || shutdown.load(Ordering::Relaxed)));
+        .progress_handler(16_384, Some(move || shutdown.load(Ordering::Relaxed)))
+        .map_err(|error| format!("installing projection shutdown handler: {error}"))?;
     let finalized = instrument.finish_bulk_load(&mut store);
-    store.conn().progress_handler(0, None::<fn() -> bool>);
+    store
+        .progress_handler(0, None::<fn() -> bool>)
+        .map_err(|error| format!("removing projection shutdown handler: {error}"))?;
     finalized.map_err(|error| format!("finalizing canonical RAM projection: {error}"))?;
     control.publishing()?;
     // A resumed build's rows are final only now (finalization neither reads

@@ -80,6 +80,16 @@ pub fn generated_ids(root: &Path) -> Vec<String> {
     ids
 }
 
+/// A verifier fixture needs real ancestors all the way to the root. On
+/// macOS the normal temporary base is often under /var, a system symlink.
+/// Resolve that base before creating any paths captured in store receipts.
+pub fn fixture_dir() -> tempfile::TempDir {
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    let base = base.canonicalize().unwrap();
+    tempfile::tempdir_in(base).unwrap()
+}
+
 /// A home whose Claude Code root (`~/.claude`) holds the `basic-chat`
 /// fixture, a data root, and the record a supervisor would write.
 pub struct Home {
@@ -97,7 +107,7 @@ impl Default for Home {
 
 impl Home {
     pub fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = fixture_dir();
         let home = temp.path().join("home");
         copy_tree(&fixture("basic-chat"), &home.join(".claude"));
         let db = temp.path().join("data/rosetta.db");
@@ -154,14 +164,31 @@ impl Home {
 
     /// `rosettad serve` over this home and record, on a free port.
     pub fn serve(&self, extra: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rosettad"));
+        let mut args = vec![
+            "--db",
+            self.db.to_str().unwrap(),
+            "--home",
+            self.home.to_str().unwrap(),
+            "--enroll",
+            self.record.to_str().unwrap(),
+            "--addr",
+            "127.0.0.1:0",
+        ];
+        args.extend_from_slice(extra);
+        if let Some(binary) = option_env!("CARGO_BIN_EXE_rosettad") {
+            let mut command = Command::new(binary);
+            command.arg("serve").args(args);
+            return command;
+        }
+        // Split reload tests run cmd_serve in a child of the unit test
+        // executable so the copy barrier is absent from the shipping binary.
+        let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .arg("serve")
-            .args(["--db", self.db.to_str().unwrap()])
-            .args(["--home", self.home.to_str().unwrap()])
-            .args(["--enroll", self.record.to_str().unwrap()])
-            .args(["--addr", "127.0.0.1:0"])
-            .args(extra);
+            .args(["--exact", "split_reload::child", "--nocapture"])
+            .env(
+                "ROSETTA_TEST_SPLIT_ARGS",
+                serde_json::to_string(&args).unwrap(),
+            );
         command
     }
 
@@ -307,11 +334,6 @@ impl Daemon {
         ids
     }
 
-    /// The daemon's process id.
-    pub fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
     /// The exit status once the daemon has exited within `limit`, else `None`.
     pub fn exited_within(&mut self, limit: Duration) -> Option<ExitStatus> {
         let deadline = Instant::now() + limit;
@@ -326,8 +348,8 @@ impl Daemon {
         }
     }
 
-    /// Ask the daemon to drain, then wait for exit within the ceiling.
-    pub fn interrupt(mut self) -> ExitStatus {
+    /// Request the same graceful shutdown that a managed daemon receives on this OS.
+    pub fn request_stop(&mut self) {
         #[cfg(windows)]
         drop(self.child.stdin.take().expect("supervisor pipe"));
         #[cfg(not(windows))]
@@ -338,6 +360,11 @@ impl Daemon {
                 .unwrap();
             assert!(sent.success());
         }
+    }
+
+    /// Ask the daemon to drain, then wait for exit within the ceiling.
+    pub fn interrupt(mut self) -> ExitStatus {
+        self.request_stop();
         let deadline = Instant::now() + CEILING;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {

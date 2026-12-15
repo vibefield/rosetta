@@ -164,6 +164,74 @@ fn same_size_prefix_rewrite_starts_a_new_generation() {
 }
 
 #[test]
+fn windows_cursor_preserves_the_released_wire_key_and_reads_early_vault_snapshots() {
+    let volume = 0x0102_0304_0506_0708u64;
+    let file_id = *b"0123456789abcdef";
+    let native = FileIdentity::Windows { volume, file_id };
+    let mut key = b"\0win32".to_vec();
+    key.extend_from_slice(&volume.to_be_bytes());
+    key.extend_from_slice(&file_id);
+    let mut released = vec![CHECKPOINT_VERSION];
+    FileIdentity::Path(key).encode_into(&mut released);
+    let mut encoded = vec![CHECKPOINT_VERSION];
+    native.encode_into(&mut encoded);
+    assert_eq!(encoded, released);
+
+    let mut pilot = vec![CHECKPOINT_VERSION, 3];
+    pilot.extend_from_slice(&volume.to_be_bytes());
+    pilot.extend_from_slice(&file_id);
+    for bytes in [released, pilot] {
+        let (mut reader, _) =
+            ByteReader::versioned(&bytes, b"", CHECKPOINT_VERSION..=CHECKPOINT_VERSION).unwrap();
+        assert_eq!(FileIdentity::decode_from(&mut reader).unwrap(), native);
+        reader.finish().unwrap();
+    }
+}
+
+#[test]
+fn checkpoint_identity_tags_survive_cross_platform_recovery() {
+    let file = NamedTempFile::new().unwrap();
+    let mut checkpoint = batch(tailer().read(file.path(), None, false).unwrap()).checkpoint;
+    for identity in [
+        FileIdentity::Path(b"legacy".to_vec()),
+        FileIdentity::Unix {
+            device: 1,
+            inode: 2,
+        },
+        FileIdentity::Windows {
+            volume: u64::MAX,
+            file_id: *b"0123456789abcdef",
+        },
+    ] {
+        checkpoint.identity = identity;
+        assert_eq!(
+            TailCheckpoint::decode_hex(&checkpoint.encode_hex()).unwrap(),
+            checkpoint
+        );
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn path_only_checkpoint_replays_once_to_acquire_a_native_id() {
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(b"row\n").unwrap();
+    let path = file.path();
+    let mut old = batch(tailer().read(path, None, false).unwrap()).checkpoint;
+    old.identity = FileIdentity::Path(path.to_string_lossy().into_owned().into_bytes());
+    let replay = batch(tailer().read(path, Some(&old), false).unwrap());
+    assert_eq!(replay.transition, Transition::IdentityChanged);
+    assert_eq!(payloads(&replay.items), vec![b"row".to_vec()]);
+    let next = batch(
+        tailer()
+            .read(path, Some(&replay.checkpoint), false)
+            .unwrap(),
+    );
+    assert_eq!(next.transition, Transition::Continued);
+    assert!(next.items.is_empty());
+}
+
+#[test]
 fn atomic_identity_replacement_starts_a_new_generation() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("stream.jsonl");

@@ -142,9 +142,21 @@ impl Record {
         registry: &[&'static dyn AgentAdapter],
         home: &Path,
     ) -> Result<Self, String> {
+        Self::parse_with_probes(text, path, registry, home, true)
+    }
+
+    /// A verification never follows a restored source path to inspect it.
+    pub(crate) fn parse_with_probes(
+        text: &str,
+        path: &Path,
+        registry: &[&'static dyn AgentAdapter],
+        home: &Path,
+        probe: bool,
+    ) -> Result<Self, String> {
         let format = enrollment_format(text, path)?;
         if format == ENROLLMENT_FORMAT {
-            return super::parse(text, path, registry, home);
+            return Enrollment::parse_with_probes(text, path, registry, home, probe)
+                .map(|enrollment| Self::from_format1(enrollment, registry, home));
         }
         if format != ENROLLMENT_FORMAT_2 {
             return Err(unsupported_format(path, format));
@@ -156,6 +168,7 @@ impl Record {
             )
         })?;
         let mut parse = Parse {
+            probe,
             path,
             registry,
             home,
@@ -270,6 +283,7 @@ impl Record {
 /// both), then each source in order (kind, the root's form, the kind's own
 /// root, shared, nesting) with its filters.
 struct Parse<'a> {
+    probe: bool,
     path: &'a Path,
     registry: &'a [&'static dyn AgentAdapter],
     home: &'a Path,
@@ -434,13 +448,13 @@ impl Parse<'_> {
         // A missing root is read as one that is empty for now: format 1
         // refused it, but a host cannot see this disk when it writes the
         // record, and both must refuse the same records.
-        let state = file
-            .root
-            .as_ref()
-            .and_then(|_| match std::fs::metadata(&walk_root) {
-                Ok(metadata) if metadata.is_dir() => None,
-                Ok(_) => Some("root is not a directory"),
-                Err(_) => Some("root does not exist yet"),
+        let state =
+            file.root.as_ref().filter(|_| self.probe).and_then(|_| {
+                match std::fs::metadata(&walk_root) {
+                    Ok(metadata) if metadata.is_dir() => None,
+                    Ok(_) => Some("root is not a directory"),
+                    Err(_) => Some("root does not exist yet"),
+                }
             });
         let warning = state.map(|state| {
             format!(

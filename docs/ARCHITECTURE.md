@@ -3404,6 +3404,46 @@ now does too, through a start-time **enrollment file**:
   holds just the recorded turn ends. Readers and writers retain the same answers
   without either index while a progressive build is underway.
 
+### Managed History storage
+
+Only a supervised `--capacity-stdio-v1` process installs the
+[managed SQLite VFS](../crates/rosettad/src/admission/sqlite.rs). The parent
+admits 64 MiB of startup and metadata headroom before the child opens a store.
+SQLite and other storage writers then share grants in 8 MiB windows, with a
+larger request when one operation needs it. A grant stays live through the
+native write. Both serve and rebuild emit `@vf-capacity/2` records with
+the request sequence, byte count and any retired sequence IDs. Version 2
+requires managed SQLite admission and build verification. Pair it with a
+supervisor that rejects earlier records before granting startup space.
+The launch switch and `vault_capacity: 1` describe the stdio transport.
+
+The shim keeps the bundled Unix or Windows SQLite file, locking and sync
+operations. It charges writes, growth through truncate and WAL shared-memory
+extension. That includes backup destinations, journals, checkpoints and
+private FTS5 builds. SQLite's own unnamed temporary files use exclusive names
+under the checked scratch directory. The shim declines optional preallocation
+and covers gaps and rewrites. These conservative estimates support cooperative
+admission. Filesystem allocation, concurrent writes by other programs and
+media removal can still cause I/O errors. A refused grant stops the pending
+operation and fences the supervised process.
+
+The projection uses WAL with automatic checkpoints and can run TRUNCATE
+or PASSIVE checkpoints while readers pin old frames. The search worker
+builds privately with journaling off and maintains published generations in
+WAL mode. Keep the [WAL reset fix](https://www.sqlite.org/wal.html#the_wal_reset_bug)
+and the [fix for mismatched WAL page sizes](https://rustsec.org/advisories/RUSTSEC-2026-0459.html)
+in the bundled engine across targets. Restored stores may include a WAL
+created outside this process. The current
+[rusqlite 0.41.1 bundle](https://docs.rs/crate/rusqlite/0.41.1)
+links [SQLite 3.54.1](https://sqlite.org/releaselog/3_54_1.html).
+Before opening a managed store, query
+`sqlite_version()` and `sqlite_source_id()` in memory and compare the result
+with the build headers. The managed JSON ready event reports both values.
+When updating SQLite, review the native VFS methods, check the source ID
+against the upstream release and run `cargo test --locked -p rosettad
+--test managed_capacity --test sqlite_capacity --test managed_scratch` on
+each supported OS. Check the packaged binary's ready event too.
+
 ## 7. Performance playbook
 
 > The detailed implementation design — the pure op-stream pipeline, crate seams,
@@ -4628,6 +4668,29 @@ creation/compression was excluded. This small warm-filesystem measurement is
 not an estimate for a full user archive or long shared prefixes. Reproduce with
 `cargo test --release -p rosetta-pipeline --test codex_storage frozen_representation_benchmark -- --ignored --nocapture`.
 
+### Managed capture scratch
+
+A supervisor can launch one daemon per attachment with
+`rosettad serve --db D/data/rosetta.db --scratch-root D/work/history`. Both
+directories must already exist and both paths must be absolute. The supervisor
+owns the private directories and their permissions. The optional scratch flag
+applies to legacy and named stores and is accepted by `rebuild` too. Startup
+verifies the directory and a write probe before discovery. A managed
+`serve --json` reports `capture_scratch: 1` in its ready event. A host that
+requested capture scratch must refuse a child without this acknowledgment. All capture workers use this binding for decoded
+transcript spools and private SQLite source snapshots. The existing 64 GiB
+decoded-source limit still applies. A missing or replaced scratch directory
+fails the next allocation. No fallback or root creation occurs. Standalone
+invocations without the flag retain the platform temporary directory.
+
+Hold the attachment private for the child's lifetime. Stop the child and
+confirm exit before moving data or changing any root. The handle checks detect
+persistent replacement. They do not provide a hostile-filesystem sandbox or
+a disk reservation. Pass temporary-directory environment variables for other
+libraries separately. SQLite internal spills and other growth still need
+independent accounting. Keep enrollment, auth and announcements in the
+supervisor's profile. The database location does not retarget source discovery.
+
 ### The daemon's footprint, and the room's import sign (2026-11-23)
 
 `/api/status` carries two additive blocks on `daemon`, unknown from older daemons.
@@ -4645,6 +4708,32 @@ the last walk and, when that is due, wakes one utility-QoS thread. A walk waits
 fifty times its own duration behind the last, never less than 5 s nor more than
 60 s, so a walk of up to 1.2 s costs at most 2% of one thread (a longer one waits
 60 s and costs more); nobody asking means no walk.
+
+A named store also charges its own recovery archives to `archive_bytes`.
+The format-1 store never walks unrelated siblings. A missing or replaced store
+parent, or an I/O error during a walk, makes the next sample unknown. Missing
+optional trees on a present store still count zero. Hard links across categories
+within a store count once on Unix and Windows. Unix charges allocated blocks.
+Windows queries FileStandardInfo on each regular file for its allocation and
+link count, deduplicating multiply linked files by volume serial number and
+128-bit FileIdInfo. It excludes directory overhead and reparse points. A file
+system error leaves the sample unknown. Other targets use file lengths.
+
+The tailer also obtains FileIdInfo from the opened Windows transcript handle.
+It reopens the current name to detect replacement during a read. A legacy
+path-only cursor remains decodable and replays once to establish native
+identity. An unavailable or invalid ID fails the read before cursor advance.
+The checkpoint keeps the released opaque Windows key (a NUL, win32, the
+big-endian volume serial and the 16 file ID bytes). Reading also accepts the
+early vault tag 3 for the same ID. Neither format forces a replay when the
+file is unchanged. Synthetic segmented input continues to use a representation
+stamp.
+
+A separate inventory must account for scratch and files shared
+between stores. The legacy split's remnant and copy estimate retain logical
+lengths. An incomplete measurement leaves the remnant size unknown and blocks
+a measured split. The split probes caller-available bytes on the destination
+with statfs on macOS, statvfs on Linux and GetDiskFreeSpaceExW on Windows.
 
 The room's R11 host input (`importSign`) hands a host that draws the import's sign
 in its own chrome the room's reading of it as plain data (`ImportSign`: tone, step,
@@ -5148,6 +5237,58 @@ next start, while the others go live.
 **The split is one way.** Once it has run, no older daemon reads the data root (its index has
 moved), and no reverse path exists. A data root an older daemon must read again is restored from
 a copy taken before the first start of the record of stores.
+
+### Closed History checkpoint and relocation
+
+The caller must stop History writers and keep both roots private throughout
+the handoff. These commands are local maintenance operations. They never launch
+a daemon, access an enrolled agent root or apply deletion requests.
+
+1. Run `rosettad verify-family --db /old/data/rosetta.db --enroll /local/enrollment.json --json`.
+   The projection and enrollment paths must be absolute with real parent
+   directories. Omit `--enroll` only when no record is being handed off.
+   Keep the same choice and the same record bytes for every check.
+2. Require exit zero and one complete version-1 JSON report. Copy the
+   report's `entries` from beside `--db` to a fresh, private destination.
+   Names are top-level, relative and owned by History. Leave unrelated profile
+   data and daemon credentials in place. The report excludes the home lock.
+   SQLite `store.db.lock` files under named stores have no durable state and
+   may be omitted. Do not drop archives, retired stores or media.
+3. Verify the source again and require the same `digest` before cutover.
+   A cold-control receipt binds absolute paths. Once the private destination
+   has its final pathname, run `rosettad rebind-family --db /new/data/rosetta.db
+   --enroll /local/enrollment.json --expect-digest SOURCE_DIGEST --json`.
+   The expected digest must come from the trusted, verified source report or
+   an authenticated backup. This command writes only the staged controls,
+   after matching the exact family digest. If interrupted, preserve the
+   source and create a new private copy to retry.
+4. Require the original `contentDigest`, then repeat `verify-family` on the
+   destination and require its digest to match the post-rebind report. Only
+   then may the caller switch the local binding. Keep the source retained.
+   Enrollment validation covers structure, selections and store membership.
+   Reconnecting sources, establishing identity and reconciling newer
+   tombstones remain explicit host decisions.
+
+The digest commits to the enrollment bytes when supplied and a sorted
+sequence of length-delimited relative entry names, types and BLAKE3 file
+hashes. `contentDigest` normalizes the binding of each live cold-control
+record. Every other file, including archives and the search index, retains
+its exact bytes. The verifier checks present writer lock databases without
+creating any. It verifies the active projection schema, canonical readiness,
+SQLite integrity and foreign keys, member hashes, ledger frames and evidence
+for committed cursor generations. An optional enrollment names active stores.
+Other retained stores are checked too. Missing projections, pending recovery,
+split or deletion, a nonempty SQLite WAL or rollback journal, a torn segment,
+unsupported entries and an observed change during verification all block
+handoff. Recover on the original compatible owner before retrying.
+
+A fresh family can be empty. A verifier cannot prove a never-observed store
+once existed. Compare against the host's protected catalog and any previous
+checkpoint evidence. The commands assume a private, stable local filesystem.
+A read transaction on an existing writer lock covers the verification itself.
+It cannot stop another process from creating a new writer after the command
+exits. Portable export of other schemas or incompatible platform paths
+requires an independent import step.
 
 ### Notes for this release
 

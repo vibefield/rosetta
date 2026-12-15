@@ -36,52 +36,9 @@ fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// A home whose index is today's single store over its own Claude Code root
-/// (`basic-chat`) and two more roots: `one` (`tool-use`) and `two`
-/// (`resume`). Answers the two roots.
-fn legacy_index(home: &Home) -> (PathBuf, PathBuf) {
-    let one = home.root("one", &["tool-use"]);
-    let two = home.root("two", &["resume"]);
-    home.write_record_text(
-        &json!({
-            "format": 1,
-            "enabled_kinds": ["claude-code"],
-            "runtimes": [
-                { "kind": "claude-code", "data_root": one },
-                { "kind": "claude-code", "data_root": two },
-            ],
-        })
-        .to_string(),
-    );
-    succeeded(&home.serve_once(&[]));
-    assert!(home.db.is_file());
-    (one, two)
-}
-
-/// The record of stores the split runs: `alpha` takes the home's own root,
-/// `beta` root `one`, `gamma` a root the old index never read. Root `two`
-/// is taken by no store.
-fn write_stores(home: &Home, one: &Path) -> PathBuf {
-    let three = home.root("three", &["basic-chat"]);
-    home.write_record(json!([
-        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
-        { "name": "beta", "sources": [{ "kind": "claude-code", "root": one }] },
-        { "name": "gamma", "sources": [{ "kind": "claude-code", "root": three }] },
-    ]));
-    three
-}
-
-/// The top-level sessions of the old index read from root `two`.
-fn sessions_of_root(db: &Path, root: &Path) -> i64 {
-    let conn = rusqlite::Connection::open(db).unwrap();
-    conn.query_row(
-        "SELECT COUNT(*) FROM session s JOIN agent_runtime r ON r.id = s.runtime_id
-         WHERE s.id = s.root_session_id AND r.data_root = ?1",
-        [root.to_str().unwrap()],
-        |row| row.get(0),
-    )
-    .unwrap()
-}
+#[path = "support/split_setup.rs"]
+mod split_setup;
+use split_setup::{legacy_index, sessions_of_root, split_end, write_stores};
 
 /// The split of an index of three roots into three stores: each session in
 /// exactly one store, or counted unassigned and left in the remnant; a
@@ -368,10 +325,6 @@ fn undo_the_end(home: &Home) {
     assert!(home.db.is_file());
 }
 
-fn split_end(home: &Home) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(home.stores_root().join("split.json")).unwrap()).unwrap()
-}
-
 /// The native ids of the old index's top-level sessions read from `root`.
 fn natives_of_root(db: &Path, root: &Path) -> Vec<String> {
     let conn = rusqlite::Connection::open(db).unwrap();
@@ -634,123 +587,6 @@ fn a_store_the_split_cannot_write_fails_alone_and_the_split_keeps_running() {
     );
 }
 
-/// A reload while the split runs is accepted: it answers the split's
-/// progress, and a session it names in a store still splitting reads
-/// `pending`. The copy is held for the length of the reload by a segment of
-/// the old ledger that is a pipe, and let go after it; the split then ends.
-#[cfg(unix)]
-#[test]
-fn a_reload_during_the_split_is_accepted_and_answers_the_split() {
-    let home = Home::new();
-    let (one, two) = legacy_index(&home);
-    let unassigned = sessions_of_root(&home.db, &two);
-    let three = write_stores(&home, &one);
-    let ledger = home.db.with_extension("ledger");
-    let runtime = std::fs::read_dir(&ledger)
-        .unwrap()
-        .filter_map(Result::ok)
-        .find(|entry| entry.path().is_dir())
-        .unwrap()
-        .path();
-    let pipe = runtime.join("999999.rledger");
-    let made = std::process::Command::new("mkfifo")
-        .arg(&pipe)
-        .status()
-        .unwrap();
-    assert!(made.success());
-    // Held open for reading and writing, the pipe opens at once for the
-    // copy, whose read then waits until it is closed.
-    let held = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&pipe)
-        .unwrap();
-
-    let mut daemon = home.spawn(&[]);
-    let deadline = std::time::Instant::now() + CEILING;
-    let copier = loop {
-        if let Some(line) = daemon
-            .stdout()
-            .into_iter()
-            .find(|line| line.starts_with("split: copying the old ledger"))
-        {
-            break line;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no store began the copy: {:?}",
-            daemon.stdout()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    // The session is named in a store that waits for the copy, not in the
-    // one making it.
-    let (named, sources, native) = if copier.contains("\"beta\"") {
-        (
-            "gamma",
-            json!([{ "kind": "claude-code", "root": three, "include": { "sessions": [BASIC_SESSION] } }]),
-            BASIC_SESSION,
-        )
-    } else {
-        (
-            "beta",
-            json!([{ "kind": "claude-code", "root": one, "include": { "sessions": [TOOL_SESSION] } }]),
-            TOOL_SESSION,
-        )
-    };
-    let mut stores = json!([
-        { "name": "alpha", "sources": [{ "kind": "claude-code" }] },
-        { "name": "beta", "sources": [{ "kind": "claude-code", "root": one }] },
-        { "name": "gamma", "sources": [{ "kind": "claude-code", "root": three }] },
-    ]);
-    for store in stores.as_array_mut().unwrap() {
-        if store["name"] == named {
-            store["sources"] = sources.clone();
-        }
-    }
-    home.write_record(stores);
-    let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=500", &json!({}));
-    assert_eq!(status, 200, "{answer}");
-    assert_eq!(answer["split"]["state"], "running", "{answer}");
-    assert_eq!(answer["split"]["stores_total"], 3, "{answer}");
-    let selected: Vec<_> = answer["selected"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["store"] == named && row["native_session_id"] == native)
-        .collect();
-    assert_eq!(selected.len(), 1, "{answer}");
-    assert_eq!(selected[0]["state"], "pending", "{answer}");
-    let (status, body) = daemon.post("/api/stores/_legacy/delete", &json!({}));
-    assert_eq!(status, 409, "{body}");
-
-    // Let the copy go on: the pipe leaves the segments, then its last
-    // writer closes it.
-    std::fs::rename(&pipe, runtime.join("pipe.aside")).unwrap();
-    drop(held);
-    let stores = daemon.wait_for("/api/stores", "the split done", |stores| {
-        stores["split"]["state"] == "done"
-            && stores["stores"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|row| row["state"] == "live")
-    });
-    assert_eq!(
-        stores["split"]["unassigned_sessions"], unassigned,
-        "{stores}"
-    );
-    let held_by_named = daemon.get(&format!("/api/stores/{named}/sessions"));
-    assert!(
-        held_by_named["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["native_session_id"] == native),
-        "{held_by_named}"
-    );
-}
-
 /// A segment of the old ledger that is a pipe, held open for reading and
 /// writing: it opens at once for a reader, whose read then waits until it
 /// is let go (`let_go`). Answers the pipe, its runtime directory and the
@@ -782,116 +618,6 @@ fn hold_the_old_ledger(home: &Home) -> (PathBuf, PathBuf, std::fs::File) {
 fn let_go(pipe: &Path, runtime: &Path, held: std::fs::File) {
     std::fs::rename(pipe, runtime.join("pipe.aside")).unwrap();
     drop(held);
-}
-
-/// A reload that leaves a store the split is building out of the record
-/// (retired), or names it in `delete`, while the copy runs: the split waits
-/// for it no more and ends in that start, counted over the stores still in
-/// it. Without that the split stayed `running` for the daemon's life:
-/// `_legacy` served, its delete refused, every clear of a host refused.
-#[cfg(unix)]
-fn a_reload_that_drops_a_store_the_split_builds(delete: bool) {
-    let home = Home::new();
-    let (one, two) = legacy_index(&home);
-    let unassigned = sessions_of_root(&home.db, &two);
-    let of_one = sessions_of_root(&home.db, &one);
-    let three = write_stores(&home, &one);
-    let (pipe, runtime, held) = hold_the_old_ledger(&home);
-
-    let mut daemon = home.spawn(&[]);
-    let deadline = std::time::Instant::now() + CEILING;
-    let copier = loop {
-        if let Some(line) = daemon
-            .stdout()
-            .into_iter()
-            .find(|line| line.starts_with("split: copying the old ledger"))
-        {
-            break line;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no store began the copy: {:?}",
-            daemon.stdout()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    // A store that waits for the copy, never the one making it (its stop
-    // would wait on the held read).
-    let dropped = if copier.contains("\"gamma\"") {
-        "beta"
-    } else {
-        "gamma"
-    };
-    let stores: Vec<_> = [
-        json!({ "name": "alpha", "sources": [{ "kind": "claude-code" }] }),
-        json!({ "name": "beta", "sources": [{ "kind": "claude-code", "root": one }] }),
-        json!({ "name": "gamma", "sources": [{ "kind": "claude-code", "root": three }] }),
-    ]
-    .into_iter()
-    .filter(|store| store["name"] != dropped)
-    .collect();
-    let mut record = json!({ "format": 2, "stores": stores });
-    if delete {
-        record["delete"] = json!([dropped]);
-    }
-    home.write_record_text(&record.to_string());
-    let (status, answer) = daemon.post("/api/enrollment/reload?wait_ms=500", &json!({}));
-    assert_eq!(status, 200, "{answer}");
-    let change = answer["stores"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["name"] == dropped)
-        .map(|row| row["change"].clone());
-    assert_eq!(
-        change,
-        Some(json!(if delete { "deleted" } else { "retired" })),
-        "{answer}"
-    );
-    assert_eq!(answer["split"]["state"], "running", "{answer}");
-    assert_eq!(answer["split"]["stores_total"], 2, "{answer}");
-
-    let_go(&pipe, &runtime, held);
-    let stores = daemon.wait_for("/api/stores", "the split done", |stores| {
-        stores["split"]["state"] == "done"
-    });
-    // What the dropped store was to hold is held by no store: counted.
-    let expected = if dropped == "beta" {
-        unassigned + of_one
-    } else {
-        unassigned
-    };
-    assert_eq!(stores["split"]["unassigned_sessions"], expected, "{stores}");
-    assert_eq!(
-        (
-            &stores["split"]["stores_done"],
-            &stores["split"]["stores_total"]
-        ),
-        (&json!(2), &json!(2)),
-        "{stores}"
-    );
-    assert_eq!(stores["legacy"]["state"], "kept", "{stores}");
-    let (status, body) = daemon.post("/api/stores/_legacy/delete", &json!({}));
-    assert_eq!(status, 200, "{body}");
-    drop(daemon);
-    let end = split_end(&home);
-    let kept: Vec<&str> = ["alpha", "beta", "gamma"]
-        .into_iter()
-        .filter(|name| *name != dropped)
-        .collect();
-    assert_eq!(end["stores"], json!(kept), "{end}");
-}
-
-#[cfg(unix)]
-#[test]
-fn a_reload_that_retires_a_store_the_split_builds_lets_the_split_end() {
-    a_reload_that_drops_a_store_the_split_builds(false);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_reload_that_deletes_a_store_the_split_builds_lets_the_split_end() {
-    a_reload_that_drops_a_store_the_split_builds(true);
 }
 
 /// A start that only ends the split (every store built, the end not

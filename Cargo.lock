@@ -9,18 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "ahash"
-version = "0.8.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
-dependencies = [
- "cfg-if",
- "once_cell",
- "version_check",
- "zerocopy",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -656,15 +644,6 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "hashbrown"
-version = "0.14.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-dependencies = [
- "ahash",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
@@ -675,12 +654,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "hashlink"
-version = "0.9.1"
+name = "hashbrown"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af"
+checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
- "hashbrown 0.14.5",
+ "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
+dependencies = [
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -911,9 +899,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.30.1"
+version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
+checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
 dependencies = [
  "cc",
  "pkg-config",
@@ -1324,7 +1312,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rosetta-adapter-antigravity"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "rosetta-adapter-support",
  "rosetta-capture",
@@ -1338,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-adapter-claude-code"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64",
  "blake3",
@@ -1351,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-adapter-codex"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "rosetta-adapter-support",
  "rosetta-capture",
@@ -1365,7 +1353,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-adapter-copilot"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64",
  "blake3",
@@ -1381,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-adapter-grok"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "percent-encoding",
  "rosetta-adapter-support",
@@ -1393,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-adapter-hermes"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "rosetta-adapter-support",
  "rosetta-capture",
@@ -1407,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-adapter-kimi-code"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "rosetta-adapter-support",
  "rosetta-core",
@@ -1418,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-adapter-opencode"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "rosetta-adapter-support",
  "rosetta-capture",
@@ -1432,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-adapter-pi"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "rosetta-adapter-support",
  "rosetta-core",
@@ -1443,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-adapter-support"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64",
  "blake3",
@@ -1459,8 +1447,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rosetta-admission"
+version = "0.1.14"
+
+[[package]]
 name = "rosetta-bench-corpus"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "rosetta-adapter-claude-code",
  "rosetta-adapter-codex",
@@ -1472,11 +1464,13 @@ dependencies = [
 
 [[package]]
 name = "rosetta-capture"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "blake3",
  "notify",
+ "rosetta-admission",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
@@ -1487,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "blake3",
  "serde",
@@ -1497,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-media"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "blake3",
  "fast_image_resize",
@@ -1513,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-pipeline"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64",
  "blake3",
@@ -1546,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-pricing"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "rosetta-core",
  "serde_json",
@@ -1554,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-protocol"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "rosetta-core",
  "rosetta-search",
@@ -1566,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-search"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "blake3",
  "rosetta-core",
@@ -1580,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-search-bench"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "blake3",
  "rosetta-core",
@@ -1595,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "rosetta-server"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "axum",
  "base64",
@@ -1623,11 +1617,12 @@ dependencies = [
 
 [[package]]
 name = "rosetta-store"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "blake3",
  "image",
  "libc",
+ "rosetta-admission",
  "rosetta-core",
  "rosetta-media",
  "rosetta-pricing",
@@ -1640,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "rosettad"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "axum",
  "blake3",
@@ -1658,6 +1653,7 @@ dependencies = [
  "rosetta-adapter-opencode",
  "rosetta-adapter-pi",
  "rosetta-adapter-support",
+ "rosetta-admission",
  "rosetta-bench-corpus",
  "rosetta-capture",
  "rosetta-core",
@@ -1668,19 +1664,31 @@ dependencies = [
  "rosetta-server",
  "rosetta-store",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tower",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rsqlite-vfs"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
+dependencies = [
+ "hashbrown 0.16.1",
+ "thiserror",
 ]
 
 [[package]]
 name = "rusqlite"
-version = "0.32.1"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e"
+checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
 dependencies = [
  "bitflags",
  "fallible-iterator",
@@ -1688,6 +1696,7 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
+ "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -1772,9 +1781,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -1879,6 +1888,18 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sqlite-wasm-rs"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
+dependencies = [
+ "cc",
+ "js-sys",
+ "rsqlite-vfs",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2683,27 +2704,27 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"
-version = "0.13.3"
+version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
+checksum = "cdb02c3132d251ab1606e9fc913a7da6c6ed08cc263df15edf082e1dc497d157"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "7.2.4"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f49c4d5f0abb602a93fb8736af2a4f4dd9512e36f7f570d66e65ff867ed3b9d"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.0.16+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91e19ebc2adc8f83e43039e79776e3fda8ca919132d68a1fed6a5faca2683748"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

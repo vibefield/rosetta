@@ -174,11 +174,7 @@ fn a_stop_during_a_reload_ends_the_daemon_with_or_without_a_move() {
             std::thread::sleep(Duration::from_millis(50));
         }
         let signalled = Instant::now();
-        let sent = std::process::Command::new("kill")
-            .args(["-INT", &daemon.pid().to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
+        daemon.request_stop();
         let exited = daemon.exited_within(Duration::from_secs(20));
         eprintln!(
             "moving {moving}: the daemon ended {exited:?} {} ms after its stop signal",

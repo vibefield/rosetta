@@ -79,6 +79,8 @@ pub(crate) fn stage_ram_projection(
     staging: &Path,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), String> {
+    // The managed daemon reserves each destination write in its SQLite
+    // VFS, including steps that span multiple host admission windows.
     let mut destination = Connection::open(staging).map_err(|error| error.to_string())?;
     destination
         .execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")
@@ -171,7 +173,7 @@ mod tests {
         stage_ram_projection(&source, &staged, || false).unwrap();
         let reference = dir.path().join("reference.sqlite");
         source
-            .backup(rusqlite::DatabaseName::Main, &reference, None)
+            .backup(rusqlite::MAIN_DB, &reference, rusqlite::backup::NO_PROGRESS)
             .unwrap();
         assert_eq!(
             std::fs::read(&staged).unwrap(),

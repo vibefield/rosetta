@@ -156,6 +156,9 @@ pub(crate) struct CountingFile {
 
 impl Write for CountingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // Admission belongs below the codec and buffer. Only the actual
+        // bytes sent to the OS consume a grant, including compressed frames.
+        let _permit = rosetta_admission::reserve(buf.len() as u64)?;
         let written = self.file.write(buf)?;
         self.bytes = self.bytes.saturating_add(written as u64);
         Ok(written)

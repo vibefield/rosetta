@@ -563,7 +563,7 @@ mod tests {
         let writer = {
             let (db, committed) = (db.clone(), committed.clone());
             thread::spawn(move || -> rusqlite::Result<()> {
-                let conn = Connection::open(&db)?;
+                let mut conn = Connection::open(&db)?;
                 conn.busy_handler(Some(two_second_busy_timeout))?;
                 went.recv().expect("the reader says go");
                 conn.execute_batch(

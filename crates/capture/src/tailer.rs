@@ -99,10 +99,15 @@ impl TailConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileIdentity {
     Unix { device: u64, inode: u64 },
+    Windows { volume: u64, file_id: [u8; 16] },
     Path(Vec<u8>),
 }
 
 impl FileIdentity {
+    // A NUL prefix cannot collide with a path or a synthetic digest. Preserve
+    // the released opaque key so a downgrade also recognizes this cursor.
+    const WINDOWS_KEY: &[u8] = b"\0win32";
+
     fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
             Self::Unix { device, inode } => {
@@ -115,6 +120,14 @@ impl FileIdentity {
                 out.extend_from_slice(&(key.len() as u64).to_be_bytes());
                 out.extend_from_slice(key);
             }
+            Self::Windows { volume, file_id } => {
+                out.push(2);
+                let len = Self::WINDOWS_KEY.len() + 8 + file_id.len();
+                out.extend_from_slice(&(len as u64).to_be_bytes());
+                out.extend_from_slice(Self::WINDOWS_KEY);
+                out.extend_from_slice(&volume.to_be_bytes());
+                out.extend_from_slice(file_id);
+            }
         }
     }
 
@@ -126,7 +139,27 @@ impl FileIdentity {
             }),
             2 => {
                 let len = reader.len_u64()?;
-                Ok(Self::Path(reader.take(len)?.to_vec()))
+                let key = reader.take(len)?;
+                if let Some(native) = key.strip_prefix(Self::WINDOWS_KEY)
+                    && native.len() == 24
+                {
+                    let mut volume = [0; 8];
+                    volume.copy_from_slice(&native[..8]);
+                    let mut file_id = [0; 16];
+                    file_id.copy_from_slice(&native[8..]);
+                    return Ok(Self::Windows {
+                        volume: u64::from_be_bytes(volume),
+                        file_id,
+                    });
+                }
+                Ok(Self::Path(key.to_vec()))
+            }
+            // Early vault snapshots used a dedicated tag.
+            3 => {
+                let volume = reader.u64()?;
+                let mut file_id = [0; 16];
+                file_id.copy_from_slice(reader.take(16)?);
+                Ok(Self::Windows { volume, file_id })
             }
             tag => Err(CaptureError::InvalidCheckpoint(format!(
                 "unknown file identity tag {tag}"
@@ -145,60 +178,51 @@ pub fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> FileIdentity
 }
 
 #[cfg(not(unix))]
+#[cfg_attr(windows, deprecated(note = "use handle_identity for native file IDs"))]
 pub fn file_identity(path: &Path, _metadata: &std::fs::Metadata) -> FileIdentity {
     #[cfg(windows)]
-    if let Ok(file) = File::open(path)
-        && let Some(id) = windows_identity(&file)
-    {
-        return id;
+    if let Ok((identity, _)) = current_file(path) {
+        return identity;
     }
     FileIdentity::Path(path.to_string_lossy().into_owned().into_bytes())
 }
 
-/// Use the file we actually opened, even if another file has since taken
-/// its name. Only the stability check should resolve the path again.
-pub(crate) fn handle_identity(
+/// Identity for the opened file. Never silently resume by pathname if a
+/// Windows volume cannot return a stable ID.
+#[cfg(windows)]
+pub fn handle_identity(
+    file: &File,
     path: &Path,
+    _metadata: &std::fs::Metadata,
+) -> Result<FileIdentity, CaptureError> {
+    let (volume, file_id) = crate::windows::file_id(file)
+        .map_err(|e| io_error("reading file identity for", path, e))?;
+    Ok(FileIdentity::Windows { volume, file_id })
+}
+
+#[cfg(not(windows))]
+pub fn handle_identity(
     _file: &File,
+    path: &Path,
     metadata: &std::fs::Metadata,
-) -> FileIdentity {
-    #[cfg(windows)]
-    {
-        let _ = metadata;
-        windows_identity(_file)
-            .unwrap_or_else(|| FileIdentity::Path(path.to_string_lossy().into_owned().into_bytes()))
-    }
-    #[cfg(not(windows))]
-    file_identity(path, metadata)
+) -> Result<FileIdentity, CaptureError> {
+    Ok(file_identity(path, metadata))
 }
 
 #[cfg(windows)]
-fn windows_identity(file: &File) -> Option<FileIdentity> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-    };
+fn current_file(path: &Path) -> std::io::Result<(FileIdentity, u64)> {
+    let file = File::open(path)?;
+    let (volume, file_id) = crate::windows::file_id(&file)?;
+    Ok((
+        FileIdentity::Windows { volume, file_id },
+        file.metadata()?.len(),
+    ))
+}
 
-    let mut info = FILE_ID_INFO::default();
-    // SAFETY: file owns the handle for the duration of the call. FileIdInfo
-    // writes exactly one FILE_ID_INFO into the supplied buffer on success.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&raw mut info).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    // Keep the existing opaque key encoding. NUL separates a volume/file
-    // key from both pre-existing path checkpoints and input digest strings.
-    let mut key = b"\0win32".to_vec();
-    key.extend_from_slice(&info.VolumeSerialNumber.to_be_bytes());
-    key.extend_from_slice(&info.FileId.Identifier);
-    Some(FileIdentity::Path(key))
+#[cfg(not(windows))]
+fn current_file(path: &Path) -> std::io::Result<(FileIdentity, u64)> {
+    let metadata = std::fs::metadata(path)?;
+    Ok((file_identity(path, &metadata), metadata.len()))
 }
 
 /// How this read relates to the previous checkpoint. Anything but `Continued`
@@ -505,7 +529,7 @@ impl Tailer {
         let metadata = file
             .metadata()
             .map_err(|e| io_error("reading metadata for", path, e))?;
-        let identity = handle_identity(path, &file, &metadata);
+        let identity = handle_identity(&file, path, &metadata)?;
         self.read_handle(
             &mut file,
             path,
@@ -631,15 +655,14 @@ impl Tailer {
             return Ok(TailRead::Retry);
         }
         if !pinned {
-            let path_metadata = match std::fs::metadata(path) {
+            let (named_identity, named_len) = match current_file(path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(TailRead::Retry);
                 }
                 Err(error) => return Err(io_error("rechecking path for", path, error)),
             };
-            if file_identity(path, &path_metadata) != identity || path_metadata.len() < snapshot_len
-            {
+            if named_identity != identity || named_len < snapshot_len {
                 return Ok(TailRead::Retry);
             }
         }
@@ -691,7 +714,7 @@ impl Tailer {
         let metadata = file
             .metadata()
             .map_err(|error| io_error("reading metadata for", path, error))?;
-        if handle_identity(path, &file, &metadata) != previous.identity {
+        if handle_identity(&file, path, &metadata)? != previous.identity {
             return Ok(CommittedVerification::IdentityChanged);
         }
         if metadata.len() < previous.committed_offset {

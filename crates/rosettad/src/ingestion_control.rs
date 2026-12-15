@@ -73,7 +73,7 @@ impl ColdControl {
         if published && !path.exists() {
             return Ok(None);
         }
-        let binding = digest(&format!("{}\n{}", absolute(db)?, absolute(ledger)?));
+        let binding = control_binding(db, ledger)?;
         let now = now_ms();
         let mut record: Record = if path.exists() {
             let bytes = std::fs::read(&path).map_err(|e| format!("reading cold control: {e}"))?;
@@ -430,7 +430,67 @@ fn absolute(path: &Path) -> Result<String, String> {
         .map(|p| p.to_string_lossy().into_owned())
         .map_err(|e| e.to_string())
 }
-fn persist(path: &Path, record: &Record) -> Result<(), String> {
+fn control_binding(db: &Path, ledger: &Path) -> Result<String, String> {
+    Ok(digest(&format!("{}\n{}", absolute(db)?, absolute(ledger)?)))
+}
+
+/// A control is scoped to absolute paths. A verified, closed copy can only
+/// move after the owner has bound that control to its new projection pair.
+pub(crate) struct ClosedReceipt {
+    pub(crate) path: PathBuf,
+    value: serde_json::Value,
+    binding: String,
+}
+
+impl ClosedReceipt {
+    pub(crate) fn check(db: &Path, ledger: &Path, allow_rebind: bool) -> Result<Self, String> {
+        let path = crate::sidecar(db, ".ingestion.json");
+        if !path.is_file() || path.metadata().map_err(|e| e.to_string())?.len() > 2 * 1024 * 1024 {
+            return Err("invalid cold control".into());
+        }
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let record: Record = serde_json::from_slice(&bytes).map_err(|_| "invalid cold control")?;
+        let binding = control_binding(db, ledger)?;
+        if record.format != 1
+            || record.receipts.len() > CAPACITY
+            || record.revision == 0
+            || record.binding.len() != 64
+            || !record
+                .binding
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || (!allow_rebind && record.binding != binding)
+        {
+            return Err("cold control does not match the closed projection".into());
+        }
+        if record.state != IngestionState::Succeeded {
+            return Err("finish cold ingestion before moving this store".into());
+        }
+        // Keep unknown fields, including future receipt extensions.
+        let value = serde_json::from_slice(&bytes).map_err(|_| "invalid cold control")?;
+        Ok(Self {
+            path,
+            value,
+            binding,
+        })
+    }
+
+    pub(crate) fn normalized(&self) -> Result<Vec<u8>, String> {
+        let mut value = self.value.clone();
+        value["binding"] = serde_json::Value::Null;
+        serde_json::to_vec(&value).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn rebind(mut self) -> Result<(), String> {
+        if self.value["binding"] != self.binding {
+            self.value["binding"] = self.binding.into();
+            persist(&self.path, &self.value)?;
+        }
+        Ok(())
+    }
+}
+
+fn persist(path: &Path, record: &impl Serialize) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

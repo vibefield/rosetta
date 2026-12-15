@@ -367,6 +367,17 @@ impl<'a> Encoder<'a> {
 /// ledger a live writer is appending to reads as a snapshot whose last
 /// segment may be torn.
 pub fn verify(dir: &Path) -> Result<LedgerVerify, CaptureError> {
+    verify_with(dir, &mut |_| {})
+}
+
+/// Observe each decoded entry during the same verification walk. A host can
+/// match a closed projection's committed cursor generations against raw
+/// evidence without decoding the entire ledger a third time. Check the final
+/// verdict before relying on observations from a possibly torn segment.
+pub fn verify_with(
+    dir: &Path,
+    observe: &mut dyn FnMut(&LedgerEntry),
+) -> Result<LedgerVerify, CaptureError> {
     let mut digest = EntryDigest::new();
     let mut segments = Vec::new();
     for (sequence, path) in segment_files(dir)? {
@@ -394,6 +405,7 @@ pub fn verify(dir: &Path) -> Result<LedgerVerify, CaptureError> {
         let mut entries = 0_u64;
         let scanned_clean = scan_segment::<CaptureError, _>(&path, &mut |entry| {
             entries += 1;
+            observe(&entry);
             digest.update(&entry);
             Ok(())
         })?;

@@ -364,6 +364,7 @@ fn write_in(parent: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = tempfile::Builder::new()
         .prefix(TEMP_PREFIX)
         .tempfile_in(parent)?;
+    let _permit = rosetta_admission::reserve(bytes.len() as u64 + 8192)?;
     temporary.write_all(bytes)?;
     temporary.persist(path).map_err(|e| e.error)?;
     Ok(())

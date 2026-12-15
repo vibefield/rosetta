@@ -181,12 +181,12 @@ impl InputSource {
             && segment.end.is_none()
         {
             let identity = handle_identity(
-                path,
                 file,
+                path,
                 &file
                     .metadata()
                     .map_err(|e| io_error("reading input metadata", path, e))?,
-            );
+            )?;
             let expected = segment.header_hash;
             let (_, _, path, mut file) = opened.pop().expect("one input");
             if let Some(expected) = expected {
@@ -209,8 +209,8 @@ impl InputSource {
                 cancel: None,
             }));
         }
-        let mut spool =
-            tempfile::tempfile().map_err(|e| io_error("creating decoded spool", root, e))?;
+        let mut spool = crate::scratch::decoded_spool()
+            .map_err(|e| io_error("creating decoded spool", root, e))?;
         if self.prefix.len() > 32 * 1024 * 1024 {
             return Err(CaptureError::LimitExceeded(
                 "transcript prefix exceeds 32 MiB".into(),
@@ -286,6 +286,8 @@ impl InputSource {
                             "composed transcript exceeds 64 GiB".into(),
                         ));
                     }
+                    let _permit = rosetta_admission::reserve(bytes.len() as u64)
+                        .map_err(|e| io_error("reserving decoded input", &path, e))?;
                     spool
                         .write_all(bytes)
                         .map_err(|e| io_error("writing decoded spool", &path, e))?;
@@ -423,7 +425,7 @@ fn hash_metadata(
     hash.update(
         format!(
             "{:?}:{}:{:?}",
-            handle_identity(path, file, &metadata),
+            handle_identity(file, path, &metadata)?,
             metadata.len(),
             metadata.modified().ok()
         )

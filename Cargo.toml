@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/adapter-support",
+    "crates/admission",
     "crates/adapters/antigravity",
     "crates/adapters/claude-code",
     "crates/adapters/codex",
@@ -26,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 license = "MIT"
 
@@ -34,10 +35,14 @@ license = "MIT"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
+same-file = "1"
+windows-sys = "0.61"
 blake3 = "1"
 base64 = "0.22.1"
 notify = "8"
-rusqlite = { version = "0.32", features = ["backup", "bundled", "functions", "unlock_notify"] }
+# The bundled SQLite must include the WAL reset and page-size mismatch fixes. The managed daemon
+# reports the actual SQLite version and source ID in its startup evidence.
+rusqlite = { version = "0.41.1", features = ["backup", "bundled", "fallible_uint", "functions", "unlock_notify"] }
 tempfile = "3"
 axum = { version = "0.8", features = ["ws"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }

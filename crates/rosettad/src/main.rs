@@ -8,11 +8,13 @@
 //!   rosettad watch --db PATH [--home DIR] [--agent KIND ...] [--enroll FILE] [--ticks N]
 //!   rosettad serve --db PATH [--home DIR] [--agent KIND ...] [--enroll FILE] ...
 //!                  [--token-file FILE [--grant-key-file FILE]] [--allow-origin ORIGIN ...]
-//!                  [--export-root DIR]
-//!   rosettad rebuild --db PATH [--ledger DIR] [--agent KIND ...] [--enroll FILE]
-//!   rosettad rebuild --db PATH --enroll FILE --store NAME
+//!                  [--export-root DIR] [--scratch-root DIR]
+//!   rosettad rebuild --db PATH [--scratch-root DIR] [--ledger DIR] [--agent KIND ...] [--enroll FILE]
+//!   rosettad rebuild --db PATH --enroll FILE --store NAME [--scratch-root DIR]
 //!   rosettad ledger compact --db PATH [--ledger DIR] [--level N] [--long]
 //!   rosettad ledger verify --db PATH | --ledger DIR [--json]
+//!   rosettad verify-family --db PATH [--enroll FILE] --json
+//!   rosettad rebind-family --db PATH [--enroll FILE] --expect-digest HEX --json
 //!
 //! `ingest` implies consent for the selected agents (the CLI user asked);
 //! the app flow instead runs `discover`, asks, and flips `enabled` itself.
@@ -58,8 +60,9 @@ use rosetta_store::Store;
 use crate::enroll::{Enrollment, RuntimeTarget, resolve_targets};
 use crate::runtime_ledger::{LedgerRuntime, ledger_runtimes, open_runtime_ledger};
 
-/// Stdout is a report (the ready line, milestones, census, profiles), never
-/// control. std's `println!` panics when a write fails: a reader that went
+/// Normal stdout is a report (the ready line, milestones, census, profiles).
+/// An opt-in capacity channel sends separate, strictly framed control records.
+/// std's `println!` panics when a write fails: a reader that went
 /// away (EPIPE) would kill the sole canonical writer mid-import with exit
 /// 101 and nothing published. Every module below prints through this one
 /// instead; a line still goes out whole under the stdout lock, and a failed
@@ -84,6 +87,7 @@ pub(crate) fn report_line(line: std::fmt::Arguments<'_>) {
         .and_then(|()| stdout.write_all(b"\n"));
 }
 
+mod admission;
 mod announce;
 mod auth_files;
 mod bench;
@@ -93,6 +97,7 @@ mod cold_stage;
 mod cold_stream;
 mod engine;
 mod enroll;
+mod family;
 mod footprint;
 mod image_renditions;
 mod ingest_metrics;
@@ -107,6 +112,8 @@ mod publication;
 mod recovery;
 mod runtime_ledger;
 mod serve;
+#[cfg(all(test, unix))]
+mod split_reload;
 mod stores;
 #[cfg(test)]
 mod test_support;
@@ -132,6 +139,16 @@ fn registry() -> Vec<&'static dyn AgentAdapter> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg != "serve" && arg != "rebuild")
+        && args
+            .iter()
+            .any(|arg| arg == "--scratch-root" || arg == "--capacity-stdio-v1")
+    {
+        eprintln!("rosettad: --scratch-root requires serve or rebuild");
+        return ExitCode::from(2);
+    }
     let result = match args.first().map(String::as_str) {
         Some("discover") => bench::cmd_discover(&args[1..]),
         Some("sources") => bench::cmd_sources(&args[1..]),
@@ -143,9 +160,11 @@ fn main() -> ExitCode {
         Some("serve") => serve::cmd_serve(&args[1..]),
         Some("rebuild") => cmd_rebuild(&args[1..]),
         Some("ledger") => ledger_cmd::cmd_ledger(&args[1..]),
+        Some("verify-family") => family::run(&args[1..], false),
+        Some("rebind-family") => family::run(&args[1..], true),
         _ => {
             eprintln!(
-                "usage: rosettad <discover|sources|streams|meta|brutal-ingest|ingest|watch|serve|rebuild|ledger> [options]"
+                "usage: rosettad <discover|sources|streams|meta|brutal-ingest|ingest|watch|serve|rebuild|ledger|verify-family|rebind-family> [options]"
             );
             eprintln!("  discover [--home DIR] [--agent KIND ...] [--json]");
             eprintln!("  sources [--home DIR] [--agent KIND ...] [--json]");
@@ -161,16 +180,18 @@ fn main() -> ExitCode {
                 "  watch --db PATH [--home DIR] [--agent KIND ...] [--enroll FILE] [--ticks N] [--profile]"
             );
             eprintln!(
-                "  serve --db PATH [--addr HOST:PORT] [--home DIR] [--agent KIND ...] [--enroll FILE] [--profile] [--stop-after-meta] [--restart-incomplete] [--slice-budget BYTES|0] [--capture-workers N|0] [--capture-lookahead BYTES] [--cold-ledger-codec plain|zstd-frames:LEVEL] [--announce [--announce-dir DIR]] [--token-file FILE [--grant-key-file FILE]] [--allow-origin ORIGIN ...] [--debug-auth] [--export-root DIR]"
+                "  serve --db PATH [--addr HOST:PORT] [--home DIR] [--agent KIND ...] [--enroll FILE] [--profile] [--stop-after-meta] [--restart-incomplete] [--slice-budget BYTES|0] [--capture-workers N|0] [--capture-lookahead BYTES] [--cold-ledger-codec plain|zstd-frames:LEVEL] [--announce [--announce-dir DIR]] [--token-file FILE [--grant-key-file FILE]] [--allow-origin ORIGIN ...] [--debug-auth] [--export-root DIR] [--scratch-root DIR]"
             );
             eprintln!(
-                "  rebuild --db PATH [--ledger DIR] [--agent KIND ...] [--enroll FILE] [--profile]"
+                "  rebuild --db PATH [--scratch-root DIR] [--ledger DIR] [--agent KIND ...] [--enroll FILE] [--profile]"
             );
-            eprintln!("  rebuild --db PATH --enroll FILE --store NAME");
+            eprintln!("  rebuild --db PATH --enroll FILE --store NAME [--scratch-root DIR]");
             eprintln!(
                 "  ledger compact --db PATH [--ledger DIR] [--level N] [--long] [--force] [--dry-run] [--json]"
             );
             eprintln!("  ledger verify --db PATH | --ledger DIR [--json]");
+            eprintln!("  verify-family --db PATH [--enroll FILE] --json");
+            eprintln!("  rebind-family --db PATH [--enroll FILE] --expect-digest HEX --json");
             eprintln!(
                 "  (ingest and watch keep a raw ledger at <db>.ledger/ unless --ledger overrides)"
             );
@@ -251,6 +272,9 @@ struct Flags {
     /// serve only: the directory the artifact export door may write under
     /// (RO-32). Absent, the door answers `not_ready`; needs `token_file`.
     export_root: Option<PathBuf>,
+    /// serve and rebuild: pre-provisioned capture scratch for this attachment.
+    scratch_root: Option<PathBuf>,
+    capacity_stdio: bool,
     ticks: Option<u64>,
     ledger: Option<PathBuf>,
     /// serve only: the localhost listen address.
@@ -371,6 +395,34 @@ struct Flags {
 }
 
 impl Flags {
+    fn configure_scratch(&self, db: &std::path::Path) -> Result<(), String> {
+        if self.capacity_stdio && self.scratch_root.is_none() {
+            return Err("--capacity-stdio-v1 requires --scratch-root".into());
+        }
+        if let Some(root) = &self.scratch_root {
+            let parent = crate::projection_parent(db);
+            if !db.is_absolute()
+                || db.file_name().is_none()
+                || db
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                || !parent.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            {
+                return Err(
+                    "--scratch-root requires an absolute --db with an existing data directory"
+                        .into(),
+                );
+            }
+            if self.capacity_stdio {
+                admission::install(parent, root, self.export_root.as_deref())
+                    .map_err(|_| "managed History capacity handshake failed".to_string())?;
+            }
+            rosetta_capture::configure_scratch_root(root)
+                .map_err(|error| format!("--scratch-root {}: {error}", root.display()))?;
+        }
+        Ok(())
+    }
+
     /// The admission unit a fresh cold build asks for `adapter`'s runtime.
     pub(crate) fn cold_admission(&self, adapter: &dyn AgentAdapter) -> ColdAdmission {
         if self.experiment_cold_admission_runtime {
@@ -396,6 +448,8 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         allow_origins: Vec::new(),
         debug_auth: false,
         export_root: None,
+        scratch_root: None,
+        capacity_stdio: false,
         ticks: None,
         ledger: None,
         addr: None,
@@ -646,6 +700,19 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             "--debug-auth" => {
                 flags.debug_auth = true;
                 at += 1;
+            }
+            "--capacity-stdio-v1" => {
+                if flags.capacity_stdio {
+                    return Err("duplicate managed capacity switch".into());
+                }
+                flags.capacity_stdio = true;
+                at += 1;
+            }
+            "--scratch-root" => {
+                if flags.scratch_root.is_some() {
+                    return Err("--scratch-root may be specified only once".into());
+                }
+                flags.scratch_root = Some(PathBuf::from(take_value(args, &mut at)?));
             }
             "--export-root" => {
                 flags.export_root = Some(PathBuf::from(take_value(args, &mut at)?));
@@ -2460,10 +2527,11 @@ fn install_rebuilt_projection(db: &std::path::Path, temp: &std::path::Path) -> R
 /// surface, so validation or replay failure leaves it byte-for-byte usable.
 fn cmd_rebuild(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(args)?;
+    let db = flags.db.clone().ok_or("rebuild needs --db PATH")?;
+    flags.configure_scratch(&db)?;
     if let Some(name) = flags.store.clone() {
         return stores::rebuild::cmd_store(&flags, &name);
     }
-    let db = flags.db.clone().ok_or("rebuild needs --db PATH")?;
     let ledgers = ledger_root(&flags, &db);
     if !ledgers.is_dir() {
         return Err(format!("no ledger at {}", ledgers.display()));

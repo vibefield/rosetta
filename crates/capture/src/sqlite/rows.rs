@@ -67,11 +67,7 @@ pub(super) fn collect(
     stmt: &mut Statement<'_>,
     bind: Option<&str>,
 ) -> Result<Vec<String>, RowsError> {
-    let column_names: Vec<String> = stmt
-        .column_names()
-        .iter()
-        .map(|name| name.to_string())
-        .collect();
+    let column_names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut rows = match bind {
         Some(value) => stmt.query(rusqlite::params![value]),
         None => stmt.query([]),

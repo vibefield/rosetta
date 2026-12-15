@@ -317,11 +317,7 @@ pub(crate) mod tests {
         bind: Option<&str>,
     ) -> Vec<serde_json::Value> {
         let mut statement = connection.prepare(sql).unwrap();
-        let names: Vec<String> = statement
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
         let mut rows = match bind {
             Some(value) => statement.query([value]),
             None => statement.query([]),

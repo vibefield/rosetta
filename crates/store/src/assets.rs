@@ -17,7 +17,7 @@ mod member_gc;
 mod place;
 pub mod renditions;
 pub use image_gc::prune_unreferenced_images;
-pub use member_gc::prune_unreferenced_members;
+pub use member_gc::{prune_unreferenced_members, verify_referenced_members};
 pub use place::{PlaceError, Placed, VerifiedMember, place_bytes};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -229,6 +229,7 @@ impl AssetStore {
         let mut temporary = tempfile::Builder::new()
             .prefix(".rosetta-asset-")
             .tempfile_in(&root)?;
+        let _permit = rosetta_admission::reserve(bytes.len() as u64 + 8192)?;
         temporary.write_all(bytes)?;
         if durable_now {
             temporary.as_file().sync_all()?;

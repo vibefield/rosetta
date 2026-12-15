@@ -47,7 +47,7 @@ pub fn audit_statement(db: &Path, sql: &str) -> Result<StatementAudit, CaptureEr
             db.display()
         )));
     }
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -57,7 +57,7 @@ pub fn audit_statement(db: &Path, sql: &str) -> Result<StatementAudit, CaptureEr
     // Reading the schema first also loads it, so the authorizer below hears
     // the statement alone.
     let pages = root_pages(&conn)?;
-    let read_columns = authorized_reads(&conn, sql)?;
+    let read_columns = authorized_reads(&mut conn, sql)?;
     let mut scanned = plan_scans(&conn, sql, &pages)?;
     scanned.extend(program_scans(&conn, sql, &pages)?);
     Ok(StatementAudit {
@@ -84,7 +84,7 @@ fn root_pages(conn: &Connection) -> Result<BTreeMap<i64, String>, CaptureError> 
 }
 
 fn authorized_reads(
-    conn: &Connection,
+    conn: &mut Connection,
     sql: &str,
 ) -> Result<BTreeSet<(String, String)>, CaptureError> {
     let seen = Arc::new(Mutex::new(BTreeSet::new()));
@@ -100,9 +100,11 @@ fn authorized_reads(
                 .insert((table_name.to_string(), column_name.to_string()));
         }
         Authorization::Allow
-    }));
+    }))
+    .map_err(|error| failed("installing the audit authorizer", error))?;
     let prepared = conn.prepare(sql).map(drop);
-    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .map_err(|error| failed("removing the audit authorizer", error))?;
     prepared.map_err(|error| failed("preparing the audited statement", error))?;
     let reads = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     Ok(reads)
