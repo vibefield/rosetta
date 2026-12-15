@@ -3404,6 +3404,43 @@ now does too, through a start-time **enrollment file**:
   holds just the recorded turn ends. Readers and writers retain the same answers
   without either index while a progressive build is underway.
 
+### Managed History storage
+
+Only a supervised `--capacity-stdio-v1` process installs the
+[managed SQLite VFS](../crates/rosettad/src/admission/sqlite.rs). The parent
+admits 64 MiB of startup and metadata headroom before the child opens a store.
+SQLite and other storage writers then share grants in 8 MiB windows, with a
+larger request when one operation needs it. A grant stays live through the
+native write. Both serve and rebuild emit `@vf-capacity/2` records with
+the request sequence, byte count and any retired sequence IDs. Version 2
+requires managed SQLite admission and build verification. Pair it with a
+supervisor that rejects earlier records before granting startup space.
+The launch switch and `vault_capacity: 1` describe the stdio transport.
+
+The shim keeps the bundled Unix or Windows SQLite file, locking and sync
+operations. It charges writes, growth through truncate and WAL shared-memory
+extension. That includes backup destinations, journals, checkpoints and
+private FTS5 builds. SQLite's own unnamed temporary files use exclusive names
+under the checked scratch directory. The shim declines optional preallocation
+and covers gaps and rewrites. These conservative estimates support cooperative
+admission. Filesystem allocation, concurrent writes by other programs and
+media removal can still cause I/O errors. A refused grant stops the pending
+operation and fences the supervised process.
+
+The projection uses WAL with automatic checkpoints and can run TRUNCATE
+or PASSIVE checkpoints while readers pin old frames. The search worker
+builds privately with journaling off and maintains published generations in
+WAL mode. Keep the [WAL reset fix](https://www.sqlite.org/wal.html#the_wal_reset_bug)
+in the bundled engine across targets. The current
+[rusqlite 0.40.2 bundle](https://docs.rs/crate/rusqlite/0.40.2)
+links [SQLite 3.53.2](https://www.sqlite.org/releaselog/3_53_2.html). Before opening a managed store, query
+`sqlite_version()` and `sqlite_source_id()` in memory and compare the result
+with the build headers. The managed JSON ready event reports both values.
+When updating SQLite, review the native VFS methods, check the source ID
+against the upstream release and run `cargo test --locked -p rosettad
+--test managed_capacity --test sqlite_capacity --test managed_scratch` on
+each supported OS. Check the packaged binary's ready event too.
+
 ## 7. Performance playbook
 
 > The detailed implementation design — the pure op-stream pipeline, crate seams,

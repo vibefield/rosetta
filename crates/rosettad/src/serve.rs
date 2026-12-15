@@ -576,7 +576,11 @@ fn announce_ready(
             ready["capture_scratch"] = serde_json::json!(1);
         }
         if flags.capacity_stdio {
+            let (version, source) = crate::admission::sqlite_build()
+                .ok_or("missing managed SQLite build verification")?;
             ready["vault_capacity"] = serde_json::json!(1);
+            ready["sqlite_version"] = serde_json::json!(version);
+            ready["sqlite_source_id"] = serde_json::json!(source);
         }
         if let Some(guard) = &announcement {
             ready["announce"] = serde_json::Value::from(guard.path().display().to_string());
@@ -1711,9 +1715,13 @@ fn publish_fresh_ram_projection(
     let shutdown = Arc::clone(stop);
     store
         .conn()
-        .progress_handler(16_384, Some(move || shutdown.load(Ordering::Relaxed)));
+        .progress_handler(16_384, Some(move || shutdown.load(Ordering::Relaxed)))
+        .map_err(|error| format!("installing projection shutdown handler: {error}"))?;
     let finalized = instrument.finish_bulk_load(&mut store);
-    store.conn().progress_handler(0, None::<fn() -> bool>);
+    store
+        .conn()
+        .progress_handler(0, None::<fn() -> bool>)
+        .map_err(|error| format!("removing projection shutdown handler: {error}"))?;
     finalized.map_err(|error| format!("finalizing canonical RAM projection: {error}"))?;
     control.publishing()?;
     // A resumed build's rows are final only now (finalization neither reads

@@ -100,9 +100,11 @@ fn authorized_reads(
                 .insert((table_name.to_string(), column_name.to_string()));
         }
         Authorization::Allow
-    }));
+    }))
+    .map_err(|error| failed("installing the audit authorizer", error))?;
     let prepared = conn.prepare(sql).map(drop);
-    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .map_err(|error| failed("removing the audit authorizer", error))?;
     prepared.map_err(|error| failed("preparing the audited statement", error))?;
     let reads = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     Ok(reads)

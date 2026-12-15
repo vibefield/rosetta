@@ -55,7 +55,7 @@ impl Fixture {
         assert!(fixture.next().starts_with("clock: wall_ms="));
         let event: serde_json::Value = serde_json::from_str(&fixture.next()).unwrap();
         assert_eq!(event["event"], "clock");
-        assert_eq!(fixture.next(), "@vf-capacity/1 1 67108864");
+        assert_eq!(fixture.next(), "@vf-capacity/2 1 67108864");
         assert!(!fixture.home.stores_root().exists());
         fixture
     }
@@ -88,6 +88,31 @@ fn stale_handshake_never_opens_a_database_or_publishes_readiness() {
 }
 
 #[test]
+fn managed_rebuild_requires_the_same_handshake_before_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let scratch = tmp.path().join("scratch");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir(&scratch).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rosettad"))
+        .args(["rebuild", "--db"])
+        .arg(data.join("history.db"))
+        .args(["--capacity-stdio-v1", "--scratch-root"])
+        .arg(&scratch)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "@vf-capacity/2 1 67108864"
+    );
+    for dir in [data, scratch] {
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn supervised_ingestion_requests_capacity_and_stops_on_parent_loss() {
     let mut f = Fixture::start();
     f.respond(1);
@@ -98,7 +123,7 @@ fn supervised_ingestion_requests_capacity_and_stops_on_parent_loss() {
     loop {
         assert!(Instant::now() < until, "did not reach publication");
         let line = f.next();
-        if let Some(fields) = line.strip_prefix("@vf-capacity/1 ") {
+        if let Some(fields) = line.strip_prefix("@vf-capacity/2 ") {
             let request = fields
                 .split_whitespace()
                 .map(|word| word.parse::<u64>().unwrap())
@@ -119,6 +144,11 @@ fn supervised_ingestion_requests_capacity_and_stops_on_parent_loss() {
             && event["event"] == "ready"
         {
             assert_eq!(event["vault_capacity"], 1);
+            assert_eq!(event["sqlite_version"], "3.53.2");
+            assert_eq!(
+                event["sqlite_source_id"],
+                "2026-06-03 19:12:13 d6e03d8c777cfa2d35e3b60d8ec3e0187f3e9f99d8e2ee9cac695fd6fcdf1a24"
+            );
             ready = true;
         }
     }

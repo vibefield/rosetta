@@ -5,13 +5,45 @@
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use rosetta_admission::Permit;
 use same_file::Handle;
 
 mod sqlite;
+
+static SQLITE_BUILD: OnceLock<(String, String)> = OnceLock::new();
+
+/// Check the engine linked into this process before touching a store. The
+/// WAL reset fix is required even when the daemon is the sole writer, since
+/// checkpointing can involve another connection. Require the exact bundled
+/// source from the build headers so a different package cannot pass silently.
+fn verify_sqlite_build() -> io::Result<()> {
+    use rusqlite::{Connection, ffi};
+    if rusqlite::version_number() < 3_051_003 {
+        return Err(unavailable());
+    }
+    let (version, source): (String, String) = Connection::open_in_memory()
+        .and_then(|conn| {
+            conn.query_row("SELECT sqlite_version(), sqlite_source_id()", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+        })
+        .map_err(|_| unavailable())?;
+    if version.as_bytes() != ffi::SQLITE_VERSION.to_bytes()
+        || source.as_bytes() != ffi::SQLITE_SOURCE_ID.to_bytes()
+    {
+        return Err(unavailable());
+    }
+    SQLITE_BUILD
+        .set((version, source))
+        .map_err(|_| unavailable())
+}
+
+pub(crate) fn sqlite_build() -> Option<&'static (String, String)> {
+    SQLITE_BUILD.get()
+}
 
 // The standing grant covers startup and filesystem metadata. SQLite file
 // growth and the other known byte paths use additional shared windows.
@@ -107,7 +139,7 @@ impl Account {
 fn exchange(seq: u64, bytes: u64, retired: &[u64]) -> io::Result<()> {
     {
         let mut out = io::stdout().lock();
-        write!(out, "@vf-capacity/1 {seq} {bytes}")?;
+        write!(out, "@vf-capacity/2 {seq} {bytes}")?;
         for id in retired {
             write!(out, " {id}")?;
         }
@@ -211,7 +243,8 @@ pub(crate) fn install(data: &Path, scratch: &Path, export: Option<&Path>) -> io:
     rosetta_admission::install(Box::new(move |peak| {
         channel.request(|a| a.grant(peak, exchange))
     }))?;
-    sqlite::install(scratch)
+    sqlite::install(scratch)?;
+    verify_sqlite_build()
 }
 
 #[cfg(test)]
