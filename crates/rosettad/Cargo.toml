@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+rosetta-admission = { path = "../admission" }
 rosetta-adapter-antigravity = { path = "../adapters/antigravity" }
 rosetta-adapter-claude-code = { path = "../adapters/claude-code" }
 rosetta-adapter-codex = { path = "../adapters/codex" }

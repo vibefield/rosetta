@@ -286,6 +286,8 @@ impl InputSource {
                             "composed transcript exceeds 64 GiB".into(),
                         ));
                     }
+                    let _permit = rosetta_admission::reserve(bytes.len() as u64)
+                        .map_err(|e| io_error("reserving decoded input", &path, e))?;
                     spool
                         .write_all(bytes)
                         .map_err(|e| io_error("writing decoded spool", &path, e))?;

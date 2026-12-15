@@ -171,6 +171,7 @@ impl VerifiedMember {
         let mut temporary = temporary_beside(destination)?;
         (&self.file).rewind()?;
         let copy = temporary.as_file_mut();
+        let _permit = rosetta_admission::reserve(self.len.saturating_add(8192))?;
         io::copy(&mut (&self.file).take(self.len.saturating_add(1)), copy)?;
         copy.sync_all()?;
         copy.rewind()?;
@@ -197,6 +198,7 @@ pub fn place_bytes(bytes: &[u8], destination: &Path) -> Result<(), PlaceError> {
         return Ok(());
     }
     let mut temporary = temporary_beside(destination)?;
+    let _permit = rosetta_admission::reserve(bytes.len() as u64 + 8192)?;
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
     persist(temporary, destination, &expected)?;

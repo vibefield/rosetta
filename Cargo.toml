@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/adapter-support",
+    "crates/admission",
     "crates/adapters/antigravity",
     "crates/adapters/claude-code",
     "crates/adapters/codex",

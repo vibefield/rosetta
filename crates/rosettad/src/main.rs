@@ -60,8 +60,9 @@ use rosetta_store::Store;
 use crate::enroll::{Enrollment, RuntimeTarget, resolve_targets};
 use crate::runtime_ledger::{LedgerRuntime, ledger_runtimes, open_runtime_ledger};
 
-/// Stdout is a report (the ready line, milestones, census, profiles), never
-/// control. std's `println!` panics when a write fails: a reader that went
+/// Normal stdout is a report (the ready line, milestones, census, profiles).
+/// An opt-in capacity channel sends separate, strictly framed control records.
+/// std's `println!` panics when a write fails: a reader that went
 /// away (EPIPE) would kill the sole canonical writer mid-import with exit
 /// 101 and nothing published. Every module below prints through this one
 /// instead; a line still goes out whole under the stdout lock, and a failed
@@ -86,6 +87,7 @@ pub(crate) fn report_line(line: std::fmt::Arguments<'_>) {
         .and_then(|()| stdout.write_all(b"\n"));
 }
 
+mod admission;
 mod announce;
 mod auth_files;
 mod bench;
@@ -140,7 +142,9 @@ fn main() -> ExitCode {
     if args
         .first()
         .is_some_and(|arg| arg != "serve" && arg != "rebuild")
-        && args.iter().any(|arg| arg == "--scratch-root")
+        && args
+            .iter()
+            .any(|arg| arg == "--scratch-root" || arg == "--capacity-stdio-v1")
     {
         eprintln!("rosettad: --scratch-root requires serve or rebuild");
         return ExitCode::from(2);
@@ -270,6 +274,7 @@ struct Flags {
     export_root: Option<PathBuf>,
     /// serve and rebuild: pre-provisioned capture scratch for this attachment.
     scratch_root: Option<PathBuf>,
+    capacity_stdio: bool,
     ticks: Option<u64>,
     ledger: Option<PathBuf>,
     /// serve only: the localhost listen address.
@@ -391,6 +396,9 @@ struct Flags {
 
 impl Flags {
     fn configure_scratch(&self, db: &std::path::Path) -> Result<(), String> {
+        if self.capacity_stdio && self.scratch_root.is_none() {
+            return Err("--capacity-stdio-v1 requires --scratch-root".into());
+        }
         if let Some(root) = &self.scratch_root {
             let parent = crate::projection_parent(db);
             if !db.is_absolute()
@@ -404,6 +412,10 @@ impl Flags {
                     "--scratch-root requires an absolute --db with an existing data directory"
                         .into(),
                 );
+            }
+            if self.capacity_stdio {
+                admission::install(parent, root, self.export_root.as_deref())
+                    .map_err(|_| "managed History capacity handshake failed".to_string())?;
             }
             rosetta_capture::configure_scratch_root(root)
                 .map_err(|error| format!("--scratch-root {}: {error}", root.display()))?;
@@ -437,6 +449,7 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         debug_auth: false,
         export_root: None,
         scratch_root: None,
+        capacity_stdio: false,
         ticks: None,
         ledger: None,
         addr: None,
@@ -686,6 +699,13 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--debug-auth" => {
                 flags.debug_auth = true;
+                at += 1;
+            }
+            "--capacity-stdio-v1" => {
+                if flags.capacity_stdio {
+                    return Err("duplicate managed capacity switch".into());
+                }
+                flags.capacity_stdio = true;
                 at += 1;
             }
             "--scratch-root" => {

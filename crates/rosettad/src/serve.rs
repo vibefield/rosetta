@@ -39,6 +39,18 @@ use rosetta_capture::{NotifyEvents, SourceWake};
 /// pipe and closes its write end on shutdown (also closed on parent exit).
 /// Only serve owns that pipe. Interactive invocations retain Ctrl+C.
 async fn stop_requested() -> std::io::Result<()> {
+    if rosetta_admission::managed() {
+        // The capacity channel owns stdin, including the explicit supervised
+        // drain command on Windows. There must never be a second reader.
+        tokio::select! {
+            _ = async {
+                while !crate::admission::stopping() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            } => return Ok(()),
+            signal = tokio::signal::ctrl_c() => return signal,
+        }
+    }
     #[cfg(windows)]
     if std::env::var_os("ROSETTAD_STOP_ON_STDIN_EOF").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
@@ -562,6 +574,9 @@ fn announce_ready(
             // Acknowledge only this binding. Never put a local path or an
             // unimplemented capacity/lease protocol on the ready line.
             ready["capture_scratch"] = serde_json::json!(1);
+        }
+        if flags.capacity_stdio {
+            ready["vault_capacity"] = serde_json::json!(1);
         }
         if let Some(guard) = &announcement {
             ready["announce"] = serde_json::Value::from(guard.path().display().to_string());

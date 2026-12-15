@@ -1459,6 +1459,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rosetta-admission"
+version = "0.1.13"
+
+[[package]]
 name = "rosetta-bench-corpus"
 version = "0.1.13"
 dependencies = [
@@ -1476,6 +1480,7 @@ version = "0.1.13"
 dependencies = [
  "blake3",
  "notify",
+ "rosetta-admission",
  "rusqlite",
  "same-file",
  "serde",
@@ -1629,6 +1634,7 @@ dependencies = [
  "blake3",
  "image",
  "libc",
+ "rosetta-admission",
  "rosetta-core",
  "rosetta-media",
  "rosetta-pricing",
@@ -1659,6 +1665,7 @@ dependencies = [
  "rosetta-adapter-opencode",
  "rosetta-adapter-pi",
  "rosetta-adapter-support",
+ "rosetta-admission",
  "rosetta-bench-corpus",
  "rosetta-capture",
  "rosetta-core",
