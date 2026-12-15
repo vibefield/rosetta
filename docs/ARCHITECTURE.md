@@ -3431,9 +3431,12 @@ The projection uses WAL with automatic checkpoints and can run TRUNCATE
 or PASSIVE checkpoints while readers pin old frames. The search worker
 builds privately with journaling off and maintains published generations in
 WAL mode. Keep the [WAL reset fix](https://www.sqlite.org/wal.html#the_wal_reset_bug)
-in the bundled engine across targets. The current
-[rusqlite 0.40.2 bundle](https://docs.rs/crate/rusqlite/0.40.2)
-links [SQLite 3.53.2](https://www.sqlite.org/releaselog/3_53_2.html). Before opening a managed store, query
+and the [fix for mismatched WAL page sizes](https://rustsec.org/advisories/RUSTSEC-2026-0459.html)
+in the bundled engine across targets. Restored stores may include a WAL
+created outside this process. The current
+[rusqlite 0.41.1 bundle](https://docs.rs/crate/rusqlite/0.41.1)
+links [SQLite 3.54.1](https://sqlite.org/releaselog/3_54_1.html).
+Before opening a managed store, query
 `sqlite_version()` and `sqlite_source_id()` in memory and compare the result
 with the build headers. The managed JSON ready event reports both values.
 When updating SQLite, review the native VFS methods, check the source ID

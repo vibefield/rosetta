@@ -144,10 +144,10 @@ fn supervised_ingestion_requests_capacity_and_stops_on_parent_loss() {
             && event["event"] == "ready"
         {
             assert_eq!(event["vault_capacity"], 1);
-            assert_eq!(event["sqlite_version"], "3.53.2");
+            assert_eq!(event["sqlite_version"], "3.54.1");
             assert_eq!(
                 event["sqlite_source_id"],
-                "2026-06-03 19:12:13 d6e03d8c777cfa2d35e3b60d8ec3e0187f3e9f99d8e2ee9cac695fd6fcdf1a24"
+                "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76"
             );
             ready = true;
         }

@@ -16,12 +16,12 @@ mod sqlite;
 static SQLITE_BUILD: OnceLock<(String, String)> = OnceLock::new();
 
 /// Check the engine linked into this process before touching a store. The
-/// WAL reset fix is required even when the daemon is the sole writer, since
-/// checkpointing can involve another connection. Require the exact bundled
-/// source from the build headers so a different package cannot pass silently.
+/// engine must cover both checkpoint WAL resets and mismatched WAL page
+/// sizes on restored databases. Check the exact bundled source against
+/// the build headers so a different package cannot pass silently.
 fn verify_sqlite_build() -> io::Result<()> {
     use rusqlite::{Connection, ffi};
-    if rusqlite::version_number() < 3_051_003 {
+    if rusqlite::version_number() < 3_054_001 {
         return Err(unavailable());
     }
     let (version, source): (String, String) = Connection::open_in_memory()
