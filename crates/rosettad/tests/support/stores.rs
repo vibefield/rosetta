@@ -80,6 +80,16 @@ pub fn generated_ids(root: &Path) -> Vec<String> {
     ids
 }
 
+/// A verifier fixture needs real ancestors all the way to the root. On
+/// macOS the normal temporary base is often under /var, a system symlink.
+/// Resolve that base before creating any paths captured in store receipts.
+pub fn fixture_dir() -> tempfile::TempDir {
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    let base = base.canonicalize().unwrap();
+    tempfile::tempdir_in(base).unwrap()
+}
+
 /// A home whose Claude Code root (`~/.claude`) holds the `basic-chat`
 /// fixture, a data root, and the record a supervisor would write.
 pub struct Home {
@@ -97,7 +107,7 @@ impl Default for Home {
 
 impl Home {
     pub fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = fixture_dir();
         let home = temp.path().join("home");
         copy_tree(&fixture("basic-chat"), &home.join(".claude"));
         let db = temp.path().join("data/rosetta.db");

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
-use support::stores::{Home, copy_tree, projection_sessions, succeeded};
+use support::stores::{Home, copy_tree, fixture_dir, projection_sessions, succeeded};
 
 fn run(db: &Path, record: Option<&Path>, expected: Option<&str>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rosettad"));
@@ -260,7 +260,7 @@ fn completed_split_keeps_the_legacy_ledger_and_all_named_projections_verifiable(
 
 #[test]
 fn refuses_live_writer_and_does_not_claim_an_unrelated_sibling() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = fixture_dir();
     let root = temp.path();
     let db = root.join("rosetta.db");
     fs::write(root.join("profile.json"), "private").unwrap();
@@ -282,7 +282,7 @@ fn refuses_live_writer_and_does_not_claim_an_unrelated_sibling() {
 
 #[test]
 fn never_repairs_partial_or_replaced_history_layouts() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = fixture_dir();
     let root = temp.path();
     let db = root.join("rosetta.db");
     let missing = root.join("missing/rosetta.db");
@@ -294,6 +294,9 @@ fn never_repairs_partial_or_replaced_history_layouts() {
     assert_eq!(fs::read_dir(&archive).unwrap().count(), 0);
     #[cfg(unix)]
     {
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(root, &alias).unwrap();
+        refused(run(&alias.join("rosetta.db"), None, None), "link");
         std::os::unix::fs::symlink(root, root.join("rosetta.db.stores")).unwrap();
         refused(run(&db, None, None), "link");
     }
