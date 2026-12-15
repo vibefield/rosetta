@@ -79,13 +79,8 @@ pub(crate) fn stage_ram_projection(
     staging: &Path,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), String> {
-    let page_size = if rosetta_admission::managed() {
-        source
-            .pragma_query_value(None, "page_size", |row| row.get::<_, u32>(0))
-            .map_err(|e| e.to_string())?
-    } else {
-        0
-    };
+    // The managed daemon reserves each destination write in its SQLite
+    // VFS, including steps that span multiple host admission windows.
     let mut destination = Connection::open(staging).map_err(|error| error.to_string())?;
     destination
         .execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")
@@ -100,8 +95,6 @@ pub(crate) fn stage_ram_projection(
         }
         // sqlite3_backup_step returns its own result code. Until backup_finish,
         // the destination handle can still describe SQLITE_OK ("not an error").
-        let _permit = rosetta_admission::reserve(u64::from(page_size) * STEP_PAGES as u64 + 65536)
-            .map_err(|e| e.to_string())?;
         let step = backup.step(STEP_PAGES).map_err(|error| match &error {
             rusqlite::Error::SqliteFailure(code, _) => code.to_string(),
             _ => error.to_string(),

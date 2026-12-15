@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use rosetta_admission::Permit;
 use same_file::Handle;
 
-// Cover startup, metadata and the small synchronous SQLite operations with a
-// standing grant. This is headroom, not a bound on unrelated SQLite writes.
-// Large known byte paths request additional, shared windows.
+mod sqlite;
+
+// The standing grant covers startup and filesystem metadata. SQLite file
+// growth and the other known byte paths use additional shared windows.
 const OPEN: u64 = 64 * 1024 * 1024;
 const WINDOW: u64 = 8 * 1024 * 1024;
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -209,7 +210,8 @@ pub(crate) fn install(data: &Path, scratch: &Path, export: Option<&Path>) -> io:
         })?;
     rosetta_admission::install(Box::new(move |peak| {
         channel.request(|a| a.grant(peak, exchange))
-    }))
+    }))?;
+    sqlite::install(scratch)
 }
 
 #[cfg(test)]

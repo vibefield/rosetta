@@ -171,15 +171,8 @@ pub fn snapshot(db_path: &Path) -> Result<SnapshotOutcome, CaptureError> {
     source
         .busy_timeout(BUSY_TIMEOUT)
         .map_err(|error| CaptureError::InvalidConfig(format!("configuring snapshot: {error}")))?;
-    // SQLite may restart a backup when its source changes. Charge every
-    // step, including repeated pages, with headroom for the rollback copy.
-    let page_size = if rosetta_admission::managed() {
-        source
-            .pragma_query_value(None, "page_size", |row| row.get::<_, u32>(0))
-            .map_err(|_| CaptureError::InvalidConfig("snapshot page size unavailable".into()))?
-    } else {
-        0
-    };
+    // The managed daemon's VFS reserves actual writes, including replayed
+    // pages if a changing source causes this backup to restart.
     let mut conn = rusqlite::Connection::open(&copy)
         .map_err(|error| CaptureError::InvalidConfig(format!("opening snapshot: {error}")))?;
     {
@@ -187,8 +180,6 @@ pub fn snapshot(db_path: &Path) -> Result<SnapshotOutcome, CaptureError> {
             .map_err(|error| CaptureError::InvalidConfig(format!("starting backup: {error}")))?;
         let mut stalled = 0_u32;
         loop {
-            let _permit = rosetta_admission::reserve(u64::from(page_size) * 256 * 2 + 65536)
-                .map_err(|e| io_error("reserving snapshot", &copy, e))?;
             match backup
                 .step(256)
                 .map_err(|error| CaptureError::InvalidConfig(format!("backing up: {error}")))?
