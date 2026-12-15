@@ -278,7 +278,7 @@ pub fn cmd_brutal_ingest(
     if flags.sqlite_location == SqliteLocation::Memory {
         let stage = Instant::now();
         connection
-            .backup(rusqlite::MAIN_DB, &flags.db, None)
+            .backup(rusqlite::MAIN_DB, &flags.db, rusqlite::backup::NO_PROGRESS)
             .map_err(|error| format!("materializing in-memory SQLite control: {error}"))?;
         times.materialize_ms = elapsed_ms(stage);
     }

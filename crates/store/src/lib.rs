@@ -1028,6 +1028,19 @@ impl Store {
         Ok(())
     }
 
+    /// Install or clear cancellation on this writer while no statement is
+    /// borrowing it. The caller keeps the writer private during finalization.
+    pub fn progress_handler<F>(
+        &mut self,
+        operations: i32,
+        handler: Option<F>,
+    ) -> rusqlite::Result<()>
+    where
+        F: FnMut() -> bool + Send + 'static,
+    {
+        self.conn.progress_handler(operations, handler)
+    }
+
     /// Read access for queries (single-threaded use; the server opens its
     /// own read connections against the same file).
     pub fn conn(&self) -> &Connection {

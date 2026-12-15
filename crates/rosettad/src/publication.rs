@@ -172,7 +172,9 @@ mod tests {
         std::fs::File::create(&staged).unwrap();
         stage_ram_projection(&source, &staged, || false).unwrap();
         let reference = dir.path().join("reference.sqlite");
-        source.backup(rusqlite::MAIN_DB, &reference, None).unwrap();
+        source
+            .backup(rusqlite::MAIN_DB, &reference, rusqlite::backup::NO_PROGRESS)
+            .unwrap();
         assert_eq!(
             std::fs::read(&staged).unwrap(),
             std::fs::read(&reference).unwrap()

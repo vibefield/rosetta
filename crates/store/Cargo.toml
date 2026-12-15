@@ -8,7 +8,7 @@ rosetta-admission = { path = "../admission" }
 blake3.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["hooks"] }
 rosetta-core = { path = "../core" }
 rosetta-pricing = { path = "../pricing" }
 # Display renditions of image members (assets/renditions.rs): a pure kernel below storage.

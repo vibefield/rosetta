@@ -1714,12 +1714,10 @@ fn publish_fresh_ram_projection(
     // on shutdown while the staged ledger remains the recovery source.
     let shutdown = Arc::clone(stop);
     store
-        .conn()
         .progress_handler(16_384, Some(move || shutdown.load(Ordering::Relaxed)))
         .map_err(|error| format!("installing projection shutdown handler: {error}"))?;
     let finalized = instrument.finish_bulk_load(&mut store);
     store
-        .conn()
         .progress_handler(0, None::<fn() -> bool>)
         .map_err(|error| format!("removing projection shutdown handler: {error}"))?;
     finalized.map_err(|error| format!("finalizing canonical RAM projection: {error}"))?;
