@@ -82,11 +82,7 @@ fn sql_value(value: SqlValue) -> serde_json::Value {
 
 fn query_rows(connection: &Connection, sql: &str, bind: Option<&str>) -> Vec<String> {
     let mut statement = connection.prepare(sql).unwrap();
-    let names: Vec<_> = statement
-        .column_names()
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
+    let names: Vec<_> = statement.column_names().map(str::to_owned).collect();
     let mut rows = match bind {
         Some(value) => statement.query([value]),
         None => statement.query([]),

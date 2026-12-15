@@ -722,11 +722,7 @@ fn canonical_rows(db: &Path) -> std::collections::BTreeMap<String, Vec<String>> 
         "usage_bucket",
     ] {
         let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
-        let columns: Vec<String> = statement
-            .column_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
         let mut rows = statement
             .query_map([], |row| {
                 let mut fields = Vec::new();

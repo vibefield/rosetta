@@ -108,11 +108,7 @@ fn rows(
     bind: Option<&str>,
 ) -> Vec<Map<String, Value>> {
     let mut statement = connection.prepare(sql).unwrap();
-    let names: Vec<String> = statement
-        .column_names()
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let mut result = match bind {
         Some(value) => statement.query(rusqlite::params![value]).unwrap(),
         None => statement.query([]).unwrap(),

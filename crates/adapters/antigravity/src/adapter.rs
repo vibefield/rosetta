@@ -505,8 +505,7 @@ mod tests {
             .prepare(sql)
             .unwrap()
             .column_names()
-            .iter()
-            .map(|name| (*name).to_owned())
+            .map(str::to_owned)
             .collect()
     }
 
