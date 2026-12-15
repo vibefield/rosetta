@@ -98,7 +98,7 @@ jobs:
       # History tests. Other suites require Unix signals and permission modes.
       - run: cargo test --locked -p rosetta-capture --lib --test managed_scratch -- --test-threads=2
       - run: 'cargo test --locked -p rosettad --bin rosettad -- footprint:: stores::split::space::'
-      - run: cargo test --locked -p rosettad --test closed_family --test managed_scratch --test stores_serve --test stores_split -- --test-threads=2
+      - run: cargo test --locked -p rosettad --test closed_family --test managed_capacity --test sqlite_capacity --test managed_scratch --test stores_serve --test stores_split -- --test-threads=2
       - run: cargo test --locked -p rosettad --test stores_delete --test stores_rebuild --test stores_reload -- --test-threads=2
 
   swift:
@@ -159,7 +159,7 @@ jobs:
   check:
     name: CI passed
     if: always()
-    needs: [workflows, groundtruth, quality, test, swift, npm]
+    needs: [workflows, groundtruth, quality, test, windows-history, swift, npm]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
