@@ -160,6 +160,54 @@ async function run() {
         getComputedStyle(document.querySelector('.ah-col--measure .ah-newpill')).bottom];
     }), ['12px', '8px', '8px', '8px', '48px', '40px']);
 
+    // R12: a host's foot under the conversation stands on the transcript's
+    // measure at the column's foot; the lines' end and the floating controls
+    // make room for its height; its own control takes a press, and the rest
+    // of its layer lets the pointer through to the lines.
+    await mount('footed');
+    await click('.ah-project-list-item[data-motion-key="p0"]');
+    await until(() => document.querySelector('.ah-session-list-item[data-motion-key="s0"]'), 'sessions under a foot');
+    await click('.ah-session-list-item[data-motion-key="s0"]');
+    await until(() => document.querySelector('.ah-sessionfoot [data-host-foot="s0"]'), 'the host\'s foot for the session');
+    await until(() => document.querySelector('[data-timeline-id="s0-t1"]'), 'the transcript under the foot');
+    // while the messages load, their wait ends where the foot begins
+    assert.equal(await check(() => {
+      const wait = document.querySelector('.tr-loading');
+      return wait === null || Math.round(document.querySelector('.ah-sessionfoot').getBoundingClientRect().top - wait.getBoundingClientRect().bottom) === 0;
+    }), true, 'the wait stops at the foot');
+    await until(() => document.querySelector('.tr-stage[data-ready]'), 'the opening revealed under the foot');
+    const foot = await check(() => {
+      const box = (el) => el.getBoundingClientRect();
+      const inner = (el) => {
+        const b = box(el); const s = getComputedStyle(el);
+        return [Math.round(b.left + parseFloat(s.paddingLeft)), Math.round(b.right - parseFloat(s.paddingRight))];
+      };
+      const column = document.querySelector('.ah-col--measure');
+      const layer = document.querySelector('.ah-sessionfoot');
+      const button = document.querySelector('[data-foot-act]');
+      const at = box(button);
+      return {
+        measure: inner(document.querySelector('.ah-sessionfoot__measure')),
+        lines: inner(document.querySelector('.tr')),
+        sizes: [Math.round(box(layer).height), Math.round(box(column).bottom - box(layer).bottom),
+          getComputedStyle(document.querySelector('.tr-scroll')).paddingBottom,
+          getComputedStyle(document.querySelector('.ah-col--measure .ah-newpill')).bottom,
+          getComputedStyle(document.querySelector('.tr-prompt-jump')).bottom],
+        pressed: document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2) === button,
+        through: document.elementFromPoint(box(column).left + 8, box(column).bottom - 10)?.closest('.tr-scroll') != null,
+      };
+    });
+    assert.deepEqual(foot.measure, foot.lines, 'the foot stands on the lines\' measure');
+    assert.deepEqual(foot.sizes, [42, 0, '74px', '66px', '70px'], 'its height, its place, and the room it is given');
+    assert.equal(foot.pressed, true, 'the host\'s control takes a press');
+    assert.equal(foot.through, true, 'the rest of the layer lets the pointer through to the lines');
+    await check(() => { const s = document.querySelector('.tr-scroll'); s.scrollTop = s.scrollHeight; return true; });
+    await pause(150);
+    assert.equal(await check(() => {
+      const rows = document.querySelectorAll('.tr-seg');
+      return rows[rows.length - 1].getBoundingClientRect().bottom <= document.querySelector('.ah-sessionfoot').getBoundingClientRect().top;
+    }), true, 'at the end the last line clears the foot');
+
     // The guest closes by the room's own width, not the window's: a host that
     // seats the room in 1200px of a 1440px window gets no guest until asked.
     await mount('narrow-host');
@@ -268,7 +316,7 @@ async function run() {
 
     writeFileSync(path.join(temporary, 'room.png'), (await win.webContents.capturePage()).toPNG());
     assert.deepEqual(errors, []);
-    console.log(`PASS: the room behind its ports on the demo set — catalog and one session open, every image through the asset source, the overlay mark, its own tokens, no host's honest faces, a host without an engine, a host's surface and container, openAt and the selection, the host's inset and feet, the guest by the room's width, the storage prefix, a fetching and a refusing source, the search option, the search key only as the host binds it (RO-14), unavailable words and the host's titles over them in the room and the reader (#27), consent. Screenshot: ${temporary}/room.png`);
+    console.log(`PASS: the room behind its ports on the demo set — catalog and one session open, every image through the asset source, the overlay mark, its own tokens, no host's honest faces, a host without an engine, a host's surface and container, openAt and the selection, the host's inset and feet, a host's foot under the conversation (R12), the guest by the room's width, the storage prefix, a fetching and a refusing source, the search option, the search key only as the host binds it (RO-14), unavailable words and the host's titles over them in the room and the reader (#27), consent. Screenshot: ${temporary}/room.png`);
   } catch (error) {
     console.error(error);
     process.exitCode = 1;

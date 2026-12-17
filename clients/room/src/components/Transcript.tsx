@@ -14,7 +14,7 @@ import { publishedArtifactUrl } from "./artifacts/preview";
 // relative to the session's cwd, then home-relative — never the eleven leading
 // characters that are the same on every line).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import type {
   SessionRow,
   TimelineMetaArtifact,
@@ -72,7 +72,7 @@ import {
 } from "./transcript/timeline-meta-file-source";
 
 import { scrollRowTo } from "./transcript/scroll-to-row";
-import type { RoomHeadActs } from "../host-inputs";
+import type { RoomHeadActs, RoomSessionFoot } from "../host-inputs";
 import { HostAct } from "./HostAct";
 import { activityCuts } from "./transcript/activity-plan";
 import { ReadingSessionProvider, useRoom } from "../room-context";
@@ -141,6 +141,9 @@ export interface TranscriptColumnProps {
   /** R5: the host's acts in the head, before the activity act, or its reason
    * after the range. */
   readonly headActs?: RoomHeadActs | null | undefined;
+  /** R12: the host's foot for the session, on the measure at the column's
+   * foot. The reader stands none. */
+  readonly foot?: RoomSessionFoot | null | undefined;
 }
 
 export function TranscriptColumn(props: TranscriptColumnProps) {
@@ -174,6 +177,7 @@ function SessionTranscript({
   onBackToParent,
   reader = false,
   headActs = null,
+  foot = null,
 }: TranscriptColumnProps) {
   const { sessions: leases, host, assets } = useRoom();
   const listBrowsers = useMemo(() => host?.browsers?.bind(host), [host]);
@@ -479,13 +483,24 @@ function SessionTranscript({
     window.setTimeout(() => prompt.classList.remove("is-landed"), 1400);
   };
 
+  // R12 — the host's foot stands under an open session, never in the reader;
+  // its height reaches the lines' end and the floating controls through the
+  // column (`--ah-session-foot`, host-inputs.css)
+  const standingFoot = !reader && session !== null ? foot : null;
+  const footHeight = standingFoot !== null && Number.isFinite(standingFoot.height)
+    ? Math.max(0, standingFoot.height)
+    : 0;
+
   return (
     <ThreadNavigationContext.Provider value={threadNavigation}>
     <MessageViewerContext.Provider value={reader ? null : openMessage}>
     <div
       className="ah-col ah-col--measure"
-      style={{ position: "relative" }}
+      style={standingFoot === null
+        ? { position: "relative" }
+        : { position: "relative", "--ah-session-foot": `${footHeight}px` } as CSSProperties}
       data-fold={fold.folded ? "on" : "off"}
+      data-foot={standingFoot === null ? undefined : ""}
     >
       {!reader && <header>
         {onBackToParent && <button type="button" className="tr-parent-link" title="Back to parent transcript"
@@ -670,6 +685,14 @@ function SessionTranscript({
           ? `${tail.unseen} new ${tail.unseen === 1 ? "message" : "messages"}. Scroll to latest to read.`
           : ""}
       </span>}
+      {standingFoot !== null && (
+        // R12 — on the transcript's measure at the column's foot, over the
+        // room's fade, under the floating controls
+        <div className="ah-sessionfoot">
+          <div className="ah-sessionfoot__fade" aria-hidden="true" />
+          <div className="ah-sessionfoot__measure">{standingFoot.content}</div>
+        </div>
+      )}
       {!reader && <FileViewerDialog
         renderMarkdown={viewerTarget?.message === undefined ? undefined : (text) => <AuthoredMessage text={text}
           messageKey={viewerTarget.message!.key} role={viewerTarget.message!.role} preview={false}

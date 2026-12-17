@@ -248,3 +248,54 @@
   background: var(--vf-chrome-solid); box-shadow: var(--vf-shadow-island), 0 0 0 1px var(--vf-hairline-strong);
   color: var(--vf-red); font-size: 10.5px; line-height: 1.4; white-space: normal;
 }
+
+/* R12 — ④'s foot: the host's content on the transcript's measure, in a box
+   `--ah-session-foot` tall at the column's foot, over a fade the lines run
+   under. The transcript keeps the foot's height more at its end, so its last
+   line clears the foot there, and the floating controls (Latest, Previous
+   message) stand that much higher. The layer lets the pointer through to the
+   lines; the host's controls take it. */
+.ah-col--measure[data-foot] .tr-scroll {
+  padding-bottom: calc(var(--ah-scroll-foot, 32px) + var(--ah-session-foot));
+  scroll-padding-bottom: calc(var(--ah-scroll-foot, 32px) + var(--ah-session-foot));
+}
+.ah-col--measure[data-foot] .ah-newpill { bottom: calc(var(--ah-floating-foot, 24px) + var(--ah-session-foot)); }
+.ah-col--measure[data-foot] .tr-prompt-jump { bottom: calc(var(--composer-h) + 28px + var(--ah-session-foot)); }
+/* A conversation's wait covers its lines, never its foot: the foot is the
+   session's, and what it offers stays pressable while the messages load. */
+.ah-col--measure[data-foot] .tr-loading { bottom: var(--ah-session-foot); }
+.ah-sessionfoot {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 5;
+  height: var(--ah-session-foot);
+  container: measure / inline-size;
+  pointer-events: none;
+}
+/* The top fade turned over (`.tr-frost`, transcript-head.css): the plate
+   whole at the foot, nothing 32 above the foot's box. */
+.ah-sessionfoot__fade {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  height: calc(var(--ah-session-foot) + 32px);
+  background: linear-gradient(
+    to top,
+    var(--ah-plate) 0%,
+    color-mix(in srgb, var(--ah-plate) 88%, transparent) 38%,
+    transparent 100%
+  );
+}
+/* On a host's surface, frost, as the top fade's is (room.css). */
+.ah-frame[data-ah-surface="host"] .ah-sessionfoot__fade {
+  background: none;
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  -webkit-mask-image: linear-gradient(to top, #000 0%, rgb(0 0 0 / 88%) 38%, transparent 100%);
+  mask-image: linear-gradient(to top, #000 0%, rgb(0 0 0 / 88%) 38%, transparent 100%);
+}
+/* The transcript's own measure (`.tr`, transcript.css), so the foot's edges
+   are the lines' edges; the layer is the measure's container here, as the
+   column is the transcript's. */
+.ah-sessionfoot__measure {
+  position: relative; height: 100%; max-width: 68ch; margin: 0 auto; padding: 0 28px;
+  font-size: 14px;
+}
+@container measure (max-width: 759.98px) {
+  .ah-sessionfoot__measure { padding-left: 60px; padding-right: 60px; }
+}

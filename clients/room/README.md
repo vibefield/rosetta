@@ -326,6 +326,21 @@ The callbacks are called while the room renders, so a host keeps them cheap.
     does not say).
 
   Absent: every wait is the room's own, as rosetta's app shows it.
+- **`sessionFoot(session)`** → `{ content, height }` (`RoomSessionFoot`, R12,
+  0.1.15) — what the host stands at the foot of the conversation (④) for the
+  session it shows (VibeField: what the session made, the way back to it and
+  what it holds, the row its terminal's pane wears). The room lays `content`
+  on the transcript's measure, the edges its lines keep, in a box `height` px
+  tall at the column's foot, over a fade of its own that the lines run under:
+  the top fade turned over, the plate whole at the foot and nothing 32 above
+  the box, frost on a host's surface. The transcript keeps `height` more at
+  its end, so its last line clears the foot there, and the floating controls
+  (Latest, Previous message) stand `height` higher. A conversation's wait
+  covers its lines and ends where the foot begins, so the foot stays
+  pressable while the messages load. The layer lets the pointer through to
+  the lines; what of the content takes a press says so itself
+  (`pointer-events: auto`). The reader stands none, nor a column with no
+  session. Absent, or null for a session: no foot.
 
 ## The reader (`TranscriptReader`)
 

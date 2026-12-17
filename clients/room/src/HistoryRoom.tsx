@@ -334,6 +334,7 @@ function RoomBody({
     projectActs: hostProjectActs,
     projectCard: hostProjectCard,
     sessionActs: hostSessionActs,
+    sessionFoot: hostSessionFoot,
     folders: hostFoldersOf,
     waitMark,
     importSign: hostImportSign,
@@ -937,6 +938,7 @@ function RoomBody({
               onOpenThread={openThread}
               onBackToParent={session?.parent_session_id == null ? null : () => openThread(session.parent_session_id!)}
               headActs={session === null ? null : (hostSessionActs?.(session) ?? null)}
+              foot={session === null ? null : (hostSessionFoot?.(session) ?? null)}
             />
           </div>
         )}

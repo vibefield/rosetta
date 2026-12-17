@@ -34,6 +34,7 @@ export type {
   RoomProjectRow,
   RoomRename,
   RoomSection,
+  RoomSessionFoot,
   RoomSessionRow,
   RoomWaitMark,
   RoomWaitPlace,
