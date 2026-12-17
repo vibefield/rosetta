@@ -14,6 +14,7 @@ import "../../room/src/styles/ingest.css";
 import "../../room/src/styles/transcript.css";
 import "../../room/src/styles/search.css";
 import "../../room/src/styles/reader.css";
+import "../../room/src/styles/host-inputs.css";
 
 const demo = createRoomDemo();
 const firstPrompt = demo.timelines.get("s0")[0];
@@ -85,6 +86,15 @@ function ports(scenario) {
   };
 }
 
+/** R12 — a host's foot: its content names the session it stands for, and its
+ * one control takes a press while the rest lets the pointer through. */
+const sessionFoot = (session) => ({
+  height: 42,
+  content: <div data-host-foot={session.id} style={{ display: "flex", height: "100%", alignItems: "center", justifyContent: "center" }}>
+    <button type="button" data-foot-act="" style={{ pointerEvents: "auto" }}>Go</button>
+  </div>,
+});
+
 /** A host's own store, recording every name the room writes into it. */
 const recorded = new Map();
 const recordingStore = { getItem: (key) => recorded.get(key) ?? null, setItem: (key, value) => { recorded.set(key, value); } };
@@ -119,6 +129,7 @@ function Fixture() {
   return <div style={{ height: "100%", ...(width === null ? {} : { width }) }}><HistoryRoom key={key} ref={room} {...p}
     onSelect={(selection) => log.selections.push(selection)}
     {...(name === "sized" ? { edgeInset: { top: 12, right: 8, bottom: 8, left: 8 }, scrollFoot: "48px", floatingFoot: "40px" } : {})}
+    {...(name === "footed" ? { sessionFoot } : {})}
     {...(name === "search" || name === "prefixed" ? { search: { open: sheetOpen, onOpenChange: setSheetOpen, accessory: <span data-accessory="">host</span> } } : {})}
     {...(name === "search-unbound" ? { search: { open: sheetOpen, onOpenChange: setSheetOpen, shortcut: null } } : {})}
     {...(name === "search-host-key" ? { search: { open: sheetOpen, onOpenChange: setSheetOpen, shortcut: { label: "⌥Space" } } } : {})}

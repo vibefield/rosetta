@@ -271,6 +271,26 @@ export interface RoomImportSign {
   readonly onSign: (sign: ImportSign | null) => void;
 }
 
+/* ── R12: the conversation's foot ④ ──────────────────────────────────── */
+
+/** R12 — what a host stands at the foot of the conversation (④) for the
+ * session it shows (VibeField: what the session made, the way back to it and
+ * what it holds, the row its terminal's pane wears). The room lays `content`
+ * on the transcript's measure, the edges its lines keep, in a box `height`
+ * tall at the column's foot, over a fade of the room's own that the lines run
+ * under. It keeps `height` more at the transcript's end, so the last line
+ * clears the foot there, and stands the floating controls (Latest, Previous
+ * message) `height` higher. Absent, or null for a session: no foot, the
+ * column as rosetta's app shows it. */
+export interface RoomSessionFoot {
+  /** What stands at the foot. The room's layer lets the pointer through to
+   * the lines beneath; what of the content takes a press says so itself
+   * (`pointer-events: auto`). */
+  readonly content: ReactNode;
+  /** The foot's height in CSS px. */
+  readonly height: number;
+}
+
 /* ── everything, as `HistoryRoomProps` carries it ───────────────────────── */
 
 export interface RoomHostInputs {
@@ -309,6 +329,8 @@ export interface RoomHostInputs {
   readonly waitMark?: RoomWaitMark | undefined;
   /** R11 — the import's sign, drawn by the host (`RoomImportSign`). */
   readonly importSign?: RoomImportSign | undefined;
+  /** R12 — ④'s foot, for the session it shows (`RoomSessionFoot`). */
+  readonly sessionFoot?: ((session: SessionRow) => RoomSessionFoot | null | undefined) | undefined;
 }
 
 /** Only the host's inputs, picked out of the room's props. */
@@ -329,6 +351,7 @@ export function hostInputsOf(props: RoomHostInputs): RoomHostInputs {
     repositoryUrl: props.repositoryUrl,
     waitMark: props.waitMark,
     importSign: props.importSign,
+    sessionFoot: props.sessionFoot,
   };
 }
 
