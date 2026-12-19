@@ -41,6 +41,7 @@ import type { SearchResponse } from "./generated/SearchResponse";
 import type { ServerFrame } from "./generated/ServerFrame";
 import type { SessionResponse } from "./generated/SessionResponse";
 import type { SessionRow } from "./generated/SessionRow";
+import type { SessionSourcesResponse } from "./generated/SessionSourcesResponse";
 import type { SessionsResponse } from "./generated/SessionsResponse";
 import type { StatusResponse } from "./generated/StatusResponse";
 import type { TimelinePage } from "./generated/TimelinePage";
@@ -60,6 +61,10 @@ import type { ActivityResponse } from "./generated/ActivityResponse";
 import type { DayUsageResponse } from "./generated/DayUsageResponse";
 
 export const DEFAULT_BASE_URL = "http://127.0.0.1:4640";
+
+/** Sessions one {@link RosettaClient.sessionSources} call may ask about: the
+ * daemon refuses a longer list. */
+export const MAX_SESSION_SOURCES = 256;
 
 /**
  * How a client proves itself to a daemon started with `--token-file`
@@ -427,6 +432,29 @@ export class RosettaClient {
    * back too, and `root_session_id` names the navigable thread. */
   sessionsByNativeId(nativeSessionIds: readonly string[], signal?: AbortSignal): Promise<SessionsResponse> {
     return this.sessions({ native_session_id: nativeSessionIds.join(","), limit: 1000 }, signal);
+  }
+
+  /** Whether each session's agent still holds its own transcript on this
+   * machine: `present` is `true`, `false`, or `null` when the daemon cannot
+   * say (never read `null` as absent). Sessions the daemon does not hold are
+   * left out. At most {@link MAX_SESSION_SOURCES} ids a call; `fresh` has
+   * the daemon look at the agents' roots again first. Bearer only. */
+  sessionSources(
+    sessionIds: readonly string[],
+    options: { fresh?: boolean } = {},
+    signal?: AbortSignal,
+  ): Promise<SessionSourcesResponse> {
+    if (sessionIds.length > MAX_SESSION_SOURCES) {
+      throw new RangeError(`a call asks about at most ${MAX_SESSION_SOURCES} sessions, not ${sessionIds.length}`);
+    }
+    if (sessionIds.length === 0) return Promise.resolve({ sources: [] });
+    return this.request(
+      `/api/session-sources${queryString({
+        session_id: sessionIds.join(","),
+        fresh: options.fresh === true ? 1 : undefined,
+      })}`,
+      withSignal(signal),
+    );
   }
 
   session(id: string, signal?: AbortSignal): Promise<SessionResponse> {

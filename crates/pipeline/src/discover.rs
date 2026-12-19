@@ -3,6 +3,7 @@
 //! result and the USER decides which runtimes get `enabled = true` (the
 //! consent flag on `agent_runtime`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -36,10 +37,61 @@ pub struct Discovery {
     pub streamable_bytes: u64,
     pub newest_modified_ms: i64,
     pub walk_truncated: bool,
+    /// The sessions whose own transcript the root holds, by name. `None` for
+    /// an adapter whose sessions are not files of their own.
+    pub roster: Option<SessionRoster>,
     /// The already-filtered deterministic roster. A finite cold ingest can
     /// hand this directly to metadata admission instead of walking the same
     /// runtime root twice before it reads one transcript record.
     pub inventory: Vec<rosetta_capture::ScannedFile>,
+}
+
+/// The sessions whose own transcript a root holds now, read from the names
+/// of its files alone: no file is opened. A session is named by the files of
+/// the adapter's [`AgentAdapter::census_session_streams`], through
+/// [`AgentAdapter::named_path`], so a transcript the agent keeps compressed
+/// or archived names its session as a plain one does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionRoster {
+    /// Native ids of every session whose own transcript is in the root,
+    /// child sessions included.
+    pub sessions: BTreeSet<String>,
+    /// The ids among them whose name puts the session at the root of its own
+    /// tree. A name that cannot tell a child from a root counts it here.
+    pub conversations: BTreeSet<String>,
+    /// Every transcript's name said its session, and the walk was whole. When
+    /// false, a session that is not in `sessions` may still be in the root.
+    pub complete: bool,
+}
+
+impl SessionRoster {
+    /// Whether the root holds `native_session_id`'s own transcript: `None`
+    /// when the names cannot say (the id is not among them and the roster is
+    /// not complete).
+    pub fn holds(&self, native_session_id: &str) -> Option<bool> {
+        if self.sessions.contains(native_session_id) {
+            Some(true)
+        } else {
+            self.complete.then_some(false)
+        }
+    }
+
+    /// One transcript file of a session stream.
+    fn name(&mut self, adapter: &dyn AgentAdapter, relative_path: &str) {
+        match adapter.named_path(relative_path) {
+            Some(named) if !named.confirm => match named.session {
+                Some(session) => {
+                    if named.owner == session {
+                        self.conversations.insert(session.clone());
+                    }
+                    self.sessions.insert(session);
+                }
+                None => self.complete = false,
+            },
+            // No name, or one that proves nothing alone.
+            _ => self.complete = false,
+        }
+    }
 }
 
 /// Expand the layout's `~` against a caller-chosen home. Only the leading
@@ -155,6 +207,10 @@ pub fn discover_root(
     let mut newest_modified_ms = 0;
     let session_streams = adapter.census_session_streams();
     let mut session_count = session_streams.map(|_| 0);
+    let mut roster = session_streams.map(|_| SessionRoster {
+        complete: !report.truncated,
+        ..SessionRoster::default()
+    });
     let mut logical_streams = std::collections::BTreeSet::new();
     let mut logical_sessions = std::collections::BTreeSet::new();
     for file in &report.files {
@@ -171,11 +227,15 @@ pub fn discover_root(
                 streamable_count += 1;
                 streamable_bytes += file.size;
             }
-            if session_streams.is_some_and(|streams| streams.contains(&stream.id.as_str()))
-                && logical_sessions.insert(logical)
-                && let Some(count) = &mut session_count
-            {
-                *count += 1;
+            if session_streams.is_some_and(|streams| streams.contains(&stream.id.as_str())) {
+                if let Some(roster) = &mut roster {
+                    roster.name(adapter, &file.relative_path);
+                }
+                if logical_sessions.insert(logical)
+                    && let Some(count) = &mut session_count
+                {
+                    *count += 1;
+                }
             }
         }
     }
@@ -207,6 +267,7 @@ pub fn discover_root(
         streamable_bytes,
         newest_modified_ms,
         walk_truncated: report.truncated,
+        roster,
         inventory: report.files,
     })
 }

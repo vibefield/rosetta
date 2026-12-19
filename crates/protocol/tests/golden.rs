@@ -40,10 +40,10 @@ use rosetta_protocol::{
 };
 use rosetta_protocol::{
     ConversationTurn, DeleteStoreResponse, KindCount, LegacyState, LegacyStore, McpCalls,
-    ReloadResponse, ReloadedStore, SelectedSession, SelectionState, SplitState, StoreChange,
-    StoreRow, StoreSession, StoreSessionsResponse, StoreSource, StoreSourceState, StoreSplit,
-    StoreState, StoreStatus, StoresResponse, TurnMark, TurnOutcome, TurnOutline, TurnPage,
-    TurnPart, TurnRun, TurnState,
+    ReloadResponse, ReloadedStore, SelectedSession, SelectionState, SessionSource,
+    SessionSourcesResponse, SplitState, StoreChange, StoreRow, StoreSession, StoreSessionsResponse,
+    StoreSource, StoreSourceState, StoreSplit, StoreState, StoreStatus, StoresResponse, TurnMark,
+    TurnOutcome, TurnOutline, TurnPage, TurnPart, TurnRun, TurnState,
 };
 
 const GOLDEN_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/wire.json");
@@ -788,6 +788,24 @@ fn store_sessions() -> StoreSessionsResponse {
     }
 }
 
+/// The three answers of `GET /api/session-sources`: the agent holds the
+/// session, it does not, and the daemon cannot say.
+fn session_sources() -> SessionSourcesResponse {
+    SessionSourcesResponse {
+        sources: [
+            ("c41e…", Some(true)),
+            ("7d02…", Some(false)),
+            ("e9b3…", None),
+        ]
+        .into_iter()
+        .map(|(session_id, present)| SessionSource {
+            session_id: session_id.into(),
+            present,
+        })
+        .collect(),
+    }
+}
+
 /// `POST /api/enrollment/reload`, value for value the example hosts mirror.
 fn reload_response() -> ReloadResponse {
     ReloadResponse {
@@ -1422,6 +1440,7 @@ fn exemplars() -> serde_json::Value {
         ("reload_response", to_value(reload_response())),
         ("delete_store_response", to_value(delete_store_response())),
         ("status_stores", to_value(status_with_stores())),
+        ("session_sources", to_value(session_sources())),
     ];
     let object = wire.as_object_mut().expect("the exemplars are an object");
     for (key, value) in added {
@@ -1687,6 +1706,7 @@ fn the_turn_and_store_keys_round_trip_to_the_same_json() {
     round_trips::<ReloadResponse>("reload_response", &wire["reload_response"]);
     round_trips::<DeleteStoreResponse>("delete_store_response", &wire["delete_store_response"]);
     round_trips::<StatusResponse>("status_stores", &wire["status_stores"]);
+    round_trips::<SessionSourcesResponse>("session_sources", &wire["session_sources"]);
 
     assert_eq!(
         wire["turn_ended_notice"]["body"],
@@ -1776,6 +1796,23 @@ fn the_store_answers_are_their_documented_examples() {
             "{key} differs from its documented example"
         );
     }
+}
+
+/// The session-sources answer is the example a host mirrors: `present` is
+/// always written, and "cannot say" is `null`, never absent and never false.
+#[test]
+fn the_session_sources_answer_is_its_documented_example() {
+    let example: serde_json::Value = serde_json::from_str(
+        r#"{ "sources": [ { "session_id": "c41e…", "present": true },
+               { "session_id": "7d02…", "present": false },
+               { "session_id": "e9b3…", "present": null } ] }"#,
+    )
+    .unwrap();
+    assert_eq!(exemplars()["session_sources"], example);
+    // A reader takes a row with no verdict as "cannot say".
+    let unsaid: SessionSource =
+        serde_json::from_value(serde_json::json!({ "session_id": "e9b3…" })).unwrap();
+    assert_eq!(unsaid.present, None);
 }
 
 /// A daemon that serves one store answers today's status byte for byte: the

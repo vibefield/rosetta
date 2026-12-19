@@ -45,10 +45,12 @@ mod ingestions;
 mod library;
 pub mod members;
 mod shared_reads;
+mod sources;
 pub(crate) mod stores;
 mod turns;
 
 pub use artifacts::ExportRoot;
+pub use sources::{MAX_SESSION_SOURCES, SessionSourceProbe};
 
 const DEFAULT_LIST_LIMIT: i64 = 100;
 const DEFAULT_SEARCH_LIMIT: i64 = 50;
@@ -90,6 +92,9 @@ pub struct AppState {
     /// Where the artifact export door may place a capture (`--export-root`,
     /// RO-32). Absent, the door answers `not_ready`.
     pub export_root: Option<Arc<ExportRoot>>,
+    /// What the agents' own roots hold (`/api/session-sources`). Absent, the
+    /// route answers that it cannot say.
+    pub session_sources: Option<Arc<dyn SessionSourceProbe>>,
     /// Every store this daemon serves, in record order. A daemon whose
     /// record names no store serves one, `_home`, over the fields above.
     pub stores: Arc<crate::stores::StoreSet>,
@@ -128,6 +133,7 @@ impl AppState {
             enrolled: Arc::default(),
             auth: Arc::default(),
             export_root: None,
+            session_sources: None,
             stores: Arc::default(),
             control: None,
             home: true,
@@ -152,6 +158,7 @@ impl AppState {
             enrolled: Arc::default(),
             auth: Arc::default(),
             export_root: None,
+            session_sources: None,
             stores: Arc::default(),
             control: None,
             home: true,
@@ -201,6 +208,7 @@ impl AppState {
             enrolled: Arc::default(),
             auth: Arc::default(),
             export_root: None,
+            session_sources: None,
             stores,
             control,
             home: false,
@@ -308,6 +316,13 @@ impl AppState {
     /// from `--export-root` and has already admitted it).
     pub fn with_export_root(mut self, root: ExportRoot) -> Self {
         self.export_root = Some(Arc::new(root));
+        self
+    }
+
+    /// Attach the daemon's look at the agents' own roots (it holds the
+    /// adapters, whose names say which session a file is).
+    pub fn with_session_sources(mut self, probe: Arc<dyn SessionSourceProbe>) -> Self {
+        self.session_sources = Some(probe);
         self
     }
 
@@ -476,6 +491,8 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(ingestions::resume).route_layer(origin_guard()),
         )
         .route("/api/discoveries", get(discoveries))
+        // What the agents' own roots still hold: bearer only.
+        .route("/api/session-sources", get(sources::list))
         // The daemon's stores: bearer only (no grant lists them), and the two
         // writes under the origin guard like every write.
         .route("/api/stores", get(stores::list))

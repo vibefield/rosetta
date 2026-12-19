@@ -43,7 +43,10 @@ pub use health::{
     DaemonHealth, Footprint, FootprintSource, IngestCounterSource, IngestCounters, RuntimeIdentity,
     RuntimeTick,
 };
-pub use http::{AppState, ExportRoot, ProjectionReader, RawCommandReader, router};
+pub use http::{
+    AppState, ExportRoot, MAX_SESSION_SOURCES, ProjectionReader, RawCommandReader,
+    SessionSourceProbe, router,
+};
 pub use hub::{AbsorbReport, Hub, HubConfig, HubItem, RemovedStore, Subscription};
 pub use rosetta_protocol::{
     AdmissionCourse, BackfillState, DaemonMemory, DaemonStorage, DiscoveryRow, IngestPhase,

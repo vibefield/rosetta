@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 mod ingestion;
 pub use ingestion::*;
+mod sources;
+pub use sources::*;
 mod stores;
 pub use stores::*;
 mod turns;

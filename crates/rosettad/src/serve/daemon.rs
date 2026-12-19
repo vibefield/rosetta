@@ -829,7 +829,11 @@ fn run_transport(
         first_search,
     )
     .with_consent(roll_call.clone())
-    .with_auth(auth.clone());
+    .with_auth(auth.clone())
+    .with_session_sources(Arc::new(crate::session_sources::RootRosters::new(
+        crate::registry(),
+        flags.home.clone(),
+    )));
     if let Some(root) = export_root {
         state = state.with_export_root(root);
     }

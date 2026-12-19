@@ -142,6 +142,8 @@ export type * from "./generated/StoreChange";
 export type * from "./generated/SelectedSession";
 export type * from "./generated/SelectionState";
 export type * from "./generated/DeleteStoreResponse";
+export type * from "./generated/SessionSourcesResponse";
+export type * from "./generated/SessionSource";
 export type * from "./generated/StoreStatus";
 export type * from "./generated/UsageScope";
 export type * from "./generated/PricingResponse";

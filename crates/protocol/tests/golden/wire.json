@@ -1600,6 +1600,22 @@
       "updated_at": 20000
     }
   },
+  "session_sources": {
+    "sources": [
+      {
+        "present": true,
+        "session_id": "c41e…"
+      },
+      {
+        "present": false,
+        "session_id": "7d02…"
+      },
+      {
+        "present": null,
+        "session_id": "e9b3…"
+      }
+    ]
+  },
   "sessions": {
     "sessions": [
       {
