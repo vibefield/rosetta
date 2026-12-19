@@ -56,7 +56,7 @@ pub use closed::{
 pub use closed::{ProbeCounters, ProbeView, WalkOverride, WalkProbe};
 pub use command::{RawCommandLocator, read_raw_command};
 pub use discover::{
-    CensusRoot, Discovery, discover, discover_root, discover_roots, expand_data_root,
+    CensusRoot, Discovery, SessionRoster, discover, discover_root, discover_roots, expand_data_root,
 };
 pub use early::{BigSourceSplit, ClosedTree, EarlyToolReport, PreparedAdmission, StreamedPreparer};
 pub use exclusions::{CwdExclusions, reserve_retired_generation};

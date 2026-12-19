@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 mod ingestion;
 pub use ingestion::*;
+mod sources;
+pub use sources::*;
 mod stores;
 pub use stores::*;
 mod turns;
@@ -479,6 +481,19 @@ pub struct DiscoveryRow {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(optional = nullable, type = "number | null"))]
     pub sessions: Option<u64>,
+    /// The conversations among them: transcripts whose name puts the session
+    /// at the root of its own tree. An agent whose names cannot tell a child
+    /// from a root counts both. Null where `sessions` is, and where a
+    /// transcript's name did not say its session. Older daemons omit it.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable, type = "number | null"))]
+    pub conversations: Option<u64>,
+    /// How many of those conversations this daemon already holds, by session
+    /// id, in any store, counted when the route answers. Null where
+    /// `conversations` is. Older daemons omit it.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional = nullable, type = "number | null"))]
+    pub held: Option<u64>,
     #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub bytes: u64,
     pub newest_modified_ms: Ms,

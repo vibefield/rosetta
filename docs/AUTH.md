@@ -279,8 +279,9 @@ only that a grant carries it.
 `/api/sessions`), search, `/ws/meta`, `/api/status`, `/api/discoveries`,
 `/api/pricing`, `/api/activity`, the project aggregates, the artifact library
 (`/api/artifacts`), the store routes (`/api/stores`, `/api/stores/{name}/sessions`,
-the reload, the delete; 2026-11-28) or the writes, whatever its scope. Those routes
-need the bearer.
+the reload, the delete; 2026-11-28), `/api/session-sources` (2026-12-19: it says
+which transcripts are on this machine's disk) or the writes, whatever its scope.
+Those routes need the bearer.
 
 | Route | Credential | Why |
 |---|---|---|

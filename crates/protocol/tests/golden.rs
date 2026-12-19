@@ -40,10 +40,10 @@ use rosetta_protocol::{
 };
 use rosetta_protocol::{
     ConversationTurn, DeleteStoreResponse, KindCount, LegacyState, LegacyStore, McpCalls,
-    ReloadResponse, ReloadedStore, SelectedSession, SelectionState, SplitState, StoreChange,
-    StoreRow, StoreSession, StoreSessionsResponse, StoreSource, StoreSourceState, StoreSplit,
-    StoreState, StoreStatus, StoresResponse, TurnMark, TurnOutcome, TurnOutline, TurnPage,
-    TurnPart, TurnRun, TurnState,
+    ReloadResponse, ReloadedStore, SelectedSession, SelectionState, SessionSource,
+    SessionSourcesResponse, SplitState, StoreChange, StoreRow, StoreSession, StoreSessionsResponse,
+    StoreSource, StoreSourceState, StoreSplit, StoreState, StoreStatus, StoresResponse, TurnMark,
+    TurnOutcome, TurnOutline, TurnPage, TurnPart, TurnRun, TurnState,
 };
 
 const GOLDEN_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/wire.json");
@@ -788,6 +788,24 @@ fn store_sessions() -> StoreSessionsResponse {
     }
 }
 
+/// The three answers of `GET /api/session-sources`: the agent holds the
+/// session, it does not, and the daemon cannot say.
+fn session_sources() -> SessionSourcesResponse {
+    SessionSourcesResponse {
+        sources: [
+            ("c41e…", Some(true)),
+            ("7d02…", Some(false)),
+            ("e9b3…", None),
+        ]
+        .into_iter()
+        .map(|(session_id, present)| SessionSource {
+            session_id: session_id.into(),
+            present,
+        })
+        .collect(),
+    }
+}
+
 /// `POST /api/enrollment/reload`, value for value the example hosts mirror.
 fn reload_response() -> ReloadResponse {
     ReloadResponse {
@@ -1329,6 +1347,8 @@ fn exemplars() -> serde_json::Value {
                 installed: true,
                 files: 1_209,
                 sessions: Some(1_204),
+                conversations: Some(353),
+                held: Some(312),
                 bytes: 2_147_483_648,
                 newest_modified_ms: 1_000,
                 enabled: false,
@@ -1338,6 +1358,8 @@ fn exemplars() -> serde_json::Value {
                 installed: true,
                 files: 3,
                 sessions: None,
+                conversations: None,
+                held: None,
                 bytes: 4_096,
                 newest_modified_ms: 1_000,
                 enabled: false,
@@ -1422,6 +1444,7 @@ fn exemplars() -> serde_json::Value {
         ("reload_response", to_value(reload_response())),
         ("delete_store_response", to_value(delete_store_response())),
         ("status_stores", to_value(status_with_stores())),
+        ("session_sources", to_value(session_sources())),
     ];
     let object = wire.as_object_mut().expect("the exemplars are an object");
     for (key, value) in added {
@@ -1563,12 +1586,34 @@ fn discovery_session_estimates_are_additive_and_distinguish_unknown_from_zero() 
     let mut row: DiscoveryRow = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(row.sessions, None, "an older daemon has no estimate");
 
+    assert_eq!(
+        (row.conversations, row.held),
+        (None, None),
+        "an older daemon names no conversations"
+    );
+
     for sessions in [None, Some(0), Some(1_204)] {
         row.sessions = sessions;
         let mut expected = legacy.clone();
         expected["sessions"] = serde_json::json!(sessions);
+        expected["conversations"] = serde_json::Value::Null;
+        expected["held"] = serde_json::Value::Null;
         let wire = serde_json::to_value(&row).unwrap();
-        assert_eq!(wire, expected, "only the additive field changes");
+        assert_eq!(wire, expected, "only the additive fields change");
+        assert_eq!(serde_json::from_value::<DiscoveryRow>(wire).unwrap(), row);
+    }
+    // The conversations among the sessions, and how many the daemon holds:
+    // zero is a count, never the same as unknown.
+    for (conversations, held) in [
+        (Some(353), Some(312)),
+        (Some(353), Some(0)),
+        (Some(0), Some(0)),
+    ] {
+        row.conversations = conversations;
+        row.held = held;
+        let wire = serde_json::to_value(&row).unwrap();
+        assert_eq!(wire["conversations"], serde_json::json!(conversations));
+        assert_eq!(wire["held"], serde_json::json!(held));
         assert_eq!(serde_json::from_value::<DiscoveryRow>(wire).unwrap(), row);
     }
 }
@@ -1687,6 +1732,7 @@ fn the_turn_and_store_keys_round_trip_to_the_same_json() {
     round_trips::<ReloadResponse>("reload_response", &wire["reload_response"]);
     round_trips::<DeleteStoreResponse>("delete_store_response", &wire["delete_store_response"]);
     round_trips::<StatusResponse>("status_stores", &wire["status_stores"]);
+    round_trips::<SessionSourcesResponse>("session_sources", &wire["session_sources"]);
 
     assert_eq!(
         wire["turn_ended_notice"]["body"],
@@ -1776,6 +1822,23 @@ fn the_store_answers_are_their_documented_examples() {
             "{key} differs from its documented example"
         );
     }
+}
+
+/// The session-sources answer is the example a host mirrors: `present` is
+/// always written, and "cannot say" is `null`, never absent and never false.
+#[test]
+fn the_session_sources_answer_is_its_documented_example() {
+    let example: serde_json::Value = serde_json::from_str(
+        r#"{ "sources": [ { "session_id": "c41e…", "present": true },
+               { "session_id": "7d02…", "present": false },
+               { "session_id": "e9b3…", "present": null } ] }"#,
+    )
+    .unwrap();
+    assert_eq!(exemplars()["session_sources"], example);
+    // A reader takes a row with no verdict as "cannot say".
+    let unsaid: SessionSource =
+        serde_json::from_value(serde_json::json!({ "session_id": "e9b3…" })).unwrap();
+    assert_eq!(unsaid.present, None);
 }
 
 /// A daemon that serves one store answers today's status byte for byte: the

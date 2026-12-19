@@ -10,8 +10,8 @@
 //! in the backfill queue, so its file jumps to the front. Advisory by
 //! design — an id the queue never meets simply expires with the run.
 
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use rosetta_protocol::DiscoveryRow;
 
@@ -25,8 +25,17 @@ pub enum GrantError {
 }
 
 pub struct ConsentGate {
-    board: Mutex<Vec<DiscoveryRow>>,
+    board: Mutex<Board>,
     sender: Mutex<Option<Sender<Vec<String>>>>,
+}
+
+/// The census as published: its rows, and beside each row the canonical ids
+/// of the conversations its walk named. The ids are never served: the route
+/// counts how many of them the daemon holds when it answers.
+#[derive(Default)]
+struct Board {
+    rows: Vec<DiscoveryRow>,
+    named: Vec<Option<Arc<[String]>>>,
 }
 
 impl Default for ConsentGate {
@@ -38,18 +47,46 @@ impl Default for ConsentGate {
 impl ConsentGate {
     pub fn new() -> Self {
         Self {
-            board: Mutex::new(Vec::new()),
+            board: Mutex::default(),
             sender: Mutex::new(None),
         }
     }
 
     /// Publish the census. Replaces the whole board.
     pub fn publish(&self, rows: Vec<DiscoveryRow>) {
-        *self.board.lock().expect("consent board poisoned") = rows;
+        self.publish_named(rows.into_iter().map(|row| (row, None)).collect());
+    }
+
+    /// Publish the census with, beside each row, the canonical session ids of
+    /// the conversations its walk named (`None` where the names cannot say).
+    /// Replaces the whole board.
+    pub fn publish_named(&self, census: Vec<(DiscoveryRow, Option<Vec<String>>)>) {
+        let (rows, named) = census
+            .into_iter()
+            .map(|(row, ids)| (row, ids.map(Arc::from)))
+            .unzip();
+        *self.board.lock().expect("consent board poisoned") = Board { rows, named };
     }
 
     pub fn rows(&self) -> Vec<DiscoveryRow> {
-        self.board.lock().expect("consent board poisoned").clone()
+        self.board
+            .lock()
+            .expect("consent board poisoned")
+            .rows
+            .clone()
+    }
+
+    /// The rows as the route answers them: `held` is `count` of each row's
+    /// named conversations, asked now, and null for a row that names none.
+    pub fn rows_held(&self, count: impl Fn(&[String]) -> u64) -> Vec<DiscoveryRow> {
+        let (mut rows, named) = {
+            let board = self.board.lock().expect("consent board poisoned");
+            (board.rows.clone(), board.named.clone())
+        };
+        for (row, ids) in rows.iter_mut().zip(named) {
+            row.held = ids.map(|ids| count(&ids));
+        }
+        rows
     }
 
     /// Arm the gate: the writer thread holds the receiver and blocks on it.
@@ -67,6 +104,7 @@ impl ConsentGate {
         let mut granted: Vec<String> = Vec::new();
         for kind in kinds {
             let row = board
+                .rows
                 .iter()
                 .find(|row| &row.kind == kind && row.installed)
                 .ok_or(GrantError::NotGrantable)?;
@@ -83,7 +121,7 @@ impl ConsentGate {
             .expect("consent sender poisoned")
             .take()
             .ok_or(GrantError::NotOpen)?;
-        for row in board.iter_mut() {
+        for row in board.rows.iter_mut() {
             if granted.contains(&row.kind) {
                 row.enabled = true;
             }
@@ -152,6 +190,8 @@ mod tests {
             installed,
             files: 10,
             sessions: Some(3),
+            conversations: Some(2),
+            held: None,
             bytes: 1_000,
             newest_modified_ms: 5,
             enabled: false,

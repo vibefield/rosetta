@@ -463,7 +463,11 @@ impl engine::Transport for ServeTransport<'_> {
         .with_consent(parts.consent.clone())
         .with_enrolled(self.enrolled.clone())
         .with_auth(self.auth.clone())
-        .with_raw_commands(parts.commands.clone());
+        .with_raw_commands(parts.commands.clone())
+        .with_session_sources(Arc::new(crate::session_sources::RootRosters::new(
+            registry(),
+            self.flags.home.clone(),
+        )));
         if let Some(boost) = &parts.boost {
             state = state.with_boost(boost.clone());
         }

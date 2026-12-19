@@ -829,7 +829,11 @@ fn run_transport(
         first_search,
     )
     .with_consent(roll_call.clone())
-    .with_auth(auth.clone());
+    .with_auth(auth.clone())
+    .with_session_sources(Arc::new(crate::session_sources::RootRosters::new(
+        crate::registry(),
+        flags.home.clone(),
+    )));
     if let Some(root) = export_root {
         state = state.with_export_root(root);
     }
@@ -1035,7 +1039,7 @@ fn publish_roll_call(flags: &Flags, record: &Record, gate: &ConsentGate) {
             return;
         }
     };
-    gate.publish(
+    gate.publish_named(
         targets
             .iter()
             .map(|target| {
@@ -1045,7 +1049,7 @@ fn publish_roll_call(flags: &Flags, record: &Record, gate: &ConsentGate) {
                         .iter()
                         .any(|source| source.root.is_none() && source.kind() == target.kind())
                 });
-                target.discovery_row(read)
+                target.roll_call_row(read)
             })
             .collect(),
     );

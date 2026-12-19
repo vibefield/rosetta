@@ -46,7 +46,7 @@ export const endpoints = [
     id: 'discoveries', group: 'Daemon', method: 'GET', path: '/api/discoveries', title: 'List discovered agents',
     description: 'Read the content-free census of agent data roots, including installation, file counts, session estimates, byte estimates, and enrollment.',
     response: 'DiscoveriesResponse', sdk: 'await client.discoveries()',
-    notes: ['Discovery reports inventory without reading transcript content. installed means the root contains at least one file claimed by an adapter.', 'sessions estimates one session per authoritative transcript file, including child sessions. Metadata and duplicate logs do not count. It can differ from the final admitted session count. Zero means a complete supported census found no transcripts; null means the layout cannot supply a file-based estimate (Hermes and OpenCode) or the walk was truncated. Older daemons may omit sessions; treat absence as unknown.', 'Use enabled to distinguish discovered agents from agents already admitted for ingestion.'],
+    notes: ['Discovery reports inventory without reading transcript content. installed means the root contains at least one file claimed by an adapter.', 'sessions estimates one session per authoritative transcript file, including child sessions. Metadata and duplicate logs do not count. It can differ from the final admitted session count. Zero means a complete supported census found no transcripts; null means the layout cannot supply a file-based estimate (Hermes and OpenCode) or the walk was truncated. Older daemons may omit sessions; treat absence as unknown.', 'conversations counts the transcripts among them whose name puts the session at the root of its own tree, and held how many of those the daemon already holds in any store, by session id, counted when the route answers: conversations minus held is what an import would add. An agent whose names cannot tell a child from a root (Codex) counts both in conversations. Both are null where sessions is, and where a transcript’s name did not say its session; older daemons omit them.', 'Use enabled to distinguish discovered agents from agents already admitted for ingestion.'],
   },
   {
     id: 'enable-runtimes', group: 'Daemon', method: 'POST', path: '/api/runtimes/enable', title: 'Enable agent runtimes',
@@ -156,6 +156,14 @@ export const endpoints = [
     description: 'Resolve one canonical session, including a child session, by its id.',
     response: 'SessionResponse', sdk: 'await client.session(sessionId)', grant: 'read',
     notes: ['Returns 404 when the metadata mirror has no matching session. IDs are opaque; encode each path segment.'],
+  },
+  {
+    id: 'session-sources', group: 'Sessions', method: 'GET', path: '/api/session-sources', title: 'Ask whether agents still hold sessions',
+    description: 'For each named session, say whether its agent still holds the session’s own transcript on this machine. The daemon keeps and serves a session either way; an agent can continue one only from its own copy.',
+    query: [p('session_id', 'string', 'Comma-separated canonical session ids, at most 256. Blank entries are rejected.', true), p('fresh', 'integer', '1 looks at the agents’ roots again before answering. Omit it, or send 0, to accept an answer up to a minute old.')],
+    exampleQuery: '?session_id=SESSION_ID', response: 'SessionSourcesResponse', sdk: 'await client.sessionSources([sessionId])',
+    notes: ['present is true when a transcript the agent names for the session is in its root now, plain, compressed or archived; false when every transcript in the root was named and none is this session’s, which includes a root that does not exist; and null when the daemon cannot say. Treat null as unknown, never as absent.', 'null is the answer for agents whose sessions are rows of a shared database (Hermes and OpenCode), for a root where a transcript’s name did not say its session or the walk was cut short, and from a server with no daemon behind it.', 'The answer comes from the names of the files in the root. No transcript is opened, nothing is written, and a session whose transcript is gone stays readable here as before.', 'One row per asked session the daemon holds, in the order asked; a session it does not hold is left out. A child session is answered by its own transcript.', 'Bearer only: a grant is refused with 401 wrong-route. A daemon before this route answers 404.'],
+    related: ['reference/sessions', 'types/SessionSource'],
   },
   {
     id: 'timeline', group: 'Sessions', method: 'GET', path: `${sessionPath}/timeline`, title: 'Read a timeline',

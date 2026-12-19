@@ -562,11 +562,11 @@ pub(crate) fn run(
     // The roll call lists native layout roots only. A daemon of several
     // stores keeps one roll call of its own (`serve::stores`).
     if sources.is_none() {
-        consent.publish(
+        consent.publish_named(
             targets
                 .iter()
                 .filter(|target| !target.is_enrolled())
-                .map(|target| target.discovery_row(consented.contains(target.id())))
+                .map(|target| target.roll_call_row(consented.contains(target.id())))
                 .collect(),
         );
     }

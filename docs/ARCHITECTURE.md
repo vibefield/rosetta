@@ -5575,3 +5575,73 @@ conversation.
   still said, before the next drawn row or, when none follows, after the last turn), a failed-tone
   hairline "turn failed" (with " · reason") for a failed turn, a plain "stopped" for a stopped turn,
   and a plain "turn ended" for an outcome it does not know.
+
+## What an agent still holds: session sources (0.1.16, 2026-12-19)
+
+A store keeps every session it read. The agent that wrote a session may no longer have it: an
+agent clears its own old sessions, a person deletes one, and a store can be opened on a machine
+the agent never ran on. Nothing in a store changes when that happens (above, under Reload: a
+file that is gone keeps its session from the ledger), and the session reads as before. One thing
+does depend on the agent's own copy: an agent continues a session only from its own transcript.
+So a host that offers to continue a session asks the daemon first whether the agent still has it.
+
+`GET /api/session-sources?session_id=a,b[&fresh=1]` answers one row per asked session the daemon
+holds, in the order asked: `{ "session_id", "present" }` (`crates/protocol/src/sources.rs`). At
+most 256 ids a call; a session the daemon does not hold is left out; bearer only, since the
+answer says what is on this machine's disk.
+
+- **`present: true`**: a transcript the agent names for that session is in its root now.
+- **`present: false`**: every transcript in the root was named, and none is that session's. A
+  root that does not exist holds none.
+- **`present: null`**: the daemon cannot say. A reader treats it as unknown, never as absent,
+  because a wrong "absent" withdraws an offer the agent could have honoured, and a wrong
+  "present" only leaves the agent to refuse for itself.
+
+How it is read. The route reads no projection and opens no file of an agent's. A session's
+native id and its runtime come from the hub's mirror, so a retired store's sessions answer like
+any other's; the runtime's kind and identity root name the adapter and the directory (the layout's
+`~` form expanded under the daemon's home, an enrolled root as it is). That root is walked as the
+roll call walks it, by the adapter's layout, and each file of the adapter's
+`census_session_streams()` is asked for its session by `named_path()`: the census gains a
+`SessionRoster` (`crates/pipeline/src/discover.rs`), the native ids whose own transcript the root
+holds. All agent knowledge stays in the adapter: the name rules are the ones a take-in by session
+already uses, so a compressed or archived transcript names its session as a plain one does, and a
+child session is answered by its own transcript.
+
+When the roster cannot say. An adapter with no `census_session_streams()` (its sessions are rows
+of a shared database: Hermes, OpenCode) has no roster. A transcript whose name does not say its
+session, or says one only a database can confirm (Antigravity), and a walk cut short at its file
+cap, leave the roster incomplete: the sessions it named are still present, and every other id is
+`null`. A walk that fails, an agent kind the daemon has no adapter for, and a server with no
+daemon behind it (`AppState` with no `SessionSourceProbe`) answer `null` for every session.
+
+What "present" does not prove. It says a transcript of that name is in the root. It does not open
+the file, so it does not say the transcript is whole, and it does not check the name against the
+folder the agent would be started in: an agent that files its sessions under a name of the working
+folder finds a session only when started in the folder it ran in, which is the host's own check.
+It goes by the name, as the agent's own lookup does: a session is present by a transcript named
+for it, and a transcript whose records carry another session's id than its name says does not
+make that other session present.
+
+Freshness and cost. The daemon (`crates/rosettad/src/session_sources.rs`) keeps one walk per
+root for 60 seconds, and callers that ask together share one walk. `fresh=1` answers from a walk
+that began after the call did: a host asks that way just before it starts an agent, and without it
+for lists. A walk costs what the roll call's census of that root costs (directory reads and one
+`stat` per claimed file), and nothing per session beyond a set lookup. Nothing is written and
+nothing is persisted: no schema, cursor or ledger frame changes, the protocol stays 30 and the
+projection schema 31, and an answer never feeds a purge.
+
+The roll call uses the same roster. A host about to offer an import wants two figures per
+agent: how many conversations the agent's own root holds, and how many of them the daemon holds
+already. `/api/discoveries` rows gain `conversations` (the roster's ids whose name puts the session
+at the root of its own tree; Codex's names cannot tell a subagent's thread from a root, so it
+counts both) and `held` (how many of those ids, as `session_id(runtime_id, native id)`, are in the
+hub's mirror, in any store). `conversations` comes from the census walk, made once at start;
+`held` is counted when the route answers (`ConsentGate::rows_held`), so it follows a store as it
+reads. Both are `null` where the roster is absent or incomplete, never zero, and an older daemon
+omits them. `sessions`, the content-free estimate that includes children, is unchanged.
+
+The clients. TypeScript: `sessionSources(sessionIds, { fresh })` and `MAX_SESSION_SOURCES`
+(`clients/ts/client.ts`); no id asks nothing, and more than a call takes is refused before any
+request. A daemon before 0.1.16 answers the route with a bare 404, which a host reads as "cannot
+say" for every session. The Swift client has no call for it.
