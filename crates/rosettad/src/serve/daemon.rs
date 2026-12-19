@@ -1039,7 +1039,7 @@ fn publish_roll_call(flags: &Flags, record: &Record, gate: &ConsentGate) {
             return;
         }
     };
-    gate.publish(
+    gate.publish_named(
         targets
             .iter()
             .map(|target| {
@@ -1049,7 +1049,7 @@ fn publish_roll_call(flags: &Flags, record: &Record, gate: &ConsentGate) {
                         .iter()
                         .any(|source| source.root.is_none() && source.kind() == target.kind())
                 });
-                target.discovery_row(read)
+                target.roll_call_row(read)
             })
             .collect(),
     );

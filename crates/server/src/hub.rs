@@ -604,6 +604,15 @@ impl Hub {
         state.merged.session(session_id).cloned()
     }
 
+    /// How many of `session_ids` the mirror holds, in any store.
+    pub fn held(&self, session_ids: &[String]) -> usize {
+        let state = self.state.lock().expect("hub state poisoned");
+        session_ids
+            .iter()
+            .filter(|id| state.merged.session(id).is_some())
+            .count()
+    }
+
     /// Every session id that rolls up to one of `requested`: the requested ids
     /// themselves, every session whose root is one of them, and the direct
     /// children of a requested id that is itself a child. Walked under the

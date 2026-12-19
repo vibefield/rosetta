@@ -5619,6 +5619,9 @@ What "present" does not prove. It says a transcript of that name is in the root.
 the file, so it does not say the transcript is whole, and it does not check the name against the
 folder the agent would be started in: an agent that files its sessions under a name of the working
 folder finds a session only when started in the folder it ran in, which is the host's own check.
+It goes by the name, as the agent's own lookup does: a session is present by a transcript named
+for it, and a transcript whose records carry another session's id than its name says does not
+make that other session present.
 
 Freshness and cost. The daemon (`crates/rosettad/src/session_sources.rs`) keeps one walk per
 root for 60 seconds, and callers that ask together share one walk. `fresh=1` answers from a walk
@@ -5627,6 +5630,16 @@ for lists. A walk costs what the roll call's census of that root costs (director
 `stat` per claimed file), and nothing per session beyond a set lookup. Nothing is written and
 nothing is persisted: no schema, cursor or ledger frame changes, the protocol stays 30 and the
 projection schema 31, and an answer never feeds a purge.
+
+The roll call uses the same roster. A host about to offer an import wants two figures per
+agent: how many conversations the agent's own root holds, and how many of them the daemon holds
+already. `/api/discoveries` rows gain `conversations` (the roster's ids whose name puts the session
+at the root of its own tree; Codex's names cannot tell a subagent's thread from a root, so it
+counts both) and `held` (how many of those ids, as `session_id(runtime_id, native id)`, are in the
+hub's mirror, in any store). `conversations` comes from the census walk, made once at start;
+`held` is counted when the route answers (`ConsentGate::rows_held`), so it follows a store as it
+reads. Both are `null` where the roster is absent or incomplete, never zero, and an older daemon
+omits them. `sessions`, the content-free estimate that includes children, is unchanged.
 
 The clients. TypeScript: `sessionSources(sessionIds, { fresh })` and `MAX_SESSION_SOURCES`
 (`clients/ts/client.ts`); no id asks nothing, and more than a call takes is refused before any

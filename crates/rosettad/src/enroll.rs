@@ -472,10 +472,37 @@ impl RuntimeTarget {
             installed: self.installed(),
             files: self.census.file_count as u64,
             sessions: self.census.session_count.map(|count| count as u64),
+            conversations: self.named_conversations().map(|named| named.len() as u64),
+            // Counted by the route, against what the daemon holds then.
+            held: None,
             bytes: self.census.total_bytes,
             newest_modified_ms: self.census.newest_modified_ms,
             enabled,
         }
+    }
+
+    /// The native ids of the conversations the census named, when every
+    /// transcript's name said its session: `None` otherwise, since a count
+    /// that misses some would be read as exact.
+    fn named_conversations(&self) -> Option<&BTreeSet<String>> {
+        self.census
+            .roster
+            .as_ref()
+            .filter(|roster| roster.complete)
+            .map(|roster| &roster.conversations)
+    }
+
+    /// The roll call's row with, beside it, the canonical session id each
+    /// named conversation has under this runtime: the ids a store holds them
+    /// by, so the route can count the ones the daemon already holds.
+    pub fn roll_call_row(&self, enabled: bool) -> (DiscoveryRow, Option<Vec<String>>) {
+        let ids = self.named_conversations().map(|named| {
+            named
+                .iter()
+                .map(|native| ids::session_id(self.id(), native))
+                .collect()
+        });
+        (self.discovery_row(enabled), ids)
     }
 }
 

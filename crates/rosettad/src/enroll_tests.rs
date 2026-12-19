@@ -363,6 +363,24 @@ fn targets_carry_two_runtimes_of_one_kind_and_the_roll_call_lists_only_the_nativ
     assert_eq!(board[1].sessions, Some(0));
     assert!(!board.iter().any(|row| row.data_root.contains("agents")));
 
+    // The roll call names the conversations among the sessions, and hands
+    // the route the id a store holds each by; how many are held is the
+    // route's to count, never the walk's.
+    assert_eq!(board[0].conversations, Some(1));
+    assert_eq!(board[1].conversations, Some(0));
+    assert!(board.iter().all(|row| row.held.is_none()));
+    let (row, named) = native_target.roll_call_row(true);
+    assert_eq!(row, native_target.discovery_row(true));
+    // The `basic-chat` fixture's one session, under the `~` form's runtime.
+    assert_eq!(
+        named,
+        Some(vec![ids::session_id(
+            native_target.id(),
+            "665e3e71-7c12-4810-925a-e8b92cb6f29d"
+        )])
+    );
+    assert_eq!(codex_target.roll_call_row(false).1, Some(Vec::new()));
+
     let by_kind = discovered_by_kind(&targets);
     assert_eq!(by_kind.len(), 2);
     assert_eq!(by_kind["claude-code"].id(), native_target.id());

@@ -1087,13 +1087,15 @@ fn now_ms() -> i64 {
 }
 
 /// The roll call's census. Empty until discovery has run (or on a serve
-/// without a consent gate, e.g. static serving).
+/// without a consent gate, e.g. static serving). The census is a walk made
+/// once; how many of its conversations the daemon already holds is counted
+/// against the mirror at each answer, so it follows an import as it runs.
 async fn discoveries(State(state): State<AppState>) -> Json<DiscoveriesResponse> {
     Json(DiscoveriesResponse {
         discoveries: state
             .consent
             .as_ref()
-            .map(|gate| gate.rows())
+            .map(|gate| gate.rows_held(|ids| state.hub.held(ids) as u64))
             .unwrap_or_default(),
     })
 }

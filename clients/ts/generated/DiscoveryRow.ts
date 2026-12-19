@@ -20,7 +20,20 @@ installed: boolean, files: number,
  * zero when a complete supported census finds no transcripts. Older
  * daemons omit this field; consumers must treat absence as unknown too.
  */
-sessions?: number | null, bytes: number, newest_modified_ms: number, 
+sessions?: number | null, 
+/**
+ * The conversations among them: transcripts whose name puts the session
+ * at the root of its own tree. An agent whose names cannot tell a child
+ * from a root counts both. Null where `sessions` is, and where a
+ * transcript's name did not say its session. Older daemons omit it.
+ */
+conversations?: number | null, 
+/**
+ * How many of those conversations this daemon already holds, by session
+ * id, in any store, counted when the route answers. Null where
+ * `conversations` is. Older daemons omit it.
+ */
+held?: number | null, bytes: number, newest_modified_ms: number, 
 /**
  * Consent already granted — persisted from an earlier run, the CLI,
  * or this run's enable call.

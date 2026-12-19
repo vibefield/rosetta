@@ -1347,6 +1347,8 @@ fn exemplars() -> serde_json::Value {
                 installed: true,
                 files: 1_209,
                 sessions: Some(1_204),
+                conversations: Some(353),
+                held: Some(312),
                 bytes: 2_147_483_648,
                 newest_modified_ms: 1_000,
                 enabled: false,
@@ -1356,6 +1358,8 @@ fn exemplars() -> serde_json::Value {
                 installed: true,
                 files: 3,
                 sessions: None,
+                conversations: None,
+                held: None,
                 bytes: 4_096,
                 newest_modified_ms: 1_000,
                 enabled: false,
@@ -1582,12 +1586,34 @@ fn discovery_session_estimates_are_additive_and_distinguish_unknown_from_zero() 
     let mut row: DiscoveryRow = serde_json::from_value(legacy.clone()).unwrap();
     assert_eq!(row.sessions, None, "an older daemon has no estimate");
 
+    assert_eq!(
+        (row.conversations, row.held),
+        (None, None),
+        "an older daemon names no conversations"
+    );
+
     for sessions in [None, Some(0), Some(1_204)] {
         row.sessions = sessions;
         let mut expected = legacy.clone();
         expected["sessions"] = serde_json::json!(sessions);
+        expected["conversations"] = serde_json::Value::Null;
+        expected["held"] = serde_json::Value::Null;
         let wire = serde_json::to_value(&row).unwrap();
-        assert_eq!(wire, expected, "only the additive field changes");
+        assert_eq!(wire, expected, "only the additive fields change");
+        assert_eq!(serde_json::from_value::<DiscoveryRow>(wire).unwrap(), row);
+    }
+    // The conversations among the sessions, and how many the daemon holds:
+    // zero is a count, never the same as unknown.
+    for (conversations, held) in [
+        (Some(353), Some(312)),
+        (Some(353), Some(0)),
+        (Some(0), Some(0)),
+    ] {
+        row.conversations = conversations;
+        row.held = held;
+        let wire = serde_json::to_value(&row).unwrap();
+        assert_eq!(wire["conversations"], serde_json::json!(conversations));
+        assert_eq!(wire["held"], serde_json::json!(held));
         assert_eq!(serde_json::from_value::<DiscoveryRow>(wire).unwrap(), row);
     }
 }

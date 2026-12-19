@@ -50,7 +50,8 @@ impl RootRosters {
     }
 
     /// The roster of `data_root` for `adapter`, from a walk no older than
-    /// [`ROSTER_TTL`], or, when `fresh`, from one that began after `asked`.
+    /// [`ROSTER_TTL`], or, when `fresh`, from one that began after this call
+    /// did.
     fn roster<R>(
         &self,
         adapter: &'static dyn AgentAdapter,

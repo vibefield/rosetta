@@ -333,9 +333,11 @@
     "discoveries": [
       {
         "bytes": 2147483648,
+        "conversations": 353,
         "data_root": "~/.claude",
         "enabled": false,
         "files": 1209,
+        "held": 312,
         "installed": true,
         "kind": "claude-code",
         "newest_modified_ms": 1000,
@@ -343,9 +345,11 @@
       },
       {
         "bytes": 4096,
+        "conversations": null,
         "data_root": "~/.hermes",
         "enabled": false,
         "files": 3,
+        "held": null,
         "installed": true,
         "kind": "hermes",
         "newest_modified_ms": 1000,
