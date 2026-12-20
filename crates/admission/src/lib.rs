@@ -1,6 +1,8 @@
 //! Optional process-local admission for storage writers. Only the supervised
 //! binary installs a provider. Libraries have no knowledge of a vault path,
 //! a transport, enrollment or the supervisor's authority.
+//!
+//! @atlas layer kernels · domain ledger
 use std::io;
 use std::sync::{Arc, OnceLock};
 
