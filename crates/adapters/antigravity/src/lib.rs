@@ -8,12 +8,14 @@
 //! `chunks/*/00000000.jsonl` files are byte-identical copies, so those
 //! siblings remain layout inventory. `conversations/<id>.db` owns usage: the
 //! transcript carries no token counts, while the store's protobuf step
-//! metadata records every model request (see [`usage`]).
+//! metadata records every model request (see [`usage`]). The same store says
+//! what a conversation's context window holds, when it is asked (`context.rs`).
 //!
 //! @atlas layer agents · domain normalize
 
 pub mod adapter;
 mod bound;
+mod context;
 pub mod normalize;
 pub mod raw;
 pub mod spec;

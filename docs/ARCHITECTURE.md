@@ -5907,5 +5907,21 @@ says neither has no scope. A thread from before 0.164 is `unsupported`. One that
 rollout (`history_base`) is `unreadable` until its own first compaction, since what it began with is not
 in its file.
 
+**Antigravity** (`crates/adapters/antigravity/src/context.rs`). The agent says the division itself, in the
+newest `gen_metadata` row of the conversation's own store: each message, tool and section of its prompt,
+at its own estimate of bytes over three. The statement takes that row and the first one, each by its key.
+What stands around the messages is the same text in every call, so it keeps the rate the first call
+measured; the messages take the rest of the model's count, with the newest answer. A first call whose
+estimate leaves that text out (1.1.20) gives no rate, and then every part is sized alike. Of a call that
+was tried again the last try counts, where the row's own total is the sum of them all.
+
+The window is the row's `max_context_tokens`. The agent makes room there, so there is no
+`compacts_at_tokens`. Skills, rules and the prompt's section on MCP servers have a figure and no names;
+servers whose tools are loaded up front have both. The same row holds the whole prompt as text: its
+numbers and names are decoded, and the rest is stepped over by its length. A division that does not add
+up, or has a kind this reader does not know, is `unreadable`: it is another version's. So is a
+conversation of one call from 1.1.20, which divides the message alone. A last call that the model did not
+count is `uncounted`.
+
 Nothing is persisted: no schema, cursor or ledger frame changes, and the protocol stays 30. The
 TypeScript client has `sessionContext(sessionId)`; the Swift client has no call for it.

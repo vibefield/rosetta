@@ -8,13 +8,14 @@ use rosetta_adapter_support::adapter::{
     AgentAdapter, BoundPlan, FileStat, LineOutcome, NamedPath, NormalizeCtx, ProjectTakeIn,
     SkimResult, SnapshotPlan, SnapshotQuery, StreamDriver,
 };
+use rosetta_adapter_support::context::ContextSource;
 use rosetta_core::rows::{SessionRole, TitleKind};
 use serde_json::Value;
 
 use crate::normalize::{self, AntigravityState};
 use crate::raw::conversation::{GEN_METADATA_QUERY, STEPS_QUERY};
 use crate::time::rfc3339_ms;
-use crate::{bound, spec, usage};
+use crate::{bound, context, spec, usage};
 
 pub struct AntigravityAdapter;
 
@@ -90,6 +91,11 @@ impl AgentAdapter for AntigravityAdapter {
             session: Some(id.to_owned()),
             confirm: true,
         })
+    }
+
+    /// A conversation's own store divides its window by part (`context.rs`).
+    fn context_source(&self) -> Option<&'static ContextSource> {
+        Some(&context::SOURCE)
     }
 
     /// `workspace_uris` is each conversation's working folder, read with its
