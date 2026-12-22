@@ -2836,6 +2836,21 @@ change, and a hash.
   tenth of the one in use, at any moment either book names. The file is not signed: a forged one
   could show a wrong estimate and nothing more. A true tenfold change therefore reaches people
   with a release.
+- *Keeping the file current:* every six hours `.github/workflows/prices.yml` runs
+  `tools/pricing/update.py`. It reads three public lists (genai-prices, models.dev, LiteLLM)
+  and changes the file on the branch `prices` where two of them say the same, each changed
+  model in a commit of its own. A price that moved gets a period from that day; a price or a
+  model nobody knew is taken to have been so before. These change nothing and become an issue:
+  what no two lists agree on, a move to ten times or a tenth, and a step this repository dated
+  ahead that the lists still deny in its first week (on 2026-12-01 two of them kept GPT-5.6
+  Sol's old price until 15:49 UTC). Tier and route multipliers, search fees and models priced by
+  the hour stay as this repository has them. When its own book changes, the job starts from
+  that and carries over what it has found since genai-prices was last taken. It never takes a
+  name or a price away, because a daemon refuses a file that has lost one: a wrong price is
+  corrected by stating the right one, not by removing it. Before it publishes, it asks the
+  daemon's own check, for a daemon with the built-in table and for one with the last published
+  file (`crates/pricing/examples/takes.rs`): a daemon that refuses one file refuses every later
+  one that keeps the fault.
 - *Coverage report:* `/api/pricing` lists every model in the open projection with unpriced
   usage — id, tokens, first and last hour, and whether the id is unknown to the catalog — so
   a model launched yesterday shows up the day it is first used, before anyone notices a low
@@ -4115,7 +4130,8 @@ rosetta/
 │   └── …                     # watch.toml first; evidence added breadth-first
 ├── tools/groundtruth/        # stdlib Python evidence pipeline               (Phase 1)
 ├── clients/                  # generated consumer packages, e.g. typescript/ (Phase 4)
-└── .github/workflows/        # ci.yml; release-watch.yml when automation is enabled
+└── .github/workflows/        # ci.yml; prices.yml (§4.1.3); release-watch.yml when
+                              #   automation is enabled
 ```
 
 Dependency rule (enforced, not aspirational): `adapters → {core, adapter-support}`;
