@@ -2,6 +2,7 @@
 // exactly as `/api/spend` reads them, absent options stay absent, and the
 // bearer rides along: the route spans sessions, so a grant never opens it.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { PROTOCOL_VERSION, RosettaClient } from "../dist/client.js";
@@ -53,4 +54,35 @@ test("spend asks for the window, its sessions comma-joined, and nothing it was n
     members: "true",
     worked: "true",
   });
+});
+
+test("a reader of the sessions passes over usage_moved, which came without a new protocol number", async () => {
+  const golden = JSON.parse(
+    readFileSync(new URL("../../../crates/protocol/tests/golden/wire.json", import.meta.url), "utf8"),
+  );
+  const moved = golden.mutations.filter((mutation) => mutation.type === "usage_moved");
+  assert.deepEqual(moved.map((mutation) => mutation.root_session_id), ["s1", null]);
+  let socket;
+  class FakeSocket {
+    constructor() {
+      socket = this;
+    }
+    send(frame) {
+      this.onmessage({ data: JSON.stringify(frame) });
+    }
+    close() {}
+  }
+  const heard = [];
+  const meta = new RosettaClient({ baseUrl: BASE, WebSocketImpl: FakeSocket }).subscribeMeta({
+    onChange: (_state, source) => heard.push(source),
+    onStatus: (status) => heard.push(status),
+    onError: (error) => heard.push(error),
+  });
+  socket.onopen();
+  socket.send({ frame: "hello", protocol_version: PROTOCOL_VERSION, stamp: null });
+  socket.send(golden.frames.find((frame) => frame.frame === "meta_snapshot"));
+  for (const mutation of moved) socket.send({ frame: "mutation", stamp: null, mutation });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(heard, ["connecting", "syncing", "live", "snapshot"]);
+  meta.close();
 });

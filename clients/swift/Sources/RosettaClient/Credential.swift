@@ -43,7 +43,7 @@ public enum AuthRefusal: String, Sendable, CaseIterable {
 /// The constants the wire names, kept beside the TypeScript client's.
 public enum Rosetta {
   /// The wire version this client speaks; held to the Rust crate's `PROTOCOL_VERSION` by the wire golden test.
-  public static let protocolVersion = 31
+  public static let protocolVersion = 30
   public static let protocolVersionHeader = "x-rosetta-protocol-version"
   public static let authReasonHeader = "x-rosetta-auth"
   /// The subprotocol a daemon selects for a credentialed WebSocket upgrade.

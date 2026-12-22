@@ -2871,7 +2871,7 @@ resolved another cwd still counts for the project its parent ran in, and a root 
 transcript is gone (Claude Code's 30-day cleanup left 538 such roots) still carries its
 indexed subagents' $277. The two paths can no longer disagree.
 
-**One spend read (protocol 31, 2026-12-22).**
+**One spend read (2026-12-22; protocol 30 still).**
 `GET /api/spend?since_ms=&until_ms=&step_ms=&sessions=&split=kind&members=&worked=` answers
 what root sessions and their subagents used and cost: each one's whole life, and its part of a
 window by model and, when asked, in steps, by member, by kind and with its working time
@@ -2912,7 +2912,7 @@ window by model and, when asked, in steps, by member, by kind and with its worki
   1 µs each: together 4 ms for a usual session and 0.2 s for one with 50,000 records. A reader
   that asks for them after each `usage_moved` should wait longer as its session grows.
 
-**`usage_moved` on `/ws/meta` (protocol 31).** It names a root session whose usage, or the cost
+**`usage_moved` on `/ws/meta` (protocol 30 still).** It names a root session whose usage, or the cost
 of it, is another figure now, its subagents' included. It carries no figure: a reader asks
 `/api/spend` again.
 

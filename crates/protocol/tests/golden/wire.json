@@ -379,7 +379,7 @@
   "frames": [
     {
       "frame": "hello",
-      "protocol_version": 31,
+      "protocol_version": 30,
       "stamp": {
         "epoch": 9,
         "seq": 3
@@ -1482,7 +1482,7 @@
       }
     ]
   },
-  "protocol_version": 31,
+  "protocol_version": 30,
   "reload_response": {
     "format": 2,
     "removed_sessions": 0,
@@ -2428,7 +2428,7 @@
       },
       "uptime_ms": 60000
     },
-    "protocol_version": 31,
+    "protocol_version": 30,
     "schema_version": 16,
     "search": {
       "progress": null,
@@ -2535,7 +2535,7 @@
       ],
       "uptime_ms": 60000
     },
-    "protocol_version": 31,
+    "protocol_version": 30,
     "schema_version": 16,
     "search": {
       "progress": null,
