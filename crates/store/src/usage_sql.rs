@@ -136,11 +136,11 @@ pub(crate) static FOLD_ALL: LazyLock<String> = LazyLock::new(|| {
 
 /// What a cumulative reading can be held against, in its own terms: input,
 /// output with its thinking, cache reads, cache writes of either lifetime,
-/// thinking, web searches, list price.
+/// thinking, web searches, list price, provider charge.
 const COMPARED: &str =
     "COALESCE(in_tokens, 0), COALESCE(out_tokens, 0) + COALESCE(think_tokens, 0),
     COALESCE(cache_r_tokens, 0), COALESCE(cache_w_tokens, 0) + COALESCE(cache_w1h_tokens, 0),
-    COALESCE(think_tokens, 0), COALESCE(web_searches, 0), cost_pusd";
+    COALESCE(think_tokens, 0), COALESCE(web_searches, 0), cost_pusd, billed_pusd";
 
 /// One session's recorded hours with usage (`?1` session, from `?2` to `?3`).
 pub(crate) static SPAN_HOURS: LazyLock<String> = LazyLock::new(|| {

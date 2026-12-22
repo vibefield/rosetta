@@ -53,7 +53,8 @@ impl AgentAdapter for GrokAdapter {
         // valid, so re-streaming every source is not worth it; a rebuild
         // converts them (docs/ARCHITECTURE.md).
         // 14: a copied turn carries no usage; its event id names the session
-        // that made it.
+        // that made it. A turn that took subagents in is a reading of a
+        // counter over them, not a request.
         14
     }
 

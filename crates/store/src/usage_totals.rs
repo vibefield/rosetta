@@ -15,7 +15,7 @@ use rosetta_pricing::{resolve, strip_context_tag};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::StoreError;
-use crate::usage_sql::{SPAN_HOURS, SPAN_RECORDS};
+use crate::usage_sql::{PRICE_FN, SPAN_HOURS, SPAN_RECORDS};
 
 /// Store one reading in place of what the same counter said at that moment.
 pub(crate) fn replace(
@@ -29,8 +29,9 @@ pub(crate) fn replace(
     .execute(params![totals.session_id, totals.since, totals.ts])?;
     let mut insert = conn.prepare_cached(
         "INSERT INTO session_usage_total (session_id, since, ts, model, in_tokens, output_total,
-         think_tokens, cache_r_tokens, cache_write_total, web_searches, estimated_pusd, src_cursor)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         think_tokens, cache_r_tokens, cache_write_total, web_searches, estimated_pusd,
+         billed_pusd, own_requests, src_cursor)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )?;
     for model in &totals.models {
         insert.execute(params![
@@ -45,6 +46,8 @@ pub(crate) fn replace(
             model.cache_write,
             model.web_searches,
             model.estimated_pico_usd,
+            model.billed_pico_usd,
+            model.own_requests,
             src_cursor
         ])?;
     }
@@ -92,6 +95,7 @@ struct Usage {
     counts: [i64; 6],
     /// `None` until someone says.
     cost: Option<i64>,
+    billed: Option<i64>,
     unpriced: i64,
 }
 
@@ -100,10 +104,8 @@ impl Usage {
         for (sum, value) in self.counts.iter_mut().zip(other.counts) {
             *sum = sum.saturating_add(value);
         }
-        self.cost = match (self.cost, other.cost) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (a, b) => a.or(b),
-        };
+        self.cost = plus(self.cost, other.cost);
+        self.billed = plus(self.billed, other.billed);
         self.unpriced = self.unpriced.saturating_add(other.unpriced);
     }
 
@@ -124,9 +126,8 @@ impl Usage {
         counts[4] = counts[4].min(counts[1]);
         let mut beyond = Self {
             counts,
-            cost: self
-                .cost
-                .map(|cost| (cost - known.cost.unwrap_or(0)).max(0)),
+            cost: less(self.cost, known.cost),
+            billed: less(self.billed, known.billed),
             unpriced: 0,
         };
         beyond.unpriced = beyond.tokens().min(self.unpriced);
@@ -134,8 +135,19 @@ impl Usage {
     }
 
     fn is_nothing(&self) -> bool {
-        self.counts == [0; 6] && self.cost.unwrap_or(0) == 0
+        self.counts == [0; 6] && self.cost.unwrap_or(0) == 0 && self.billed.unwrap_or(0) == 0
     }
+}
+
+fn plus(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn less(said: Option<i64>, known: Option<i64>) -> Option<i64> {
+    said.map(|said| (said - known.unwrap_or(0)).max(0))
 }
 
 /// Usage at one moment: a recorded request, a recorded hour, or what a
@@ -154,6 +166,7 @@ struct Reading {
     ts: Ms,
     model: String,
     usage: Usage,
+    own_requests: i64,
 }
 
 /// One model under each of its names: dated, aliased, or with its context
@@ -228,14 +241,21 @@ fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<(), StoreEr
                     let known = known.entry(model_key(&spent.model)).or_default();
                     known.add(&spent.usage);
                 }
-                let mut says = BTreeMap::<&str, Usage>::new();
+                let mut says = BTreeMap::<&str, (Usage, i64)>::new();
                 for line in reading {
-                    let says = says.entry(model_key(&line.model)).or_default();
+                    let (says, own) = says.entry(model_key(&line.model)).or_default();
                     says.add(&line.usage);
+                    *own += line.own_requests;
                 }
-                for (model, says) in says {
+                for (model, (says, own)) in says {
                     let known = known.entry(model).or_default();
-                    let beyond = says.beyond(known);
+                    let mut beyond = says.beyond(known);
+                    if says.cost.is_none() {
+                        beyond.cost = list_price(conn, model, ts, &beyond.counts, own)?;
+                        if beyond.cost.is_some() {
+                            beyond.unpriced = 0;
+                        }
+                    }
                     if beyond.is_nothing() {
                         continue;
                     }
@@ -263,8 +283,9 @@ fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<(), StoreEr
     }
     let mut insert = conn.prepare_cached(
         "INSERT INTO usage_bucket (session_id, hour_ts, model, source, in_tokens, out_tokens,
-         cache_r_tokens, cache_w_tokens, think_tokens, web_searches, cost_pusd, unpriced_tokens)
-         VALUES (?1, ?2, ?3, 'reported', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         cache_r_tokens, cache_w_tokens, think_tokens, web_searches, cost_pusd, billed_pusd,
+         unpriced_tokens)
+         VALUES (?1, ?2, ?3, 'reported', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?;
     for ((session, hour, model), usage) in added {
         let [input, output, cache_read, cache_write, thinking, searches] = usage.counts;
@@ -279,10 +300,42 @@ fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<(), StoreEr
             thinking,
             searches,
             usage.cost,
+            usage.billed,
             usage.unpriced
         ])?;
     }
     Ok(())
+}
+
+/// The list price of tokens the agent gave no estimate for, from the function
+/// that prices every request.
+fn list_price(
+    conn: &Connection,
+    model: &str,
+    at: Ms,
+    counts: &[i64; 6],
+    requests: i64,
+) -> Result<Option<i64>, StoreError> {
+    let [input, output, cache_read, cache_write, thinking, searches] = *counts;
+    let price = conn
+        .prepare_cached(&format!(
+            "SELECT {PRICE_FN}(?1, ?2, 'aggregate', ?3, ?4, ?5, ?6, 0, ?7, ?8, NULL, NULL, ?9)"
+        ))?
+        .query_row(
+            params![
+                model,
+                at,
+                input,
+                output - thinking,
+                cache_read,
+                cache_write,
+                thinking,
+                searches,
+                requests
+            ],
+            |row| row.get(0),
+        )?;
+    Ok(price)
 }
 
 fn is_beneath(member: &str, above: &str, parents: &BTreeMap<String, Option<String>>) -> bool {
@@ -303,7 +356,7 @@ fn readings(conn: &Connection, root: &str) -> Result<Vec<Reading>, StoreError> {
         .prepare_cached(
             "SELECT t.session_id, t.since, t.ts, t.model, t.in_tokens, t.output_total,
              t.cache_r_tokens, t.cache_write_total, COALESCE(t.think_tokens, 0), t.web_searches,
-             t.estimated_pusd
+             t.estimated_pusd, t.billed_pusd, COALESCE(t.own_requests, 0)
              FROM session s JOIN session_usage_total t ON t.session_id = s.id
              WHERE s.root_session_id = ?1 ORDER BY t.session_id, t.since, t.ts, t.model",
         )?
@@ -318,6 +371,7 @@ fn readings(conn: &Connection, root: &str) -> Result<Vec<Reading>, StoreError> {
                     r.get(9)?,
                 ],
                 cost: r.get(10)?,
+                billed: r.get(11)?,
                 unpriced: 0,
             };
             if usage.cost.is_none() {
@@ -329,6 +383,7 @@ fn readings(conn: &Connection, root: &str) -> Result<Vec<Reading>, StoreError> {
                 ts: r.get(2)?,
                 model: r.get(3)?,
                 usage,
+                own_requests: r.get(12)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -371,6 +426,7 @@ fn recorded<'a>(
                                 r.get(7)?,
                             ],
                             cost: r.get(8)?,
+                            billed: r.get(9)?,
                             unpriced: 0,
                         },
                     })

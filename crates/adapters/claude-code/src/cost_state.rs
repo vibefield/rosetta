@@ -39,6 +39,8 @@ pub(crate) fn totals(
                 } else {
                     Some(pico_usd(usage.cost_usd)?)
                 },
+                billed_pico_usd: None,
+                own_requests: None,
             })
         })
         .collect::<Option<Vec<_>>>()?;

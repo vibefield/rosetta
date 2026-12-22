@@ -443,6 +443,8 @@ CREATE TABLE IF NOT EXISTS session_usage_total (
   cache_write_total INTEGER NOT NULL CHECK (cache_write_total >= 0),
   web_searches INTEGER NOT NULL CHECK (web_searches >= 0),
   estimated_pusd INTEGER CHECK (estimated_pusd >= 0),
+  billed_pusd INTEGER CHECK (billed_pusd >= 0),
+  own_requests INTEGER CHECK (own_requests >= 0),
   src_cursor INTEGER REFERENCES ingest_cursor(id),
   PRIMARY KEY (session_id, since, ts, model)
 ) WITHOUT ROWID;

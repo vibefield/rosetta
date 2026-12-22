@@ -29,6 +29,12 @@ pub struct ModelUsageTotal {
     /// All cache writes; the cumulative source may not retain their TTLs.
     pub cache_write: i64,
     pub web_searches: i64,
-    /// The agent's estimate, never provider-billed money.
+    /// The agent's estimate, never provider-billed money. Without one, what
+    /// the reading adds is priced from the catalog.
     pub estimated_pico_usd: Option<i64>,
+    /// What the provider charged for all of it, when it says.
+    pub billed_pico_usd: Option<i64>,
+    /// How many of the requests nothing else records, when the agent says:
+    /// their average prompt picks the catalog's price tier.
+    pub own_requests: Option<i64>,
 }

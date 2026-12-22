@@ -14,8 +14,7 @@ use rosetta_adapter_support::tool::{
     projection_record_kind, projection_shape_paths, terminal_update, unknown_interaction,
 };
 use rosetta_core::rows::{
-    DriftFact, EditKind, FileEditRow, MessageKind, MessageRow, Ms, PlanRow, SessionUsageRow,
-    TaskRow, TaskStatus, TokenSnapshot, UsageScope,
+    DriftFact, EditKind, FileEditRow, MessageKind, MessageRow, Ms, PlanRow, TaskRow, TaskStatus,
 };
 use rosetta_core::timeline::{CorrelationDerivation, StatusBasis, ToolAction, ToolUpdatePatch};
 use rosetta_core::{IngestOp, fold, ids};
@@ -25,6 +24,7 @@ use serde_json::Value;
 use crate::raw::updates::{ParsedLine, SessionUpdate, UpdateLine, parse_line};
 use crate::spec;
 use crate::time::{seconds_ms, system_time_ms, value_ms};
+use crate::usage::{is_copy, turn_usage};
 
 const UNKNOWN_TYPE: &str = "unknown_type";
 const UNKNOWN_FIELDS: &str = "unknown_fields";
@@ -40,8 +40,11 @@ const UNTYPED: &str = "<untyped>";
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GrokState {
     messages: BTreeMap<String, MessageRow>,
-    current_model: Option<String>,
-    responses: BTreeMap<String, ResponseTarget>,
+    pub(crate) current_model: Option<String>,
+    pub(crate) responses: BTreeMap<String, ResponseTarget>,
+    /// When the running turn wrote its first line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_started: Option<Ms>,
     /// Description → native spawn call ids. Grok's authoritative spawn event
     /// repeats the request description and child session id but omits the
     /// tool-call id. Only a unique exact description is strong enough to join.
@@ -67,8 +70,8 @@ impl GrokState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ResponseTarget {
-    timeline_id: String,
+pub(crate) struct ResponseTarget {
+    pub(crate) timeline_id: String,
     /// agent text > tool call > thinking; the first row at the best rank wins.
     rank: u8,
 }
@@ -119,6 +122,7 @@ pub fn ingest_line(
         ));
     }
 
+    state.turn_started = state.turn_started.or_else(|| stamp(&record));
     let status = project(ctx, state, stream_id, &record, &mut ops);
     LineOutcome { ops, status }
 }
@@ -696,6 +700,7 @@ fn turn_completed(
     line: &UpdateLine,
     ops: &mut Vec<IngestOp>,
 ) -> Result<(), ()> {
+    let started = state.turn_started.take();
     let update = &line.params.update;
     let prompt_id = update.prompt_id.as_deref().ok_or(())?;
     let stop_reason = update.stop_reason.as_deref().ok_or(())?;
@@ -703,8 +708,10 @@ fn turn_completed(
         return Err(());
     }
 
-    if let (Some(usage), Some(ts), false) = (update.usage.as_ref(), stamp(line), is_copy(line)) {
-        turn_usage(ctx, state, prompt_id, usage, ts, ops);
+    if let (Some(usage), Some(ts), Some(started), false) =
+        (update.usage.as_ref(), stamp(line), started, is_copy(line))
+    {
+        turn_usage(ctx, state, prompt_id, usage, started, ts, ops);
     }
 
     if stop_reason != "end_turn" {
@@ -718,117 +725,6 @@ fn turn_completed(
         )?;
     }
     Ok(())
-}
-
-/// Whether another session made this turn. A resumed subagent's file opens
-/// with copies of the earlier one's turns, under its own session id and at the
-/// time of the resume. Only the event id, `<session id>-<n>`, still names the
-/// maker, whose own file holds the usage (ARCHITECTURE §4.1.3, counting rule 2).
-fn is_copy(line: &UpdateLine) -> bool {
-    event_id(line)
-        .ok()
-        .and_then(|id| id.rsplit_once('-'))
-        .is_some_and(|(maker, _)| maker != line.params.session_id)
-}
-
-/// One completed prompt's usage (RESEARCH_PLAN §5.13). `turn_completed`
-/// totals every main-loop model call of the prompt — per completed turn, not
-/// a running counter — with one `modelUsage` entry per served model, so each
-/// model prices at its own rate. The prompt's main model rides on its response
-/// row; any other model, or a prompt without a row, is a sample of its own.
-fn turn_usage(
-    ctx: &NormalizeCtx,
-    state: &GrokState,
-    prompt_id: &str,
-    usage: &Value,
-    ts: Ms,
-    ops: &mut Vec<IngestOp>,
-) {
-    let mut entries: Vec<(Option<String>, &Value)> = match usage["modelUsage"].as_object() {
-        Some(models) if !models.is_empty() => models
-            .iter()
-            .map(|(model, entry)| (Some(model.clone()), entry))
-            .collect(),
-        _ => vec![(state.current_model.clone(), usage)],
-    };
-    // The current model's entry first, so it is the one on the response row.
-    entries.sort_by_key(|(model, _)| model.as_deref() != state.current_model.as_deref());
-    let mut target = state
-        .responses
-        .get(prompt_id)
-        .map(|target| target.timeline_id.clone());
-    for (model, entry) in entries {
-        let (tokens, clamped) = grok_snapshot(entry);
-        if clamped {
-            ops.push(drift(
-                ctx,
-                spec::UPDATES,
-                "turn_completed",
-                "usage_subset_exceeds_total",
-                &["usage".to_owned()],
-                Some(ts),
-            ));
-        }
-        if tokens.is_empty() {
-            continue;
-        }
-        match target.take() {
-            Some(response) => ops.push(IngestOp::Usage {
-                identity: None,
-                session_id: ctx.session_id.clone(),
-                response,
-                ts,
-                model,
-                tokens,
-            }),
-            None => ops.push(IngestOp::SessionUsage(SessionUsageRow {
-                identity: None,
-                session_id: ctx.session_id.clone(),
-                key: ids::usage_id(
-                    &ctx.session_id,
-                    &format!("turn:{prompt_id}:{}", model.as_deref().unwrap_or("")),
-                ),
-                ts,
-                model,
-                tokens,
-            })),
-        }
-    }
-}
-
-/// ACP `inputTokens` is the full prompt (uncached + cache reads + cache
-/// writes) and `outputTokens` includes `reasoningTokens`. `costUsdTicks` is
-/// xAI's own charge at 10¹⁰ ticks per USD (100 pico-USD per tick); the CLI
-/// removes it when the turn's cost is partial. A turn with more than one model
-/// call is a total over `modelCalls` requests.
-fn grok_snapshot(usage: &Value) -> (TokenSnapshot, bool) {
-    let calls = number(usage, "modelCalls");
-    let cache_read = number(usage, "cachedReadTokens");
-    let cache_write = number(usage, "cacheCreationTokens");
-    let (input, input_clamped) =
-        fold::exclusive_remainder(number(usage, "inputTokens"), &[cache_read, cache_write]);
-    let (output, thinking, output_clamped) = fold::split_subset(
-        number(usage, "outputTokens"),
-        number(usage, "reasoningTokens"),
-    );
-    let tokens = TokenSnapshot {
-        input,
-        output,
-        cache_read,
-        cache_write,
-        thinking,
-        billed_pico_usd: number(usage, "costUsdTicks")
-            .filter(|ticks| *ticks > 0)
-            .and_then(|ticks| ticks.checked_mul(100)),
-        scope: if calls == Some(1) {
-            UsageScope::Request
-        } else {
-            UsageScope::Aggregate
-        },
-        requests: calls.filter(|calls| *calls > 1),
-        ..TokenSnapshot::default()
-    };
-    (tokens, input_clamped || output_clamped)
 }
 
 fn simple_message(
@@ -1006,7 +902,7 @@ fn envelope_meta(line: &UpdateLine) -> Result<&serde_json::Map<String, Value>, (
         .ok_or(())
 }
 
-fn event_id(line: &UpdateLine) -> Result<&str, ()> {
+pub(crate) fn event_id(line: &UpdateLine) -> Result<&str, ()> {
     string(envelope_meta(line)?, "eventId")
 }
 
@@ -1042,7 +938,7 @@ fn integer(value: &Value) -> Option<i64> {
         .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
 }
 
-fn number(value: &Value, key: &str) -> Option<i64> {
+pub(crate) fn number(value: &Value, key: &str) -> Option<i64> {
     integer(value.get(key)?)
 }
 
@@ -1111,7 +1007,7 @@ fn hard_into(
     }
 }
 
-fn drift(
+pub(crate) fn drift(
     ctx: &NormalizeCtx,
     stream_id: &str,
     kind: &str,
@@ -1151,23 +1047,6 @@ mod tests {
         let mut ctx = NormalizeCtx::new("runtime", "session");
         ctx.native_session_id = Some("parent".into());
         ctx
-    }
-
-    #[test]
-    fn a_multi_call_turn_is_an_aggregate_of_its_model_calls() {
-        let turn = serde_json::json!({
-            "inputTokens": 900_000, "cachedReadTokens": 850_000, "cacheCreationTokens": 0,
-            "outputTokens": 3_000, "reasoningTokens": 1_000, "modelCalls": 3
-        });
-        let (tokens, clamped) = super::grok_snapshot(&turn);
-        assert!(!clamped);
-        assert_eq!(tokens.scope, rosetta_core::UsageScope::Aggregate);
-        assert_eq!(tokens.requests, Some(3));
-        let mut single = turn.clone();
-        single["modelCalls"] = serde_json::json!(1);
-        let (tokens, _) = super::grok_snapshot(&single);
-        assert_eq!(tokens.scope, rosetta_core::UsageScope::Request);
-        assert_eq!(tokens.requests, None);
     }
 
     #[test]

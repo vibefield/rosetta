@@ -302,6 +302,47 @@ fn grok_sessions(root: &TempDir) -> Vec<(String, String, i64, i64)> {
 }
 
 #[test]
+fn a_grok_turn_that_took_its_child_in_adds_only_its_own_part() {
+    // The parent's turn says 5 calls and 500 tokens; 3 calls and 300 tokens of
+    // them are the child's, which the child's own file holds as well.
+    let root = TempDir::new().unwrap();
+    grok_session(
+        root.path(),
+        PARENT,
+        None,
+        &[
+            turn(PARENT, PARENT, 1, "10:00", 1, 1, 70),
+            event(
+                PARENT,
+                PARENT,
+                2,
+                "10:20",
+                json!({"sessionUpdate": "hook_execution"}),
+            ),
+            turn(PARENT, PARENT, 3, "10:40", 5, 2, 500),
+        ],
+    );
+    let child = turn(CHILD, CHILD, 1, "10:30", 3, 3, 300);
+    grok_session(root.path(), CHILD, Some(PARENT), &[child]);
+    assert_eq!(
+        grok_sessions(&root),
+        [
+            part(PARENT, "recorded", 70),
+            part(PARENT, "reported", 200),
+            part(CHILD, "recorded", 300),
+        ]
+    );
+}
+
+#[test]
+fn a_grok_child_without_a_file_stays_in_the_turn_that_took_it_in() {
+    let root = TempDir::new().unwrap();
+    let turns = [turn(PARENT, PARENT, 1, "10:40", 5, 2, 500)];
+    grok_session(root.path(), PARENT, None, &turns);
+    assert_eq!(grok_sessions(&root), [part(PARENT, "reported", 500)]);
+}
+
+#[test]
 fn a_resumed_grok_childs_copied_turns_count_once() {
     // A resumed child's file opens with copies of the first child's turns,
     // under its own session id and at the time of the resume. Only the event

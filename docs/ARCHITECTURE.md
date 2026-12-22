@@ -2504,8 +2504,7 @@ serving of a listed model prices at that model's list price. Still open:
 
 - native fixture captures of the mock's `[usage]` scenario, and re-pins of the writers that
   moved during the audit (Kimi Code 2.0.2, Hermes 0.21.4, Pi 0.87.1, Copilot 1.0.88,
-  OpenCode 2.x, Codex 0.155);
-- Grok parent turns that fold finished children's spend (RESEARCH_PLAN §5.13).
+  OpenCode 2.x, Codex 0.155).
 
 The frozen before/after pair is under **Performance budget** below. Per-agent bucket rules
 and their evidence, including rebuilds of the real ledger, are in
@@ -2666,7 +2665,10 @@ not once for a session's whole life. A counter is a session and the time the cou
 it, from `since` to `ts`; `session_usage_total` keeps every reading. The adapter checks the
 native session identity, ignores copies in child transcripts, and emits facts without consulting
 prices. A `cost-state` line is undated: the reading's time is the latest transcript timestamp
-before it (checkpointed), or the native start time.
+before it (checkpointed), or the native start time. A Grok turn that took finished subagents in
+is a reading too, of a counter that ran from the turn's first line to its end: its sum holds
+calls the subagents' own files record, and says how many of them are the session's own
+(`numTurns` below `modelCalls`).
 
 The ordinary `usage_bucket` rows have `source = recorded` and price each request independently.
 For each reading, in order, the store takes what the counter says, less what the session's
@@ -2678,9 +2680,10 @@ descendants toward ancestors. A model is one model under each of its names: cata
 and a name with its context window behind it (`claude-opus-5-5[1m]`). Cost, input, inclusive
 output, cache reads, combined cache writes and search counts each follow the rule by themselves.
 Thinking fills only the missing inclusive output, never adds another copy of those tokens. Known
-1-hour writes retain their TTL; additional writes with no TTL use the general cache-write bucket
-and are not independently re-priced. The original request facts and per-response costs remain
-untouched.
+1-hour writes retain their TTL; additional writes with no TTL use the general cache-write bucket.
+A reading without an estimate of its own (Grok) has its addition priced from the catalog, as that
+many equal requests; the provider's own charge follows the same rule as the tokens. The original
+request facts and per-response costs remain untouched.
 
 Until 2026-12-22 the store kept only a session's last reading and held it against everything the
 session had ever recorded. A second run's small count then hid the first run's missing requests,

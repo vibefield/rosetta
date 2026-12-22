@@ -12,5 +12,6 @@ pub mod raw;
 pub mod spec;
 pub mod time;
 pub mod tool;
+mod usage;
 
 pub use adapter::GrokAdapter;

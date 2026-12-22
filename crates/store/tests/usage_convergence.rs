@@ -277,6 +277,8 @@ fn session_ops(session_id: &str, scale: i64) -> Vec<IngestOp> {
                 cache_write: 0,
                 web_searches: 0,
                 estimated_pico_usd: None,
+                billed_pico_usd: None,
+                own_requests: None,
             }],
         }));
     }
