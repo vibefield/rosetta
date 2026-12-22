@@ -251,6 +251,23 @@ fn elapsed_nanos(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// Go on without what the store refuses: a row whose place is taken, a tool's
+/// result stamped before its call. The file says the same at every start, so
+/// an error would keep the daemon down for good. The log names it and says
+/// why; the raw ledger keeps the record.
+fn set_aside(
+    written: Result<(), StoreError>,
+    what: std::fmt::Arguments<'_>,
+) -> Result<(), StoreError> {
+    match written {
+        Err(error) if error.is_refusal() => {
+            eprintln!("rosetta store: {what} is set aside: {error}");
+            Ok(())
+        }
+        written => written,
+    }
+}
+
 fn profile_other<T>(
     stats: &mut ApplyStats,
     work: impl FnOnce() -> Result<T, StoreError>,

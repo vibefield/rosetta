@@ -1860,6 +1860,14 @@ response slots. Native positions retain gaps for hidden or absent blocks and sur
 checkpoint resume. Older unstamped records keep the identity-based ordered fallback,
 allocated after known positions; the unique response-block constraint remains enforced.
 
+What the store refuses is set aside, and the rest goes on: a row whose place is taken (a
+reply of older records that continues in a second file), a tool's update the tool can't hold
+(a result stamped before its call, after the clock was set back). A file says the same at
+every start, so an error there would keep the daemon down for good. The daemon's log names
+the row or the tool and the reason, and the raw ledger keeps the record whole. Everything
+else that fails (a lock, a full disk, a session that is gone, a row's ordinal) still ends the
+pass.
+
 A tool opener, progressive snapshots, and terminal update fold into one `ToolInteraction`
 with a deterministic adapter correlation key, optional native id, namespace/name/provider,
 evidence-backed status/timing/failure, and one closed semantic action. There are no

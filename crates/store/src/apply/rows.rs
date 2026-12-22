@@ -23,7 +23,7 @@ use crate::queries::SEARCH_KINDS;
 use crate::{message_codec, tool_codec};
 
 use super::usage_owners::RowStamp;
-use super::{ApplyStats, elapsed_nanos};
+use super::{ApplyStats, elapsed_nanos, set_aside};
 
 /// Derived structures maintained by this apply. A private cold rebuild turns
 /// both off and constructs them once before publishing the projection.
@@ -478,7 +478,7 @@ pub(super) fn apply_message(
     dirty_buckets: &mut BTreeSet<BucketKey>,
     effects: Option<&mut Effects>,
 ) -> Result<(), StoreError> {
-    apply_message_inner(
+    let written = apply_message_inner(
         tx,
         row,
         false,
@@ -489,7 +489,16 @@ pub(super) fn apply_message(
         maintenance,
         dirty_buckets,
         effects,
-    )
+    );
+    set_row_aside(written, row)
+}
+
+pub(super) fn set_row_aside(
+    written: Result<(), StoreError>,
+    row: &TimelineEntry,
+) -> Result<(), StoreError> {
+    let what = format_args!("row {} of session {}", row.timeline_id, row.session_id);
+    set_aside(written, what)
 }
 
 /// Insert a cold-build tool row after its complete lifecycle was folded in
@@ -506,7 +515,7 @@ pub(super) fn apply_reconciled_tool_message(
     maintenance: Maintenance,
     dirty_buckets: &mut BTreeSet<BucketKey>,
 ) -> Result<(), StoreError> {
-    apply_message_inner(
+    let written = apply_message_inner(
         tx,
         row,
         known_absent,
@@ -517,7 +526,8 @@ pub(super) fn apply_reconciled_tool_message(
         maintenance,
         dirty_buckets,
         None,
-    )
+    );
+    set_row_aside(written, row)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -801,6 +811,23 @@ fn apply_message_inner(
     Ok(())
 }
 
+/// Take one lifecycle patch into the tool `named` by its session and
+/// correlation key, or set it aside when the tool can't hold it.
+pub(super) fn update_tool(
+    tool: &mut ToolInteraction,
+    state: &mut ToolFoldState,
+    patch: &ToolUpdatePatch,
+    evidence: &EvidenceOrder,
+    named: (&str, &str),
+) -> Result<(), StoreError> {
+    let merged = tool.apply_patch(state, patch, evidence).map(drop);
+    let merged = merged.map_err(|error| StoreError::ProjectionInvalid {
+        message: error.to_string(),
+    });
+    let what = format_args!("an update of tool {} of session {}", named.1, named.0);
+    set_aside(merged, what)
+}
+
 /// Fold every normalized lifecycle fragment in this transaction in RAM, then
 /// write each affected user-facing tool row at most once. Unmatched fragments
 /// are counted and left only in the raw ledger; SQLite is not a waiting room.
@@ -878,12 +905,8 @@ pub(super) fn apply_tool_updates(
             }) {
                 patch.status = None;
             }
-            tool.apply_patch(&mut merge_state, &patch, &evidence)
-                .map_err(|error| StoreError::ProjectionInvalid {
-                    message: format!(
-                        "invalid normalized tool update for {session_id}/{correlation_key}: {error}"
-                    ),
-                })?;
+            let named = (session_id.as_str(), correlation_key.as_str());
+            update_tool(&mut tool, &mut merge_state, &patch, &evidence, named)?;
             if let Some(at) = at {
                 earliest_at = Some(earliest_at.map_or(at, |current: Ms| current.min(at)));
                 latest_at = Some(latest_at.map_or(at, |current: Ms| current.max(at)));

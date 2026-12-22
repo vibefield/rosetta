@@ -25,7 +25,7 @@ use crate::StoreError;
 use super::{
     BufferedTail, BulkReconciliationDelta, BulkReconciliationPlan, DeferredOp,
     ResolvedExistingTool, ResolvedToolMessage, SourceKey, SourceOrder, ToolKey, UsageKey,
-    load_existing_openers, note_session_touch, resolve_tool,
+    load_existing_openers, note_session_touch, resolve_tool, set_row_aside,
 };
 use crate::apply::SourceMode;
 
@@ -205,15 +205,14 @@ impl<'a> FoldState<'a> {
             return Ok(());
         };
         if previous.row.timeline_id != candidate.row.timeline_id {
-            return Err(StoreError::ProjectionInvalid {
+            // The table would refuse the second one.
+            let refused = StoreError::ProjectionInvalid {
                 message: format!(
-                    "cold tool openers {} and {} share correlation {}/{}",
-                    previous.row.timeline_id,
-                    candidate.row.timeline_id,
-                    key.session_id,
-                    key.correlation_key
+                    "row {} holds tool {} already",
+                    previous.row.timeline_id, key.correlation_key
                 ),
-            });
+            };
+            return set_row_aside(Err(refused), &candidate.row);
         }
         if previous.order == candidate.order && *previous.row != *candidate.row {
             return Err(StoreError::ProjectionInvalid {
@@ -407,22 +406,6 @@ impl<'a> FoldState<'a> {
                 (BTreeSet::new(), BTreeMap::new())
             }
         };
-        for (key, opener) in &openers {
-            if let Some(existing) = existing_openers.get(key)
-                && existing.timeline_id != opener.row.timeline_id
-            {
-                return Err(StoreError::ProjectionInvalid {
-                    message: format!(
-                        "cold tool opener {} conflicts with existing row {} for {}/{}",
-                        opener.row.timeline_id,
-                        existing.timeline_id,
-                        key.session_id,
-                        key.correlation_key
-                    ),
-                });
-            }
-        }
-
         let mut existing = Vec::new();
         for key in &targets {
             if openers.contains_key(key) {

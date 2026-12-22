@@ -2900,7 +2900,22 @@ impl ToolInteraction {
     /// Merge one closed lifecycle patch using deterministic evidence order.
     /// Lower-authority facts may fill an absent slot but can never overwrite a
     /// stronger fact; byte-identical replay of the same evidence is a no-op.
+    /// A patch the tool can't hold is an error and changes nothing.
     pub fn apply_patch(
+        &mut self,
+        state: &mut ToolFoldState,
+        patch: &ToolUpdatePatch,
+        evidence: &EvidenceOrder,
+    ) -> Result<bool, CanonicalError> {
+        let before = (self.clone(), state.clone());
+        let merged = self.merge_patch(state, patch, evidence);
+        if merged.is_err() {
+            (*self, *state) = before;
+        }
+        merged
+    }
+
+    fn merge_patch(
         &mut self,
         state: &mut ToolFoldState,
         patch: &ToolUpdatePatch,
@@ -5519,6 +5534,35 @@ mod tests {
         assert_eq!(cwd.as_ref().map(ResourceRef::display_value), Some("/repo"));
         assert_eq!(*timeout_ms, Some(30_000));
         assert!(*background);
+    }
+
+    #[test]
+    fn a_patch_the_tool_cannot_hold_changes_nothing() {
+        let mut tool = ToolInteraction {
+            timing: Some(ToolTiming {
+                started_at: Some(10),
+                completed_at: None,
+                duration_ms: None,
+            }),
+            ..ToolInteraction::unknown("t1", CorrelationDerivation::NativeId, "bash")
+        };
+        let mut state = ToolFoldState::default();
+        let before = (tool.clone(), state.clone());
+        let ends_before_it_began = ToolUpdatePatch {
+            status: Some(ToolStatusFact {
+                value: ToolStatus::Succeeded,
+                basis: StatusBasis::NativeTerminalRecord,
+            }),
+            timing: Some(ToolTiming {
+                started_at: None,
+                completed_at: Some(9),
+                duration_ms: None,
+            }),
+            ..Default::default()
+        };
+        tool.apply_patch(&mut state, &ends_before_it_began, &evidence("a", 1))
+            .unwrap_err();
+        assert_eq!((tool, state), before);
     }
 
     #[test]

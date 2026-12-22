@@ -1,10 +1,12 @@
 //! An agent's files in, the hours of usage out: what a session tree adds up
-//! to once its files are read, whatever stands in them twice or not at all.
+//! to once its files are read, whatever stands in them twice, not at all, or
+//! against the store's own rules.
 
 use std::fs;
 use std::path::Path;
 
 use rosetta_adapter_claude_code::ClaudeCodeAdapter;
+use rosetta_adapter_codex::CodexAdapter;
 use rosetta_adapter_grok::GrokAdapter;
 use rosetta_adapter_support::{AgentAdapter, rfc3339_ms};
 use rosetta_capture::Ledger;
@@ -434,6 +436,98 @@ fn a_forks_part_filed_under_the_origin_moves_to_the_fork_and_stays_there() {
     )
     .unwrap();
     assert_each_side_has_its_part(&rebuilt);
+}
+
+/// What the files under `root` leave, read as they lie there and replayed
+/// from the archive of that reading.
+fn read_and_replayed(adapter: &dyn AgentAdapter, root: &TempDir) -> [Store; 2] {
+    let archive = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(archive.path()).unwrap();
+    let mut read = Store::open_in_memory().unwrap();
+    read_into(&mut read, adapter, root, Some(&mut ledger));
+    ledger.flush().unwrap();
+    let mut replayed = Store::open_in_memory_for_rebuild().unwrap();
+    rebuild_runtime(
+        adapter,
+        &runtime(adapter, root),
+        archive.path(),
+        &mut replayed,
+        &Instrument::new(),
+    )
+    .unwrap();
+    replayed.finish_bulk_load().unwrap();
+    [read, replayed]
+}
+
+#[test]
+fn a_row_whose_place_is_taken_stops_nothing_after_it() {
+    // A reply that goes on in a second file of its subagent, written before
+    // lines named each block's place: both files begin at the first.
+    let root = TempDir::new().unwrap();
+    let begun = agent_reply("origin", "10:05", 300);
+    let mut goes_on = begun.clone();
+    goes_on["uuid"] = json!("u-goes-on");
+    let next = agent_reply("origin", "10:06", 500);
+    for (path, lines) in [
+        ("origin.jsonl", &[reply("origin", "10:01", 100)][..]),
+        ("origin/subagents/agent-a1.jsonl", &[goes_on, next]),
+        ("origin/subagents/workflows/wf-1/agent-a1.jsonl", &[begun]),
+    ] {
+        write(root.path(), &format!("projects/-w-app/{path}"), lines);
+    }
+    for store in read_and_replayed(&ClaudeCodeAdapter, &root) {
+        assert_eq!(trees(&store), [("origin".into(), 900)]);
+    }
+}
+
+#[test]
+fn a_result_stamped_before_its_call_stops_nothing_after_it() {
+    // The clock was set back while the command ran.
+    let line = |time, kind: &str, payload: Value| json!({"timestamp": at(time), "type": kind, "payload": payload});
+    let result = json!({"chunk_id": "a", "wall_time_seconds": 0.1, "exit_code": 0, "output": ""});
+    let lines = [
+        line(
+            "10:00",
+            "session_meta",
+            json!({
+                "id": CHILD, "timestamp": at("10:00"), "cwd": "/w/app",
+                "originator": "codex_cli", "cli_version": "0.149.1", "source": "cli",
+                "model_provider": "openai"
+            }),
+        ),
+        line(
+            "10:05",
+            "response_item",
+            json!({
+                "type": "function_call", "id": "f1", "call_id": "c1",
+                "name": "exec_command", "arguments": "{\"cmd\":\"true\"}"
+            }),
+        ),
+        line(
+            "10:04",
+            "response_item",
+            json!({"type": "function_call_output", "call_id": "c1", "output": result.to_string()}),
+        ),
+        line(
+            "10:06",
+            "response_item",
+            json!({
+                "type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "answer"}]
+            }),
+        ),
+    ];
+    let root = TempDir::new().unwrap();
+    let path = format!("sessions/2026/12/20/rollout-2026-12-20T10-00-00-{CHILD}.jsonl");
+    write(root.path(), &path, &lines);
+    for store in read_and_replayed(&CodexAdapter, &root) {
+        let rows = "SELECT group_concat(type || ':' || COALESCE(tool_status, ''), ' ')
+                    FROM (SELECT * FROM message ORDER BY ordinal)";
+        let rows = store
+            .conn()
+            .query_row(rows, [], |row| row.get::<_, String>(0));
+        assert_eq!(rows.unwrap(), "tool_use:unknown agent:");
+    }
 }
 
 const PARENT: &str = "01a03752-db6d-7210-a3d4-672b775ae289";
