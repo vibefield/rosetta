@@ -269,6 +269,7 @@ fn routes(reference: &Store) -> (Vec<String>, Vec<String>) {
     let mut http = vec![
         "/api/artifacts".to_string(),
         "/api/activity".to_string(),
+        "/api/spend?since_ms=0&split=kind&members=true&worked=true".to_string(),
         "/api/sessions".to_string(),
         "/api/projects".to_string(),
         "/api/pricing".to_string(),

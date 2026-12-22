@@ -575,6 +575,9 @@ struct Seen {
 /// The session list read during the build.
 const LIST: &str = "/api/sessions?limit=500";
 
+/// Every figure of every session, which reads all their usage and turns.
+const SPEND: &str = "/api/spend?since_ms=0&split=kind&members=true&worked=true";
+
 /// A session list's entries by id: whether each is Pending, and the entry.
 fn list_entries(body: &serde_json::Value) -> Vec<(String, bool, serde_json::Value)> {
     body["sessions"]
@@ -641,6 +644,7 @@ fn chaos_routes(reference: &rosetta_store::Store) -> (Vec<String>, Vec<String>) 
     };
     let mut http = vec![
         format!("/api/activity?{WINDOW}"),
+        SPEND.to_string(),
         LIST.to_string(),
         "/api/projects".to_string(),
         "/api/artifacts".to_string(),
@@ -846,8 +850,9 @@ fn chaos_readers_see_each_session_hidden_then_final_never_partial() {
     let mut failures = Vec::new();
     let during = seen.iter().filter(|read| read.end < published).count();
     for read in &seen {
-        let aggregate =
-            read.uri.starts_with("/api/projects/") || read.uri.starts_with("/api/pricing");
+        let aggregate = read.uri.starts_with("/api/projects/")
+            || read.uri.starts_with("/api/pricing")
+            || read.uri == SPEND;
         // An aggregate on the RAM generation answers not_ready (protocol
         // v7); everything else, and everything once published, answers.
         let honest_not_ready = read.status == 503 && aggregate && read.start < published;
