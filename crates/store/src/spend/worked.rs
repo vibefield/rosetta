@@ -14,12 +14,15 @@ pub(super) type Span = (Ms, Ms);
 const TURN_ROWS: &str = concat!(
     "SELECT ",
     opener!(),
-    ", COALESCE(activity_first_at, ts), COALESCE(activity_last_at, ts)
+    ", COALESCE(activity_first_at, ts), COALESCE(activity_last_at, ts),
+     response_derivation
      FROM message WHERE session_id = ?1 ORDER BY ordinal"
 );
 
 /// When a session was in a turn inside the window. A turn lasts from the first
-/// to the last moment of its rows, as the turns' outline says.
+/// to the last moment of its rows, as the turns' outline says. A fork's file
+/// opens with its origin's turns: its own work begins after its last copied
+/// reply, with the first prompt or reply of its own.
 pub(super) fn turns(
     conn: &Connection,
     session: &str,
@@ -30,9 +33,23 @@ pub(super) fn turns(
     let mut rows = stmt.query([session])?;
     let mut turns: Vec<Span> = Vec::new();
     let mut turn: Option<Span> = None;
+    let mut own = true;
     while let Some(row) = rows.next()? {
-        if row.get(0)? {
+        let opens: bool = row.get(0)?;
+        let reply = row.get_ref(3)?.as_str_or_null();
+        let reply = reply.map_err(rusqlite::Error::from)?;
+        if reply == Some("copied") {
+            turns.clear();
+            turn = None;
+            own = false;
+            continue;
+        }
+        if opens {
             turns.extend(turn.take());
+        }
+        own |= opens || reply.is_some();
+        if !own {
+            continue;
         }
         let moments: (Option<Ms>, Option<Ms>) = (row.get(1)?, row.get(2)?);
         if let (Some(first), Some(last)) = moments {

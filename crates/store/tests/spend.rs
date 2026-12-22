@@ -8,7 +8,7 @@ use rosetta_core::rows::{
     MessageKind, MessageRow, RuntimeRow, SessionRole, SessionRow, SessionUsageRow, StreamState,
     TokenSnapshot, UsageScope,
 };
-use rosetta_core::{IngestOp, ModelUsageTotal, SessionUsageTotals};
+use rosetta_core::{GroupDerivation, IngestOp, ModelUsageTotal, ResponseGroup, SessionUsageTotals};
 use rosetta_pricing::{Request, list_cost, pico_to_micro};
 use rosetta_store::spend::{
     MAX_SUBAGENTS, SpendAsk, SpendFigure, SpendKinds, SpendSession, SpendStep, SpendTokens,
@@ -975,6 +975,44 @@ fn turns_that_overlap_are_one_working_time() {
         .collect();
     let minutes = [("a", 10), ("b", 8), ("root", 3)].map(|(id, long)| (id.to_owned(), long));
     assert_eq!(members, BTreeMap::from(minutes));
+}
+
+/// A fork's file opens with its origin's turns, their times and all, and the
+/// fork can go on inside the last of them.
+#[test]
+fn a_copied_turn_is_no_working_time() {
+    use GroupDerivation::{Copied, Native};
+    let minute = 60_000;
+    let reply = |ordinal, at: i64, derivation| {
+        let mut reply = row("root", ordinal, MessageKind::Agent, Some(AT + at * minute));
+        reply.response = Some(ResponseGroup {
+            id: format!("reply-{ordinal}"),
+            derivation,
+        });
+        reply.block_index = Some(0);
+        IngestOp::project_message(reply)
+    };
+    let copied = [
+        prompt("root", 0, AT),
+        reply(1, 5, Copied),
+        prompt("root", 2, AT + 10 * minute),
+        reply(3, 15, Copied),
+    ];
+    let neither = row("root", 4, MessageKind::Summary, Some(AT + 20 * minute));
+    let ops = || {
+        let mut ops = vec![runtime(), session("root", None)];
+        ops.extend(copied.concat());
+        ops.extend(IngestOp::project_message(neither.clone()));
+        ops
+    };
+    let worked = |own: Vec<Vec<IngestOp>>| {
+        let store = store([ops(), own.concat()].concat());
+        ask(&store, &all()).worked_ms.unwrap() / minute
+    };
+    let prompted = vec![prompt("root", 5, AT + 60 * minute), reply(6, 67, Native)];
+    assert_eq!(worked(prompted), 7);
+    let went_on = vec![reply(5, 21, Native), reply(6, 24, Native)];
+    assert_eq!(worked(went_on), 3);
 }
 
 /// The most subagents one session here was seen with.
