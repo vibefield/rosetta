@@ -1,5 +1,7 @@
 //! Read closed projections without opening the migrating writer or a live
 //! source. A non-empty journal is a recovery decision for the original owner.
+//! A projection on another schema is no evidence: it is rebuilt from its
+//! ledger after the move, so the ledger and the files are proven alone.
 use rosetta_capture::LedgerEntry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -11,6 +13,7 @@ use serde::Serialize;
 use super::Result;
 use super::tree::Tree;
 use crate::stores::paths::StorePaths;
+use crate::stores::rebuild::on_another_schema;
 use crate::{ledger_runtimes, sidecar};
 
 /// Every Rosetta writer holds BEGIN EXCLUSIVE on its separate .lock database.
@@ -29,7 +32,8 @@ pub(super) fn fence(db: &Path, tree: &Tree) -> Result<Option<Connection>> {
 }
 
 /// SQLite's URI path parser must never treat a filename as a query string.
-/// immutable is safe only after excluding writers and pending WAL state.
+/// immutable is safe only after excluding writers. It reads past a pending
+/// journal, so what it answers beside one can be old or damaged.
 fn immutable(db: &Path) -> Result<Connection> {
     let path = db.to_str().ok_or("invalid projection path")?;
     #[cfg(windows)]
@@ -161,6 +165,49 @@ fn committed(conn: &Connection, id: &str) -> Result<BTreeMap<String, CursorProof
     Ok(cursors)
 }
 
+/// Every runtime a projection holds rows of, on any schema so far.
+fn runtimes_held(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut query = conn.prepare(
+        "SELECT runtime_id FROM ingest_cursor
+         UNION SELECT runtime_id FROM session",
+    )?;
+    let ids = query.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(Serialize)]
+struct Rows {
+    sessions: u64,
+    messages: u64,
+    cursors: u64,
+    members: u64,
+}
+
+/// Prove a projection on this build's schema whole, and count its rows.
+fn prove(conn: &Connection, db: &Path, tree: &Tree) -> Result<Rows> {
+    for ext in ["-wal", "-journal"] {
+        let path = sidecar(db, ext);
+        if tree.present(&path) && (!path.is_file() || path.metadata()?.len() > 0) {
+            return Err("checkpoint the pending SQLite journal on the original host first".into());
+        }
+    }
+    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, u64>(0));
+    if count("SELECT canonical_ready FROM projection_state WHERE singleton=1")? != 1 {
+        return Err("History projection has not finished ingestion".into());
+    }
+    let check: String = conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    if check != "ok" || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err("projection failed SQLite integrity checks".into());
+    }
+    Ok(Rows {
+        sessions: count("SELECT count(*) FROM session")?,
+        messages: count("SELECT count(*) FROM message")?,
+        cursors: count("SELECT count(*) FROM ingest_cursor")?,
+        members: rosetta_store::assets::verify_referenced_members(conn, db)
+            .map_err(|_| "a referenced History member is missing or corrupt")?,
+    })
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct StoreReport {
@@ -168,10 +215,9 @@ pub(super) struct StoreReport {
     pub(super) enrolled: Option<bool>,
     pub(super) archives: u64,
     schema: i64,
-    sessions: u64,
-    messages: u64,
-    cursors: u64,
-    members: u64,
+    /// Of a projection on this build's schema alone.
+    #[serde(flatten)]
+    rows: Option<Rows>,
     runtimes: u64,
     segments: u64,
     ledger_entries: u64,
@@ -187,35 +233,16 @@ pub(super) fn check(
     if !tree.present(db) || !db.is_file() {
         return Err("missing History projection".into());
     }
-    for ext in ["-wal", "-journal"] {
-        let path = sidecar(db, ext);
-        if tree.present(&path) && (!path.is_file() || path.metadata()?.len() > 0) {
-            return Err("checkpoint the pending SQLite journal on the original host first".into());
-        }
-    }
     if tree.present(&sidecar(db, ".restart.json"))
         || tree.present(&crate::cold_stage::staged_path(&paths.ledger)?)
     {
         return Err("finish pending History recovery before taking a checkpoint".into());
     }
     let conn = immutable(db)?;
-    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, u64>(0));
     let schema: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if schema != rosetta_store::schema::SCHEMA_VERSION {
-        return Err("unsupported History schema; verify using its compatible daemon".into());
-    }
-    if count("SELECT canonical_ready FROM projection_state WHERE singleton=1")? != 1 {
-        return Err("History projection has not finished ingestion".into());
-    }
-    let check: String = conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
-    if check != "ok" || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        return Err("projection failed SQLite integrity checks".into());
-    }
-    let sessions = count("SELECT count(*) FROM session")?;
-    let messages = count("SELECT count(*) FROM message")?;
-    let cursors = count("SELECT count(*) FROM ingest_cursor")?;
-    let members = rosetta_store::assets::verify_referenced_members(&conn, db)
-        .map_err(|_| "a referenced History member is missing or corrupt")?;
+    let rows = (!on_another_schema(schema))
+        .then(|| prove(&conn, db, tree))
+        .transpose()?;
 
     let mut runtime_ids = BTreeSet::new();
     let mut segments = 0;
@@ -228,7 +255,11 @@ pub(super) fn check(
         )
         .map_err(|_| "invalid History ledger runtime stamp")?;
         for runtime in runtimes {
-            let mut required = committed(&conn, &runtime.runtime.id)?;
+            let mut required = if rows.is_some() {
+                committed(&conn, &runtime.runtime.id)?
+            } else {
+                BTreeMap::new()
+            };
             let evidence = rosetta_capture::ledger::verify_with(&runtime.dir, &mut |entry| {
                 observe(&mut required, entry);
             })
@@ -238,14 +269,16 @@ pub(super) fn check(
                     "History ledger is missing a committed cursor generation seal or tail".into(),
                 );
             }
-            if evidence.torn_segments() != 0
-                || evidence
-                    .segments
-                    .iter()
-                    .enumerate()
-                    .any(|(i, s)| s.sequence != i as u64)
+            // A segment a kill cut short stays so for good. A rebuild goes on
+            // past the cut, and a cursor that had committed what it lost was
+            // refused above.
+            if evidence
+                .segments
+                .iter()
+                .enumerate()
+                .any(|(i, s)| s.sequence != i as u64)
             {
-                return Err("torn or discontinuous History ledger".into());
+                return Err("discontinuous History ledger".into());
             }
             if !evidence.segments.is_empty() && evidence.tally.entries > 0 {
                 runtime_ids.insert(runtime.runtime.id);
@@ -254,17 +287,16 @@ pub(super) fn check(
             ledger_entries += evidence.tally.entries;
         }
     }
-    if ledger_entries == 0 && (cursors > 0 || sessions > 0 || messages > 0 || members > 0) {
-        return Err("History projection has no supporting raw evidence".into());
-    }
-    let mut query = conn.prepare(
-        "SELECT DISTINCT runtime_id FROM ingest_cursor
-         UNION SELECT DISTINCT runtime_id FROM session",
-    )?;
-    for id in query.query_map([], |r| r.get::<_, String>(0))? {
-        if !runtime_ids.contains(&id?) {
-            return Err("missing runtime ledger for History rows".into());
-        }
+    // Rows of a runtime the ledger holds nothing of are the only copy.
+    let backed = match runtimes_held(&conn) {
+        Ok(held) => held.is_subset(&runtime_ids),
+        // It can be in pieces without its journal. The rebuild reads the
+        // journal too, and asks the same of each runtime.
+        Err(_) if rows.is_none() => ledger_entries > 0,
+        Err(error) => return Err(error),
+    };
+    if !backed {
+        return Err("no raw evidence for the rows of a History projection".into());
     }
     let archives = if paths.folder.is_some()
         && tree.present(&db.parent().unwrap().join(crate::recovery::RECOVERY_ROOT))
@@ -279,10 +311,7 @@ pub(super) fn check(
         enrolled: record.map(|r| r.store(name).is_some()),
         archives,
         schema,
-        sessions,
-        messages,
-        cursors,
-        members,
+        rows,
         runtimes: runtime_ids.len() as u64,
         segments,
         ledger_entries,

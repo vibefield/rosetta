@@ -65,7 +65,12 @@ pub(crate) fn needed(db: &Path) -> Result<bool, String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|error| format!("reading the schema of {}: {error}", db.display()))?;
-    Ok(version != 0 && version != SCHEMA_VERSION)
+    Ok(on_another_schema(version))
+}
+
+/// [`needed`] of a schema version already read.
+pub(crate) fn on_another_schema(version: i64) -> bool {
+    version != 0 && version != SCHEMA_VERSION
 }
 
 /// Rebuild store `name` of `record` (whose stores live under `db`'s store

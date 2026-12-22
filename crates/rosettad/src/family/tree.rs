@@ -111,6 +111,9 @@ impl Tree {
         let stores = crate::stores::paths::stores_root(db);
         allowed.insert(stores.clone());
         allowed.insert(parent.join(crate::recovery::RECOVERY_ROOT));
+        // A killed daemon leaves its lock's journal, and the next one clears
+        // it. Whether one is alive is asked of the lock itself.
+        allowed.insert(crate::sidecar(db, ".lock-journal"));
         let mut tree = Tree {
             top: BTreeSet::new(),
             store_names: BTreeSet::new(),
@@ -125,9 +128,6 @@ impl Tree {
             let path = entry?.path();
             if !allowed.contains(&path) && path != home_lock {
                 let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-                if file_name.starts_with(&format!("{db_name}.lock-")) {
-                    return Err("History is busy or has an unprocessed lock journal".into());
-                }
                 if file_name.starts_with(db_name) || file_name.starts_with(ledger_name) {
                     return Err("unknown or pending History recovery entry".into());
                 }
@@ -160,9 +160,6 @@ impl Tree {
             return Err("unsupported History entry".into());
         }
         let info = Entry::inspect(&path.symlink_metadata()?, root)?;
-        if depth == 3 && name(path)?.starts_with("store.db.lock-") {
-            return Err("History is busy or has an unprocessed lock journal".into());
-        }
         if path == stores && info.file {
             return Err("stores root is not a directory".into());
         }

@@ -3,9 +3,13 @@ mod support;
 
 use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use support::stores::{Home, copy_tree, fixture_dir, projection_sessions, succeeded};
+use support::ledger::{only_runtime, segments, torn};
+use support::stores::{
+    BASIC_SESSION, Home, TOOL_SESSION, copy_tree, fixture_dir, projection_messages,
+    projection_sessions, succeeded, transcript,
+};
 
 fn run(db: &Path, record: Option<&Path>, expected: Option<&str>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rosettad"));
@@ -38,6 +42,52 @@ fn refused(output: Output, reason: &str) {
         "{error}; stdout: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+/// Move a closed family as the app does: prove it, copy it, bind the copy to
+/// its place, and prove both again. Answers the copy's projection.
+fn moved(home: &Home) -> PathBuf {
+    let record = Some(home.record.as_path());
+    let source = check(&home.db, record);
+    let db = home.path().join("vault/rosetta.db");
+    copy_tree(home.db.parent().unwrap(), db.parent().unwrap());
+    let rebound = succeeded(&run(&db, record, source["digest"].as_str()));
+    let rebound: Value = serde_json::from_str(&rebound).unwrap();
+    assert_eq!(rebound["contentDigest"], source["contentDigest"]);
+    assert_eq!(check(&db, record), rebound);
+    assert_eq!(check(&home.db, record), source);
+    db
+}
+
+/// Another version of the daemon wrote the projection at `db`.
+fn on_another_schema(db: &Path) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    conn.pragma_update(None, "user_version", version - 1)
+        .unwrap();
+}
+
+/// The daemon was killed while its journal went into the projection at `db`:
+/// a page of the session table is whole in the journal alone.
+fn killed_in_a_checkpoint(db: &Path) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch("PRAGMA journal_mode = WAL; UPDATE session SET summary = 'late';")
+        .unwrap();
+    let number = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, u64>(0)).unwrap() as usize;
+    let page = number("PRAGMA page_size");
+    let start = page * (number("SELECT rootpage FROM sqlite_schema WHERE name = 'session'") - 1);
+    let mut files = ["", "-wal", "-shm"].map(|suffix| {
+        let path = PathBuf::from(format!("{}{suffix}", db.display()));
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    drop(conn);
+    files[0].1[start..start + page].fill(0);
+    for (path, bytes) in files {
+        fs::write(path, bytes).unwrap();
+    }
 }
 
 #[test]
@@ -189,8 +239,6 @@ fn a_valid_raw_prefix_without_the_active_generation_seal_is_not_a_checkpoint() {
 
 #[test]
 fn a_prior_sealed_ledger_cannot_back_a_later_append_in_the_same_generation() {
-    use support::stores::{BASIC_SESSION, transcript};
-
     let home = Home::new();
     home.write_record_text(r#"{"format":1,"enabled_kinds":["claude-code"]}"#);
     succeeded(&home.serve_once(&[]));
@@ -229,6 +277,118 @@ fn a_prior_sealed_ledger_cannot_back_a_later_append_in_the_same_generation() {
     refused(run(db, None, None), "committed cursor");
 }
 
+/// What an earlier version leaves when it's killed: every index on its own
+/// schema, one of them in pieces, and a ledger that ends in half a record.
+/// The ledgers are proven, and the daemon rebuilds the stores from them alone.
+#[test]
+fn stores_on_another_schema_move_by_their_ledgers_and_are_rebuilt() {
+    let mut home = Home::new();
+    let root = home.root("other", &["tool-use"]);
+    home.write_record(json!([
+        {"name": "idle", "sources": [{"kind": "claude-code"}]},
+        {"name": "busy", "sources": [{"kind": "claude-code", "root": root}]},
+    ]));
+    let messages = |home: &Home| {
+        ["idle", "busy"].map(|name| projection_messages(&home.store(name).join("store.db")))
+    };
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "every store live", |body| {
+        let mut stores = body["stores"].as_array().unwrap().iter();
+        stores.all(|store| store["state"] == "live" && store["canonical_ready"] == true)
+    });
+    let mut whole = messages(&home);
+    drop(daemon);
+    let busy = home.store("busy");
+    assert!(home.db.with_extension("db.lock-journal").exists());
+    assert!(busy.join("store.db.lock-journal").exists());
+    let file = transcript(&root, TOOL_SESSION);
+    torn(&only_runtime(&busy.join("store.ledger")), &file);
+    whole[1].push((TOOL_SESSION.into(), Some("written whole".into())));
+    fs::rename(file, home.path().join("deleted by its agent")).unwrap();
+    on_another_schema(&home.store("idle").join("store.db"));
+    on_another_schema(&busy.join("store.db"));
+    killed_in_a_checkpoint(&busy.join("store.db"));
+
+    home.db = moved(&home);
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(messages(&home), whole);
+}
+
+/// A daemon of one index refuses another schema, and the app then rebuilds.
+#[test]
+fn one_index_on_another_schema_moves_and_is_rebuilt() {
+    let mut home = Home::new();
+    home.write_record_text(r#"{"format":1,"enabled_kinds":["claude-code"]}"#);
+    succeeded(&home.serve_once(&[]));
+    let whole = projection_messages(&home.db);
+    on_another_schema(&home.db);
+
+    home.db = moved(&home);
+    assert!(!home.serve_once(&[]).status.success());
+    succeeded(
+        &Command::new(env!("CARGO_BIN_EXE_rosettad"))
+            .arg("rebuild")
+            .arg("--db")
+            .arg(&home.db)
+            .arg("--home")
+            .arg(&home.home)
+            .arg("--enroll")
+            .arg(&home.record)
+            .output()
+            .unwrap(),
+    );
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(projection_messages(&home.db), whole);
+}
+
+/// What the rebuild will need is asked of the ledger: every segment, and
+/// something of each runtime whose sessions the index holds.
+#[test]
+fn a_projection_on_another_schema_needs_the_ledger_it_is_rebuilt_from() {
+    let home = Home::new();
+    home.write_record_text(r#"{"format":1,"enabled_kinds":["claude-code"]}"#);
+    succeeded(&home.serve_once(&[]));
+    let ledgers = home.db.with_extension("ledger");
+    let ledger = only_runtime(&ledgers);
+    let first = segments(&ledger).remove(0);
+    let third = ledger.join("00000002.rledger");
+    on_another_schema(&home.db);
+    check(&home.db, None);
+
+    fs::copy(&first, &third).unwrap();
+    refused(run(&home.db, None, None), "discontinuous History ledger");
+    fs::remove_file(third).unwrap();
+
+    let nothing = "no raw evidence for the rows of a History projection";
+    fs::write(&first, b"").unwrap();
+    refused(run(&home.db, None, None), nothing);
+    killed_in_a_checkpoint(&home.db);
+    refused(run(&home.db, None, None), nothing);
+    fs::remove_dir_all(ledgers).unwrap();
+    refused(run(&home.db, None, None), nothing);
+}
+
+/// A kill cuts the ledger's last record, and no later start mends it. All
+/// that was committed is before the cut, so the move goes on.
+#[test]
+fn a_ledger_cut_short_after_all_that_was_committed_moves() {
+    let mut home = Home::new();
+    home.write_record_text(r#"{"format":1,"enabled_kinds":["claude-code"]}"#);
+    succeeded(&home.serve_once(&[]));
+    let mut whole = projection_messages(&home.db);
+    torn(
+        &only_runtime(&home.db.with_extension("ledger")),
+        &transcript(&home.home.join(".claude"), BASIC_SESSION),
+    );
+    whole.extend(
+        ["written whole", "cut short"].map(|text| (BASIC_SESSION.into(), Some(text.into()))),
+    );
+
+    home.db = moved(&home);
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(projection_messages(&home.db), whole);
+}
+
 #[test]
 fn completed_split_keeps_the_legacy_ledger_and_all_named_projections_verifiable() {
     let home = Home::new();
@@ -254,7 +414,11 @@ fn completed_split_keeps_the_legacy_ledger_and_all_named_projections_verifiable(
     let rebound: Value = serde_json::from_str(&succeeded(&output)).unwrap();
     assert_eq!(family["contentDigest"], rebound["contentDigest"]);
     assert_eq!(check(&db, record), rebound);
-    fs::remove_file(stage.join("rosetta.db.stores/.legacy/rosetta.db")).unwrap();
+    // No daemon rebuilds the archived index: it keeps the schema of its split.
+    let archived = stage.join("rosetta.db.stores/.legacy/rosetta.db");
+    on_another_schema(&archived);
+    check(&db, record);
+    fs::remove_file(archived).unwrap();
     refused(run(&db, record, None), "missing History projection");
 }
 
@@ -268,14 +432,17 @@ fn refuses_live_writer_and_does_not_claim_an_unrelated_sibling() {
     assert_eq!(empty["entries"], json!([]));
     assert_eq!(empty["files"], 0);
     assert_eq!(fs::read_dir(root).unwrap().count(), 1);
-    let lock = rusqlite::Connection::open(root.join("rosetta.db.lock")).unwrap();
-    lock.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
-        .unwrap();
-    refused(run(&db, None, None), "busy");
-    drop(lock);
+    let busy_with = |lock: PathBuf| {
+        let lock = rusqlite::Connection::open(lock).unwrap();
+        lock.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        refused(run(&db, None, None), "busy");
+    };
+    busy_with(root.join("rosetta.db.lock"));
     assert_eq!(check(&db, None), empty);
     let stores = root.join("rosetta.db.stores");
     fs::create_dir_all(stores.join("profile")).unwrap();
+    busy_with(stores.join("profile/store.db.lock"));
     fs::write(stores.join("profile/split-started"), b"").unwrap();
     refused(run(&db, None, None), "split");
 }

@@ -5334,7 +5334,9 @@ a daemon, access an enrolled agent root or apply deletion requests.
    Names are top-level, relative and owned by History. Leave unrelated profile
    data and daemon credentials in place. The report excludes the home lock.
    SQLite `store.db.lock` files under named stores have no durable state and
-   may be omitted. Do not drop archives, retired stores or media.
+   may be omitted. The journal a killed daemon leaves of a lock is an entry
+   like any other, and the next daemon clears it. Do not drop archives,
+   retired stores or media.
 3. Verify the source again and require the same `digest` before cutover.
    A cold-control receipt binds absolute paths. Once the private destination
    has its final pathname, run `rosettad rebind-family --db /new/data/rosetta.db
@@ -5355,13 +5357,23 @@ sequence of length-delimited relative entry names, types and BLAKE3 file
 hashes. `contentDigest` normalizes the binding of each live cold-control
 record. Every other file, including archives and the search index, retains
 its exact bytes. The verifier checks present writer lock databases without
-creating any. It verifies the active projection schema, canonical readiness,
-SQLite integrity and foreign keys, member hashes, ledger frames and evidence
-for committed cursor generations. An optional enrollment names active stores.
-Other retained stores are checked too. Missing projections, pending recovery,
-split or deletion, a nonempty SQLite WAL or rollback journal, a torn segment,
-unsupported entries and an observed change during verification all block
-handoff. Recover on the original compatible owner before retrying.
+creating any. It verifies canonical readiness, SQLite integrity and foreign
+keys, member hashes, ledger frames and evidence for committed cursor
+generations. An optional enrollment names active stores. Other retained
+stores are checked too. Missing projections, pending recovery, split or
+deletion, a nonempty SQLite WAL or rollback journal, a missing segment, rows
+of a runtime the ledger holds nothing of, unsupported entries and an observed
+change during verification all block handoff. Recover on the original
+compatible owner before retrying. A segment that a kill cut short does not
+block it: the cursor evidence shows whether anything committed was lost.
+
+A projection on another schema is no evidence, because it is rebuilt from its
+ledger after the move: a named store by the daemon's next start, the one index
+of a format-1 record by `rosettad rebuild`. So its files and its ledger are
+verified alone: every segment is there, and the ledger holds something of each
+runtime the projection has rows of. Its pending journal blocks nothing, and
+its report has no row counts. The archived index of a split is never rebuilt,
+and is checked the same way.
 
 A fresh family can be empty. A verifier cannot prove a never-observed store
 once existed. Compare against the host's protected catalog and any previous
