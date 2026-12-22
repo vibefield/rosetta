@@ -293,6 +293,7 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
     // Both single-store and format-2 service pass through here, before
     // discovery, startup recovery, database creation and listener readiness.
     flags.configure_scratch(&db)?;
+    crate::prices::load(&db);
     // The starter-slice budget is the tunable under sweep: unset = the
     // blessed default, `--slice-budget 0` = whole files, anything else = a
     // byte target with the default record floor.

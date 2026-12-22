@@ -594,14 +594,16 @@ async fn an_allowed_origin_is_never_a_credential() {
             .map(|(status, _)| status),
         Some(403)
     );
-    let write = server
-        .request(
-            "POST",
-            "/api/ingest/boost",
-            &[("origin", FOREIGN), ("authorization", &bearer())],
-        )
-        .await;
-    assert_eq!(write.status, 403);
+    for path in ["/api/ingest/boost", "/api/pricing"] {
+        let write = server
+            .request(
+                "POST",
+                path,
+                &[("origin", FOREIGN), ("authorization", &bearer())],
+            )
+            .await;
+        assert_eq!(write.status, 403, "{path}");
+    }
     let export = server
         .request(
             "POST",

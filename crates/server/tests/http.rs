@@ -1647,7 +1647,7 @@ async fn every_token_figure_carries_its_list_price_spend() {
 }
 
 #[tokio::test]
-async fn pricing_reports_the_compiled_catalog_and_the_projections() {
+async fn pricing_reports_the_book_in_use_and_the_projections() {
     let h = harness();
     let (status, pricing) = h.get("/api/pricing").await;
     assert_eq!(status, StatusCode::OK);
@@ -1656,7 +1656,10 @@ async fn pricing_reports_the_compiled_catalog_and_the_projections() {
         pricing["catalog_version"],
         rosetta_pricing::pricing_version()
     );
-    // An opened projection is priced with the compiled catalog and calculator.
+    let book = rosetta_pricing::current();
+    assert_eq!(pricing["book"]["date"], *book.date);
+    assert_eq!(pricing["book"]["built_in"], true);
+    // An opened projection is priced with that book and calculator.
     assert_eq!(pricing["projection_version"], pricing["catalog_version"]);
     assert_eq!(pricing["sources"][0]["name"], "pydantic/genai-prices");
     assert!(pricing["models"].as_u64().unwrap() > 100);

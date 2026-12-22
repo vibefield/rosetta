@@ -55,6 +55,7 @@ import type { ReloadResponse } from "./generated/ReloadResponse";
 import type { StoreSessionsResponse } from "./generated/StoreSessionsResponse";
 import type { StoresResponse } from "./generated/StoresResponse";
 import type { ToolInteraction } from "./generated/ToolInteraction";
+import type { PriceBook } from "./generated/PriceBook";
 import type { PricingResponse } from "./generated/PricingResponse";
 import type { UsageResponse } from "./generated/UsageResponse";
 import type { ActivityResponse } from "./generated/ActivityResponse";
@@ -918,11 +919,24 @@ export class RosettaClient {
     );
   }
 
-  /** The price catalog behind every cost figure: its basis (list-price
-   * equivalent), version, sources, and the catalog the projection's rollup
-   * was priced with. */
+  /** The price book behind every cost figure: its basis (list-price
+   * equivalent), version, sources, and the book the projection's rollup was
+   * priced with. */
   pricing(signal?: AbortSignal): Promise<PricingResponse> {
     return this.request("/api/pricing", withSignal(signal));
+  }
+
+  /** Put a newer price file in use, by its exact text: its hash covers that
+   * text. The daemon keeps it for its next start and prices the stored usage
+   * again; a file it refuses changes nothing, and the error says why. Bearer
+   * only. */
+  adoptPrices(file: string, signal?: AbortSignal): Promise<PriceBook> {
+    return this.request("/api/pricing", {
+      method: "POST",
+      ...withSignal(signal),
+      headers: { "content-type": "application/json" },
+      body: file,
+    });
   }
 
   /** Every store the daemon holds, named by its enrollment record or not:

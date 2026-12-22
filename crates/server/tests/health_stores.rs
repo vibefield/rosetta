@@ -64,6 +64,10 @@ impl StoreControl for States {
     fn delete(&self, _: &str) -> Result<DeleteStoreResponse, ControlError> {
         Err(ControlError::Internal("not under test".into()))
     }
+
+    fn adopt_prices(&self, _: &str) -> Result<(), ControlError> {
+        Err(ControlError::Internal("not under test".into()))
+    }
 }
 
 fn identity(id: &str) -> RuntimeIdentity {

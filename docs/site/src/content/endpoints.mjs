@@ -130,9 +130,17 @@ export const endpoints = [
   },
   {
     id: 'pricing', group: 'Projects', method: 'GET', path: '/api/pricing', title: 'Inspect pricing coverage',
-    description: 'Inspect the compiled pricing catalog, the projection’s pricing version, source provenance, and unpriced model usage.',
+    description: 'Inspect the price book in use, the projection’s pricing version, source provenance, and unpriced model usage.',
     response: 'PricingResponse', sdk: 'await client.pricing()', canonical: true,
-    notes: ['basis is list_price_equivalent: the model creator’s API list-price equivalent for recorded usage. Provider-reported cost is a separate fact.', 'unpriced reports unknown models and usage the catalog could not price. Missing coverage must not be presented as a zero-cost result.'],
+    notes: ['basis is list_price_equivalent: the model creator’s API list-price equivalent for recorded usage. Provider-reported cost is a separate fact.', 'book says which prices are in use, their date, and whether they are the daemon’s built-in ones. projection_version differs from catalog_version until the stored usage has been priced by that book.', 'unpriced reports unknown models and usage the book could not price. Missing coverage must not be presented as a zero-cost result.'],
+  },
+  {
+    id: 'adopt-prices', group: 'Daemon', method: 'POST', path: '/api/pricing', title: 'Put a price file in use',
+    description: 'Give the daemon a newer price file. It checks the file, prices with it from then on, prices the stored usage again, and keeps it for its next start.',
+    response: 'PriceBook', sdk: 'await client.adoptPrices(file)',
+    source: 'crates/server/src/http/aggregates.rs',
+    notes: ['The body is the file’s exact text, as tools/pricing writes crates/pricing/src/prices.json. Its hash covers that text, so do not parse and serialize it on the way.', 'A file that is damaged, not newer than the book in use, dated ahead, without a name the book knows, with a price of zero, or with a price ten times or a tenth of the one in use is refused with 400 bad_request and the reason. Nothing changes then.', 'The file already in use is accepted again. In authenticated mode the route needs the bearer; no grant opens it.'],
+    related: ['reference/pricing'],
   },
   {
     id: 'activity', group: 'Sessions', method: 'GET', path: '/api/activity', title: 'Get session activity',

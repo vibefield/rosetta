@@ -18,10 +18,10 @@ use rosetta_core::timeline::{
     WorkflowRunStatus,
 };
 use rosetta_protocol::{
-    ActivityResponse, ActivitySession, DayUsageResponse, ModelHour, PricingResponse, PricingSource,
-    SessionActivity, Spend, SpendFigure, SpendKind, SpendKinds, SpendMember, SpendModel,
-    SpendPrices, SpendResponse, SpendSession, SpendStep, SpendTokens, TurnGap, TurnSpan,
-    UnpricedModel, UsageCost,
+    ActivityResponse, ActivitySession, DayUsageResponse, ModelHour, PriceBook, PricingResponse,
+    PricingSource, SessionActivity, Spend, SpendFigure, SpendKind, SpendKinds, SpendMember,
+    SpendModel, SpendPrices, SpendResponse, SpendSession, SpendStep, SpendTokens, TurnGap,
+    TurnSpan, UnpricedModel, UsageCost,
 };
 use rosetta_protocol::{
     ApiError, BackfillState, BoostRequest, BoostResponse, CollaborationTimeline, CommandResponse,
@@ -1572,8 +1572,13 @@ fn exemplars() -> serde_json::Value {
         },
         "pricing": PricingResponse {
             basis: "list_price_equivalent".into(),
-            catalog_version: "genai-prices@02cb80a15dce+overlay@39ab6e6b1409+gen1".into(),
-            projection_version: Some("genai-prices@02cb80a15dce+overlay@39ab6e6b1409+gen1".into()),
+            catalog_version: "prices@2026-12-22T06:00:00Z+45948abf9132+calc3".into(),
+            projection_version: Some("prices@2026-12-22T06:00:00Z+45948abf9132+calc3".into()),
+            book: Some(PriceBook {
+                version: "prices@2026-12-22T06:00:00Z+45948abf9132+calc3".into(),
+                date: "2026-12-22T06:00:00Z".into(),
+                built_in: false,
+            }),
             models: 400,
             sources: vec![PricingSource {
                 name: "pydantic/genai-prices".into(),

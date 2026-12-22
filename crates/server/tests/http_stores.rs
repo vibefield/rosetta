@@ -97,6 +97,14 @@ impl StoreControl for FakeControl {
         })
     }
 
+    fn adopt_prices(&self, file: &str) -> Result<(), ControlError> {
+        self.calls.lock().unwrap().push(format!("prices {file}"));
+        match file {
+            "older" => Err(ControlError::Invalid("it is from yesterday".into())),
+            _ => Ok(()),
+        }
+    }
+
     fn delete(&self, name: &str) -> Result<DeleteStoreResponse, ControlError> {
         self.calls.lock().unwrap().push(format!("delete {name}"));
         match name {
@@ -112,6 +120,28 @@ impl StoreControl for FakeControl {
             }),
         }
     }
+}
+
+#[tokio::test]
+async fn a_price_file_goes_to_the_daemon_whole_and_a_refusal_keeps_its_reason() {
+    let control = Arc::new(FakeControl::default());
+    let t = plain_two(Some(control.clone()));
+    let taken = send(&t.app, "POST", "/api/pricing", &bearer(), "the file").await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    // The answer is the book in use, as the read says it.
+    let read = get(&t.app, "/api/pricing").await.body;
+    assert_eq!(taken.body, read["book"]);
+    assert_eq!(taken.body["version"], read["catalog_version"]);
+    assert_eq!(taken.body["built_in"], true);
+
+    let refused = send(&t.app, "POST", "/api/pricing", &bearer(), "older").await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused.body["error"]["code"], "bad_request");
+    assert_eq!(refused.body["error"]["message"], "it is from yesterday");
+    assert_eq!(
+        *control.calls.lock().unwrap(),
+        vec!["prices the file", "prices older"]
+    );
 }
 
 #[tokio::test]
@@ -195,6 +225,7 @@ async fn no_grant_opens_a_store_route() {
         ("GET", "/api/stores/alpha/sessions"),
         ("POST", "/api/enrollment/reload"),
         ("POST", "/api/stores/alpha/delete"),
+        ("POST", "/api/pricing"),
     ] {
         let reply = call(&t.app, method, uri, &grant).await;
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{uri}");
@@ -343,6 +374,7 @@ async fn a_state_without_control_lists_what_it_serves_and_changes_nothing() {
             StatusCode::NOT_FOUND,
         ),
         ("POST", "/api/enrollment/reload", StatusCode::BAD_REQUEST),
+        ("POST", "/api/pricing", StatusCode::BAD_REQUEST),
         ("POST", "/api/stores/_home/delete", StatusCode::BAD_REQUEST),
         (
             "POST",

@@ -110,6 +110,7 @@ mod ledger_cmd;
 mod ledger_compression;
 mod ledger_verify;
 mod maintenance_pace;
+mod prices;
 mod publication;
 mod recovery;
 mod runtime_ledger;

@@ -1448,9 +1448,14 @@
   ],
   "pricing": {
     "basis": "list_price_equivalent",
-    "catalog_version": "genai-prices@02cb80a15dce+overlay@39ab6e6b1409+gen1",
+    "book": {
+      "built_in": false,
+      "date": "2026-12-22T06:00:00Z",
+      "version": "prices@2026-12-22T06:00:00Z+45948abf9132+calc3"
+    },
+    "catalog_version": "prices@2026-12-22T06:00:00Z+45948abf9132+calc3",
     "models": 400,
-    "projection_version": "genai-prices@02cb80a15dce+overlay@39ab6e6b1409+gen1",
+    "projection_version": "prices@2026-12-22T06:00:00Z+45948abf9132+calc3",
     "sources": [
       {
         "license": "MIT",

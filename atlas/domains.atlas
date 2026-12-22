@@ -64,7 +64,7 @@ domain observe "Live observation (job 2)" {
 domain usage "Usage & spend" {
   contains path:tools/pricing/
   contains mod:rosetta_core::{fold, usage_totals}, mod:rosetta_store::apply::{usage_owners, usage_claims}
-  contains mod:rosetta_store::{pricing, usage_sql, usage_totals}
+  contains mod:rosetta_store::{pricing, usage_sql, usage_totals}, mod:rosettad::prices
   contains path:crates/adapters/*/src/usage*.rs, path:crates/adapters/copilot/src/usage/
   contains path:clients/room/src/components/charts/
   contains path:clients/room/src/lib/{spend, chart-data, day-activity, model-labels, use-day-usage}.ts
