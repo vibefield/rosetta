@@ -85,7 +85,6 @@ def main() -> int:
             periods = _periods(raw["prices"], raw["id"])
             if not any(any(name in p.prices for name in TOKEN_FIELDS) for p in periods):
                 continue
-            has_web = all("web_search_call" in p.prices for p in periods)
             stamps = STAMPS if len(periods) > 1 else STAMPS[-1:]
             for stamp in stamps:
                 moment = datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc)
@@ -125,7 +124,8 @@ def main() -> int:
                         expect = "missing_rate:output"
                     elif (inp or read or write or write_1h) and price.input_mtok is None:
                         expect = "missing_rate:input"
-                    elif web and not has_web:
+                    elif web and getattr(price, "web_searches_kcount", None) is None:
+                        # The period in force decides: a search fee may start on a date.
                         expect = "missing_rate:web_search"
                     vectors.append(
                         {

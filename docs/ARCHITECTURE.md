@@ -2699,7 +2699,8 @@ every price change is a reviewable diff.
   would price `claude-opus-5-5` as Opus 5.
 - *Dated:* each model carries effective-dated price periods (genai-prices' `start_date` and
   time-of-day windows). A record prices at the period in force at its own UTC timestamp:
-  `gpt-5.6-sol` is $5/$30 before 2026-08-21 and $4/$20 from then on.
+  `gpt-5.6-sol` is $5/$30 before 2026-08-21, $4/$20 until 2026-11-30 and $5/$30 again from
+  2026-12-01.
 - *Long-context tiers* reprice the whole request when its prompt size exceeds the tier start.
   The comparison is strictly greater-than, genai-prices' convention, which encodes xAI's
   inclusive 200K boundary as 199,999.
@@ -2707,11 +2708,11 @@ every price change is a reviewable diff.
   of a catalog model (`k3` → `kimi-k3`; the dotted `claude-fable-5.1` and `claude-opus-5.5`
   that Copilot, OpenRouter and Hermes record; Kimi Code's plan ids); an alias may re-point an
   upstream spelling only by naming what it displaces. `[[model]]` adds a model genai-prices
-  lacks (grok-4.7, and Grok 4.7 Fast as its own price table), with dated periods where the
-  price changed. `[[patch]]` corrects or completes an upstream model's rates in every period
-  (Moonshot's K3 cache writes), because a same-id `[[model]]` would be shadowed and is
-  rejected. `[[tier]]` and `[[route]]` carry multipliers, optionally dated (`from`/`until`),
-  and a tier entry may name both spellings a provider accepts. A cache rate is never derived
+  lacks (Grok 4.7 Fast as its own price table), with dated periods where the price changed.
+  `[[patch]]` corrects or completes an upstream model's rates (Moonshot's K3 cache writes),
+  because a same-id `[[model]]` would be shadowed and is rejected. `[[tier]]` and `[[route]]`
+  carry multipliers, optionally dated (`from`/`until`), and a tier entry may name both
+  spellings a provider accepts. A cache rate is never derived
   from the input rate unless the provider documents the multiplier. Free or discounted
   servings of a listed model alias the listed model — Grok Build's `grok-4.x-build` (xAI's
   charge equals list to the tick until a mid-August 2026 discount), OpenCode Zen's `*-free`
@@ -2720,11 +2721,12 @@ every price change is a reviewable diff.
   any billed amount is still shown.
 - *Multipliers scale tokens only:* service-tier and residency rules multiply the token cost,
   as their sources cite. Per-call search fees and per-request fees stay flat. Anthropic fast
-  mode is 2× on Opus 5.5 (from 2026-09-22), Opus 5 and Opus 4.8 (from 2026-05-28), and
-  standard on Opus 4.6 from 2026-05-29 (its earlier research-preview premium is uncited, so
+  mode is 2× on Fable 5.2 (from 2026-11-09), Opus 5.5 (from 2026-09-22), Opus 5 and Opus 4.8
+  (from 2026-05-28), and standard on Opus 4.6 from 2026-05-29 (its earlier research-preview premium is uncited, so
   those records stay unpriced); `inference_geo: "us"` is 1.1× on every Claude 4.6+ model as
   the route `anthropic/us` (from 2026-02-05). OpenAI Fast mode (Priority until 2026-07-30,
-  both spellings accepted) is per model: 2× on gpt-6-astra/sol/luna, gpt-5.6-sol/terra/luna,
+  both spellings accepted) is per model: 2× on gpt-6.3-astra, gpt-6.2-astra/sol,
+  gpt-6.1-sol/terra, gpt-6-astra/sol/luna, gpt-5.6-sol/terra/luna,
   gpt-5.4, gpt-5.4-mini, gpt-5.2 and gpt-5.3-codex, 2.5× on gpt-5.5; Flex and Batch are 0.5×.
   Gemini's Priority tier is 1.8× and Batch/Flex 0.5× provider-wide. A model-specific rule
   beats a provider-wide one; a dated rule needs the record's timestamp, so an undated record
