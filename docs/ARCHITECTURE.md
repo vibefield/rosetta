@@ -2629,12 +2629,13 @@ its request count, when the agent reports one: Grok's `modelCalls`, Copilot's in
    otherwise the root whose folder holds the file. When the maker is another session the line
    carries no usage, no iteration sample and no unrecorded output, whichever file lands first and
    after any restart. Its rows say so (`response_derivation = 'copied'`), because its time is not
-   the fork's either: a fork's file opens with its origin's turns, so what stands up to a
-   session's last copied reply is no working time of it. (17 forks of 30 days, 2026-12-22: 463
-   hours with the copied turns, 140 without. Copied prompts and system lines often name no maker;
-   the mark on replies alone is 22 seconds off.) A resumed Grok subagent's file opens with the earlier one's turns, restamped
-   and under its own session id; only their event id, `<session id>-<n>`, still names the maker.
-   What is left for the store is one response twice inside a session tree, which
+   the fork's either: a fork's file opens with its origin's turns, so a session's own work begins
+   after its last copied reply, with the first prompt or reply of its own. (17 forks of 30 days,
+   2026-12-22: 3.3 times the time that each line says with the copied turns, 0.2% over it by this rule.
+   The rest is copied turns that ended without a reply: nothing marks those.) A resumed Grok
+   subagent's file opens with the earlier one's turns, restamped and under its own session id; only
+   their event id, `<session id>-<n>`, still names the maker. What is left for the store is one
+   response twice inside a session tree, which
    no line says (older Claude Code subagent transcripts replay their parent's history): the
    adapter stamps every usage op of a
    response with the response's native identity (Claude Code: `message.id:requestId`) and

@@ -459,7 +459,8 @@ fn began_elsewhere(stat: &FileStat, head: &[u8]) -> Option<bool> {
     if maker.is_some_and(|maker| subagent_root(&stat.relative_path) != Some(maker)) {
         return Some(true);
     }
-    let prompt = first["type"] == "user" && first["toolUseResult"].is_null();
+    let answers_a_tool = first["message"]["content"][0]["type"] == "tool_result";
+    let prompt = first["type"] == "user" && !answers_a_tool;
     let writer = first["version"].as_str().and_then(parse_version);
     Some(
         prompt
@@ -718,7 +719,7 @@ mod tests {
             // Before 2.1.69 a subagent's own first prompt followed one too.
             r#"{"type":"user","sessionId":"fork","version":"2.1.59","parentUuid":"u1"}"#,
             // A workflow's agent, gone on with by its own session mid-turn.
-            r#"{"type":"user","sessionId":"fork","version":"2.1.348","parentUuid":"u1","toolUseResult":{}}"#,
+            r#"{"type":"user","sessionId":"fork","version":"2.1.348","parentUuid":"u1","message":{"content":[{"type":"tool_result"}]}}"#,
             "not a record",
         ] {
             assert_eq!(own_part(&format!("{first}\n")), Some(false), "{first}");
