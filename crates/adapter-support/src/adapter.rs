@@ -478,6 +478,12 @@ pub trait AgentAdapter: Send + Sync {
         None
     }
 
+    /// Where this agent's records say what a session's context window holds.
+    /// `None` (the default): they do not.
+    fn context_source(&self) -> Option<&'static crate::context::ContextSource> {
+        None
+    }
+
     /// Whether, and how, this agent can find the sessions that worked under a
     /// folder without opening other sessions. [`ProjectTakeIn::None`] (the
     /// default): it cannot, so a take-in by project picks nothing by name or

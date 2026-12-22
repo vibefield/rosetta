@@ -54,11 +54,12 @@ pub const MAX_CREDENTIAL_BYTES: usize = 4096;
 /// Deliberately absent: the lists, search, `/ws/meta`, status and the writes.
 /// The recorded-file route is not here either: it is [`GRANT_FILE_ROUTE`],
 /// which needs a second scope.
-pub const GRANT_SESSION_ROUTES: [&str; 14] = [
+pub const GRANT_SESSION_ROUTES: [&str; 15] = [
     "/ws/sessions/{id}",
     "/ws/collaboration/{id}",
     "/api/sessions/{id}",
     "/api/sessions/{id}/collaboration",
+    "/api/sessions/{id}/context",
     "/api/sessions/{id}/timeline",
     "/api/sessions/{id}/turns",
     "/api/sessions/{id}/turns/outline",

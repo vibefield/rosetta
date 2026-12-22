@@ -5844,3 +5844,47 @@ The clients. TypeScript: `sessionSources(sessionIds, { fresh })` and `MAX_SESSIO
 (`clients/ts/client.ts`); no id asks nothing, and more than a call takes is refused before any
 request. A daemon before 0.1.16 answers the route with a bare 404, which a host reads as "cannot
 say" for every session. The Swift client has no call for it.
+
+## What a context window holds (2026-12-22)
+
+A session's figures say how full its context window is. What fills it is in no projection: an agent
+that tells it at all tells it in its own record, each in its own way, and only the newest request
+matters. So the daemon reads that record when somebody asks, and stores nothing of it.
+
+`GET /api/sessions/{id}/context` (`crates/protocol/src/context.rs`, the types in
+`crates/core/src/context.rs`) answers `{ "status": "read", "reading" }` or
+`{ "status": "unavailable", "reason", "retryable" }`. A reading has the model's own count of its
+last request (`used_tokens`), the window, where the agent makes room by itself if it says, and five
+parts in one order: `system`, `mcp`, `skills`, `instructions`, `conversation`.
+
+- **It closes on the model's count.** Where every part has a figure, they add up to `used_tokens`.
+  An agent's own division is an estimate; its reader sizes it to the count.
+- **A figure nobody gives is left out**, never 0. A part with no tokens, no count and no entries
+  holds nothing.
+- **Names and numbers alone.** No text of a prompt, a reply, a tool's result or a file is in an
+  answer, an error or a log. The names were written by the agent and by programs it started, so
+  they are shown and nothing acts on them.
+- **A read grant for the session opens it**, as it opens the session's text (docs/AUTH.md §5.4).
+
+The adapter says where the record is and what it means (`AgentAdapter::context_source`,
+`crates/adapter-support/src/context.rs`), and opens nothing. A record is one of two kinds:
+
+- **A transcript**, whose adapter folds its lines and names the ones that fill the window anew (a
+  compaction): nothing before such a line is in the window. The daemon looks for the last one from
+  the file's end and begins there. It keeps the fold and where it had read to, in memory, for the 32
+  sessions asked last, so the next ask reads what is new. A file that was replaced, or is shorter
+  than what was read of it, begins again. A last line that is not whole waits for the next ask.
+- **A database** of the session's own, which is asked one statement each time, in place, by the
+  bounded read-only door every live SQLite read goes through. An agent that holds it locked for more
+  than about two seconds makes it `unreadable`, and the caller may ask again.
+
+The record is found by name: the agent's root is walked by its layout and each file is asked for its
+session, as for session sources above. Of several records of one session the newest is read.
+
+When there is no reading. `unsupported` (not retryable): the daemon reads no window from this
+agent's records, or this session's are from before they told its parts. `missing`: the root holds no
+record of the session. `uncounted`: the model has not counted a request yet. `unreadable`: the
+record is there and could not be read. A session the daemon does not hold is 404.
+
+Nothing is persisted: no schema, cursor or ledger frame changes, and the protocol stays 30. The
+TypeScript client has `sessionContext(sessionId)`; the Swift client has no call for it.

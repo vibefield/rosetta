@@ -115,6 +115,7 @@ mod publication;
 mod recovery;
 mod runtime_ledger;
 mod serve;
+mod session_context;
 mod session_sources;
 #[cfg(all(test, unix))]
 mod split_reload;

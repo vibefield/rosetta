@@ -468,6 +468,10 @@ impl engine::Transport for ServeTransport<'_> {
         .with_session_sources(Arc::new(crate::session_sources::RootRosters::new(
             registry(),
             self.flags.home.clone(),
+        )))
+        .with_session_context(Arc::new(crate::session_context::SessionContexts::new(
+            registry(),
+            self.flags.home.clone(),
         )));
         if let Some(boost) = &parts.boost {
             state = state.with_boost(boost.clone());

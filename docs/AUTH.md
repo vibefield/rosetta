@@ -221,6 +221,15 @@ them answers a grant with 401 `wrong-route` (§5.3 step 1 refuses a route it
 does not list before the grant is read) and the bearer with an empty 404, which
 is how a client tells an older daemon from a missing turn.
 
+*Correction (2026-12-22):* `GRANT_SESSION_ROUTES` is 15 templates.
+`/api/sessions/{id}/context` joins it, for its own session only, under
+`"read"`: what the session's context window holds, by part. The daemon answers
+it from the agent's own record of that session as it is now, and yet it needs
+no `"files"`: the answer is numbers, and names the conversation's own request
+was made of (tools, MCP servers, skills, the paths of instruction files), and
+no text of that record or of any file. A daemon without it answers a grant
+with 401 `wrong-route` and the bearer with an empty 404.
+
 It also opens `/api/assets/{name}`, the content-addressed transcript images.
 An asset URL is learned from a timeline, and its digest names bytes, not a
 session. The cost is that a grant holder who already knows an image's digest
