@@ -10,6 +10,7 @@
 //! }
 
 pub mod assets;
+pub mod context;
 pub mod fold;
 pub mod html_artifacts;
 pub mod ids;

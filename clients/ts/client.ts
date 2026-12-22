@@ -39,6 +39,7 @@ import type { RuntimesResponse } from "./generated/RuntimesResponse";
 import type { SearchRequest } from "./generated/SearchRequest";
 import type { SearchResponse } from "./generated/SearchResponse";
 import type { ServerFrame } from "./generated/ServerFrame";
+import type { SessionContextResponse } from "./generated/SessionContextResponse";
 import type { SessionResponse } from "./generated/SessionResponse";
 import type { SessionRow } from "./generated/SessionRow";
 import type { SessionSourcesResponse } from "./generated/SessionSourcesResponse";
@@ -461,6 +462,14 @@ export class RosettaClient {
 
   session(id: string, signal?: AbortSignal): Promise<SessionResponse> {
     return this.request(`/api/sessions/${encodeURIComponent(id)}`, withSignal(signal));
+  }
+
+  /** What the session's context window held at its model's last request, part
+   * by part, in names and numbers. The daemon reads it from the agent's own
+   * record when it is asked. `unavailable` says why in one word, and
+   * `retryable` whether a later call may be answered. */
+  sessionContext(sessionId: string, signal?: AbortSignal): Promise<SessionContextResponse> {
+    return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/context`, withSignal(signal));
   }
 
   /**
