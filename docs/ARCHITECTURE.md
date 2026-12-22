@@ -1825,8 +1825,10 @@ result suppresses its old metadata/title batches and placeholder creation across
 all sibling sources, including empty metadata snapshots. The same skim tells apart
 two sessions an older ledger has as one: a source that is a fork's own part of its
 origin's subagent is replayed as that part, with the origin's archived row and title
-under the fork, where the ledger holds the fork ("Each agent under a take-in"). The
-normalizer-versioned election cache retains both answers for parallel replay. Raw
+under the fork, where the ledger holds the fork ("Each agent under a take-in"). And an
+archived row that has a child under another root than its earliest transcript names, as
+an older pass left a subagent under a fork, goes under that root. The
+normalizer-versioned election cache retains these answers for parallel replay. Raw
 source definitions remain unchanged, while the new projection receives ownerless
 capture cursors that agree with the next metadata skim. Codex's internal guardian approval reviews use
 this policy; ordinary delegated work and code-review subagents remain visible.

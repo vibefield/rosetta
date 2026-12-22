@@ -1,16 +1,17 @@
 //! Reapply current adapter admission before any archived session metadata.
 //!
 //! Older ledgers may name sessions which today's normalizer deliberately
-//! omits, or one session for two that today are told apart. Their opening
-//! native record is still authoritative; the archived source alone cannot
-//! decide whether to recreate a canonical header, or whose the source is.
+//! omits, one session for two that today are told apart, or a child under
+//! another root. Their opening native record is still authoritative; the
+//! archived source alone cannot decide whether to recreate a canonical header,
+//! or whose the source is.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rosetta_adapter_support::{AgentAdapter, FileStat, StreamDriver};
 use rosetta_capture::SourceDef;
 use rosetta_core::rows::{SessionRow, SessionTitleRow};
-use rosetta_core::{IngestOp, ids};
+use rosetta_core::{IngestOp, Ms, ids};
 use serde::{Deserialize, Serialize};
 
 /// What today's adapter reads in a source's opening record.
@@ -18,6 +19,9 @@ use serde::{Deserialize, Serialize};
 pub(super) struct Opening {
     excluded: bool,
     own_part: Option<OwnPart>,
+    /// The root of a child's session, and when the transcript that names it
+    /// begins.
+    root: Option<(Ms, String)>,
 }
 
 impl Opening {
@@ -43,15 +47,23 @@ impl Opening {
             &[],
         );
         let native = &source.native_session_id;
-        let root = skim.root_session_id.as_deref().filter(|_| skim.own_part);
-        Self {
+        let mut opening = Self {
             excluded: skim.ledger_only && skim.session_id.as_ref() == Some(native),
-            own_part: root.map(|root| OwnPart {
-                session_id: crate::meta::own_part_id(runtime_id, root, native),
-                origin: ids::session_id(runtime_id, native),
-                root: ids::session_id(runtime_id, root),
-            }),
+            ..Self::default()
+        };
+        if let Some(named) = skim.root_session_id.as_deref() {
+            let root = ids::session_id(runtime_id, named);
+            if skim.own_part {
+                opening.own_part = Some(OwnPart {
+                    session_id: crate::meta::own_part_id(runtime_id, named, native),
+                    origin: ids::session_id(runtime_id, native),
+                    root,
+                });
+            } else {
+                opening.root = Some((skim.started_at.unwrap_or(Ms::MAX), root));
+            }
         }
+        opening
     }
 }
 
@@ -97,7 +109,7 @@ impl AdmissionScan {
     /// that reuses a rejected generation's number speaks for it.
     pub(super) fn note(&mut self, source: &SourceDef, generation: u64, opening: Opening) {
         let key = (source.relative_path.clone(), generation);
-        if opening.excluded || opening.own_part.is_some() {
+        if opening.excluded || opening.own_part.is_some() || opening.root.is_some() {
             self.openings.insert(key, opening);
         } else {
             self.openings.remove(&key);
@@ -109,9 +121,14 @@ impl AdmissionScan {
         surviving: &BTreeMap<String, (u64, SourceDef)>,
     ) -> ReplayAdmission {
         let mut admission = ReplayAdmission::default();
+        let mut earliest: HashMap<&str, Ms> = HashMap::new();
         for (path, (generation, source)) in surviving {
             let opening = self.openings.remove(&(path.clone(), *generation));
-            let Opening { excluded, own_part } = opening.unwrap_or_default();
+            let Opening {
+                excluded,
+                own_part,
+                root,
+            } = opening.unwrap_or_default();
             if source.ledger_only || excluded {
                 admission
                     .excluded_sessions
@@ -125,6 +142,14 @@ impl AdmissionScan {
             {
                 admission.own_parts.insert(path.clone(), part);
             }
+            if let Some((begins, root)) = root
+                && earliest
+                    .get(source.session_id.as_str())
+                    .is_none_or(|earliest| begins < *earliest)
+            {
+                earliest.insert(&source.session_id, begins);
+                admission.roots.insert(source.session_id.clone(), root);
+            }
         }
         admission
     }
@@ -135,6 +160,9 @@ pub(super) struct ReplayAdmission {
     excluded_sessions: HashSet<String>,
     /// By the path of its transcript.
     own_parts: BTreeMap<String, OwnPart>,
+    /// The root each child's earliest transcript names. An older ledger can
+    /// have the child under a fork, whose folder holds a copy of its sidecar.
+    roots: HashMap<String, String>,
 }
 
 impl ReplayAdmission {
@@ -153,6 +181,23 @@ impl ReplayAdmission {
             }
         }
         known.extend(named.iter().cloned());
+        for op in ops.iter_mut() {
+            if let IngestOp::SessionMeta(row) = op
+                && let Some(root) = self.roots.get(&row.id)
+                && *root != row.root_session_id
+                && known.contains(root)
+            {
+                // Another subagent stays the parent.
+                if row
+                    .parent_session_id
+                    .as_ref()
+                    .is_none_or(|parent| *parent == row.root_session_id)
+                {
+                    row.parent_session_id = Some(root.clone());
+                }
+                row.root_session_id.clone_from(root);
+            }
+        }
         for part in self.own_parts.values() {
             // Once, when its fork has a row: what the origin's says later is
             // the origin's.

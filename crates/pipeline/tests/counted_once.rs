@@ -439,9 +439,10 @@ fn a_forks_part_filed_under_the_origin_moves_to_the_fork_and_stays_there() {
     assert_each_side_has_its_part(&rebuilt);
 }
 
-/// The archive an earlier version left of the files under `root`: one session,
-/// the origin's, for both sides' parts of the subagent. It was running when the
-/// subagent came, so that has a batch after its parents'.
+/// The archive an earlier version left of the files under `root`: one session
+/// for both sides' parts of the subagent, filed under the fork, whose folder it
+/// read first. It was running when the subagent came, so that has a batch after
+/// its parents'.
 fn archived_before(root: &TempDir) -> TempDir {
     let (now, before) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let mut ledger = Ledger::open(now.path()).unwrap();
@@ -463,6 +464,14 @@ fn archived_before(root: &TempDir) -> TempDir {
                     op.named_session()
                         .is_none_or(|id| known.iter().any(|known| known == id))
                 });
+                for op in &mut ops {
+                    if let IngestOp::SessionMeta(row) = op
+                        && row.id == known[2]
+                    {
+                        row.parent_session_id = Some(known[1].clone());
+                        row.root_session_id.clone_from(&known[1]);
+                    }
+                }
                 let (later, first): (Vec<_>, Vec<_>) = ops
                     .into_iter()
                     .partition(|op| op.named_session() == Some(known[2].as_str()));
@@ -502,22 +511,39 @@ fn archived_before(root: &TempDir) -> TempDir {
     before
 }
 
-#[test]
-fn a_rebuild_tells_the_two_parts_apart_in_an_archive_that_has_them_as_one() {
-    let root = a_fork_with_its_origins_sidecar();
-    both_go_on(&root);
-    let archive = archived_before(&root);
+/// What a rebuild makes of that archive. The files may be gone by then, so the
+/// archive alone has to say it.
+fn rebuilt_from(root: &TempDir, archive: &TempDir) -> Store {
     let mut rebuilt = Store::open_in_memory_for_rebuild().unwrap();
     rebuild_runtime(
         &ClaudeCodeAdapter,
-        &runtime(&ClaudeCodeAdapter, &root),
+        &runtime(&ClaudeCodeAdapter, root),
         archive.path(),
         &mut rebuilt,
         &Instrument::new(),
     )
     .unwrap();
     rebuilt.finish_bulk_load().unwrap();
-    // The files may be gone by now, so the archive alone has to say it.
+    rebuilt
+}
+
+#[test]
+fn a_rebuild_puts_a_subagent_back_under_the_session_that_made_it() {
+    let root = a_fork_with_its_origins_sidecar();
+    let rebuilt = rebuilt_from(&root, &archived_before(&root));
+    // Under the fork, it would be out of sight of its origin's counter.
+    assert_eq!(
+        trees(&rebuilt),
+        [("fork".into(), 20), ("origin".into(), 460)]
+    );
+}
+
+#[test]
+fn a_rebuild_tells_the_two_parts_apart_in_an_archive_that_has_them_as_one() {
+    let root = a_fork_with_its_origins_sidecar();
+    both_go_on(&root);
+    let archive = archived_before(&root);
+    let mut rebuilt = rebuilt_from(&root, &archive);
     assert_each_side_has_its_part(&rebuilt);
     // And where they still stand, the next pass over them takes nothing back.
     let mut ledger = Ledger::open(archive.path()).unwrap();
