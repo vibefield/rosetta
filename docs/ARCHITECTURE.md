@@ -2724,7 +2724,7 @@ The ordinary `usage_bucket` rows have `source = recorded` and price each request
 For each reading, in order, the store takes what the counter says, less what the session's
 subtree recorded in the counter's span up to that moment, less what the same counter's earlier
 readings already added. Only the positive rest is written, as `source = reported` rows on the
-reporting session in the hour of the reading. So nothing recorded is ever replaced, and work
+reporting session at the moment of the reading. So nothing recorded is ever replaced, and work
 after a reading, or in another run, takes nothing back. Nested sessions' readings reconcile from
 descendants toward ancestors. A model is one model under each of its names: catalog aliases,
 and a name with its context window behind it (`claude-opus-5-5[1m]`). Cost, input, inclusive

@@ -881,7 +881,7 @@ fn a_saved_total_stands_at_its_reading_and_in_its_model() {
     let got = ask(
         &store(ops),
         &SpendAsk {
-            step: Some(HOUR),
+            step: Some(300_000),
             ..all()
         },
     );
@@ -895,7 +895,7 @@ fn a_saved_total_stands_at_its_reading_and_in_its_model() {
         steps,
         [
             (AT, 1_000, Some(1_000)),
-            (AT + 5 * HOUR, 2_000, Some(3_000))
+            (AT + 5 * HOUR + 1_200_000, 2_000, Some(3_000))
         ]
     );
     assert_eq!(got.models.len(), 1);

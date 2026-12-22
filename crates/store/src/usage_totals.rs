@@ -92,7 +92,7 @@ pub(crate) fn reconcile_touched(
     Ok(moved)
 }
 
-/// A row of what readings added: its session, hour, model and values.
+/// A row of what readings added: its session, moment, model and values.
 type Added = (String, Ms, String, [Option<i64>; 9]);
 
 const ADDED: &str = "session_id, hour_ts, model, in_tokens, out_tokens, cache_r_tokens,
@@ -292,11 +292,7 @@ fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<bool, Store
         }
         for spent in &more {
             added
-                .entry((
-                    spent.session.clone(),
-                    hour_bucket(spent.at),
-                    spent.model.clone(),
-                ))
+                .entry((spent.session.clone(), spent.at, spent.model.clone()))
                 .or_default()
                 .add(&spent.usage);
         }
@@ -304,7 +300,7 @@ fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<bool, Store
     }
     let now: BTreeSet<Added> = added
         .into_iter()
-        .map(|((session, hour, model), usage)| {
+        .map(|((session, at, model), usage)| {
             let [input, output, cache_read, cache_write, thinking, searches] = usage.counts;
             let values = [
                 Some(input),
@@ -317,14 +313,14 @@ fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<bool, Store
                 usage.billed,
                 Some(usage.unpriced),
             ];
-            (session, hour, model, values)
+            (session, at, model, values)
         })
         .collect();
     let mut insert = conn.prepare_cached(&format!(
         "INSERT INTO usage_bucket ({ADDED}, source)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'reported')"
     ))?;
-    for (session, hour, model, values) in &now {
+    for (session, at, model, values) in &now {
         let [
             input,
             output,
@@ -338,7 +334,7 @@ fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<bool, Store
         ] = values;
         insert.execute(params![
             session,
-            hour,
+            at,
             model,
             input,
             output,
