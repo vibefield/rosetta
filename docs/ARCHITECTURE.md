@@ -5360,12 +5360,13 @@ its exact bytes. The verifier checks present writer lock databases without
 creating any. It verifies canonical readiness, SQLite integrity and foreign
 keys, member hashes, ledger frames and evidence for committed cursor
 generations. An optional enrollment names active stores. Other retained
-stores are checked too. Missing projections, pending recovery, split or
-deletion, a nonempty SQLite WAL or rollback journal, a missing segment, rows
-of a runtime the ledger holds nothing of, unsupported entries and an observed
-change during verification all block handoff. Recover on the original
-compatible owner before retrying. A segment that a kill cut short does not
-block it: the cursor evidence shows whether anything committed was lost.
+stores are checked too. A ledger without its projection, pending recovery,
+split or deletion, a nonempty SQLite WAL or rollback journal, a missing
+segment, rows of a runtime the ledger holds nothing of, unsupported entries
+and an observed change during verification all block handoff. Recover on the
+original compatible owner before retrying. A segment that a kill cut short
+does not block it: the cursor evidence shows whether anything committed was
+lost.
 
 A projection on another schema is no evidence, because it is rebuilt from its
 ledger after the move: a named store by the daemon's next start, the one index
@@ -5374,6 +5375,14 @@ verified alone: every segment is there, and the ledger holds something of each
 runtime the projection has rows of. Its pending journal blocks nothing, and
 its report has no row counts. The archived index of a split is never rebuilt,
 and is checked the same way.
+
+A first index that has not ended has no projection yet. Its staged ledger is
+verified in the same way, and its control is rebound, so the daemon goes on
+with it at the new place. An index that is in place has ended, also where a
+kill came before its control said so. Before a daemon has any agent to read
+there is only that control: such a History passes with no store. The control
+stays beside the stores a later record names, because a split takes nothing
+from it.
 
 A fresh family can be empty. A verifier cannot prove a never-observed store
 once existed. Compare against the host's protected catalog and any previous

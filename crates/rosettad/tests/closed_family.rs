@@ -59,6 +59,13 @@ fn moved(home: &Home) -> PathBuf {
     db
 }
 
+/// What a first index keeps in its ledger until its projection is in place.
+fn leave_manifest(ledger: &Path, claude: &Path) {
+    let manifest = json!({"format": 1, "projection": "rosetta.db", "ledger": "rosetta.ledger",
+        "enabled_agents": ["claude-code"], "runtime_roots": {"claude-code": claude}});
+    fs::write(ledger.join(".cold-generation.json"), manifest.to_string()).unwrap();
+}
+
 /// Another version of the daemon wrote the projection at `db`.
 fn on_another_schema(db: &Path) {
     let conn = rusqlite::Connection::open(db).unwrap();
@@ -387,6 +394,95 @@ fn a_ledger_cut_short_after_all_that_was_committed_moves() {
     home.db = moved(&home);
     succeeded(&home.serve_once(&[]));
     assert_eq!(projection_messages(&home.db), whole);
+}
+
+/// A first index cut short has no projection. The daemon goes on with its
+/// staged ledger at the new place, though the agent's own file is gone.
+#[test]
+fn a_first_index_cut_short_moves_with_its_staged_ledger() {
+    let mut home = Home::new();
+    home.write_record_text(r#"{"format":1,"enabled_kinds":["claude-code"]}"#);
+    succeeded(&home.serve_once(&[]));
+    let whole = projection_messages(&home.db);
+    let claude = home.home.join(".claude");
+    let staged = home.db.with_extension("ledger.staged");
+    fs::rename(home.db.with_extension("ledger"), &staged).unwrap();
+    fs::remove_file(&home.db).unwrap();
+    leave_manifest(&staged, &claude);
+    let control = home.db.with_extension("db.ingestion.json");
+    let mut running: Value = serde_json::from_slice(&fs::read(&control).unwrap()).unwrap();
+    running["state"] = json!("running");
+    running["phase"] = json!("capturing");
+    fs::write(control, running.to_string()).unwrap();
+    let file = transcript(&claude, BASIC_SESSION);
+    fs::rename(file, home.path().join("deleted by its agent")).unwrap();
+
+    let ledger = only_runtime(&staged);
+    let third = ledger.join("00000002.rledger");
+    fs::create_dir(&third).unwrap();
+    refused(run(&home.db, None, None), "cannot decode a History ledger");
+    fs::remove_dir(&third).unwrap();
+    fs::copy(ledger.join("00000000.rledger"), &third).unwrap();
+    refused(run(&home.db, None, None), "discontinuous History ledger");
+    fs::remove_file(third).unwrap();
+
+    home.db = moved(&home);
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(projection_messages(&home.db), whole);
+}
+
+/// A kill can come between a first index put in place and the word of it.
+#[test]
+fn an_index_put_in_place_moves_before_its_control_says_that_it_ended() {
+    let mut home = Home::new();
+    home.write_record_text(r#"{"format":1,"enabled_kinds":["claude-code"]}"#);
+    succeeded(&home.serve_once(&[]));
+    let whole = projection_messages(&home.db);
+    leave_manifest(
+        &home.db.with_extension("ledger"),
+        &home.home.join(".claude"),
+    );
+    let control = home.db.with_extension("db.ingestion.json");
+    let says = |phase: &str| {
+        let mut record: Value = serde_json::from_slice(&fs::read(&control).unwrap()).unwrap();
+        record["state"] = json!("running");
+        record["phase"] = json!(phase);
+        fs::write(&control, record.to_string()).unwrap();
+    };
+    says("capturing");
+    refused(run(&home.db, None, None), "cold control does not match");
+    says("publishing");
+
+    home.db = moved(&home);
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(projection_messages(&home.db), whole);
+    let control = fs::read(home.db.with_extension("db.ingestion.json")).unwrap();
+    let control: Value = serde_json::from_slice(&control).unwrap();
+    assert_eq!(control["state"], "succeeded");
+}
+
+/// With no agent to read, a daemon makes no index and its control says
+/// "running" for good, also beside the stores a later record names.
+#[test]
+fn a_history_no_agent_was_brought_into_moves_as_an_empty_one() {
+    let mut home = Home::new();
+    home.write_record_text(r#"{"format":1,"enabled_kinds":[]}"#);
+    let wait_for_an_agent = |home: &Home| {
+        let daemon = home.spawn(&[]);
+        daemon.wait_for("/api/status", "a first index that waits", |status| {
+            status["daemon"]["ingest"]["run"]["state"] == "running"
+        });
+    };
+    wait_for_an_agent(&home);
+    assert_eq!(check(&home.db, Some(&home.record))["stores"], json!([]));
+
+    home.db = moved(&home);
+    wait_for_an_agent(&home);
+    home.write_record(json!([{"name": "later", "sources": [{"kind": "claude-code"}]}]));
+    succeeded(&home.serve_once(&[]));
+    let report = check(&home.db, Some(&home.record));
+    assert_eq!(report["stores"].as_array().unwrap().len(), 1);
+    assert_eq!(report["stores"][0]["sessions"], 1);
 }
 
 #[test]

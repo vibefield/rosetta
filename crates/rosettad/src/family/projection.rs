@@ -4,7 +4,7 @@
 //! ledger after the move, so the ledger and the files are proven alone.
 use rosetta_capture::LedgerEntry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use super::Result;
 use super::tree::Tree;
+use crate::cold_stage::{ServeColdStage, staged_path};
 use crate::stores::paths::StorePaths;
 use crate::stores::rebuild::on_another_schema;
 use crate::{ledger_runtimes, sidecar};
@@ -214,7 +215,7 @@ pub(super) struct StoreReport {
     pub(super) name: String,
     pub(super) enrolled: Option<bool>,
     pub(super) archives: u64,
-    schema: i64,
+    schema: Option<i64>,
     /// Of a projection on this build's schema alone.
     #[serde(flatten)]
     rows: Option<Rows>,
@@ -223,42 +224,62 @@ pub(super) struct StoreReport {
     ledger_entries: u64,
 }
 
+/// The ledger the daemon goes on from when a first index has not ended, or
+/// nothing where it has captured nothing yet.
+fn first_index(paths: &StorePaths, tree: &Tree) -> Result<Option<PathBuf>> {
+    match ServeColdStage::inspect(&paths.ledger, &paths.db) {
+        Ok(Some(stage)) => Ok(Some(stage.path)),
+        Ok(None) if !tree.present(&paths.ledger) => Ok(None),
+        _ => Err("missing History projection".into()),
+    }
+}
+
+/// Prove one store. Nothing is reported of one that has captured nothing.
 pub(super) fn check(
     paths: &StorePaths,
     tree: &Tree,
     record: Option<&crate::stores::Record>,
     name: &str,
-) -> Result<StoreReport> {
+) -> Result<Option<StoreReport>> {
     let db = &paths.db;
-    if !tree.present(db) || !db.is_file() {
-        return Err("missing History projection".into());
-    }
+    let indexed = tree.present(db);
     if tree.present(&sidecar(db, ".restart.json"))
-        || tree.present(&crate::cold_stage::staged_path(&paths.ledger)?)
+        || (indexed && tree.present(&staged_path(&paths.ledger)?))
     {
         return Err("finish pending History recovery before taking a checkpoint".into());
     }
-    let conn = immutable(db)?;
-    let schema: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let rows = (!on_another_schema(schema))
-        .then(|| prove(&conn, db, tree))
+    let ledger = if indexed {
+        paths.ledger.clone()
+    } else {
+        match first_index(paths, tree)? {
+            Some(staged) => staged,
+            None => return Ok(None),
+        }
+    };
+    let conn = indexed.then(|| immutable(db)).transpose()?;
+    let schema = conn
+        .as_ref()
+        .map(|conn| conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)))
         .transpose()?;
+    let proven = conn
+        .as_ref()
+        .filter(|_| !schema.is_some_and(on_another_schema));
+    let rows = proven.map(|conn| prove(conn, db, tree)).transpose()?;
 
     let mut runtime_ids = BTreeSet::new();
     let mut segments = 0;
     let mut ledger_entries = 0;
-    if tree.present(&paths.ledger) {
+    if tree.present(&ledger) {
         let runtimes = ledger_runtimes(
-            &paths.ledger,
+            &ledger,
             &crate::registry(),
             record.and_then(|r| r.format1.as_ref()),
         )
         .map_err(|_| "invalid History ledger runtime stamp")?;
         for runtime in runtimes {
-            let mut required = if rows.is_some() {
-                committed(&conn, &runtime.runtime.id)?
-            } else {
-                BTreeMap::new()
+            let mut required = match proven {
+                Some(conn) => committed(conn, &runtime.runtime.id)?,
+                None => BTreeMap::new(),
             };
             let evidence = rosetta_capture::ledger::verify_with(&runtime.dir, &mut |entry| {
                 observe(&mut required, entry);
@@ -288,12 +309,13 @@ pub(super) fn check(
         }
     }
     // Rows of a runtime the ledger holds nothing of are the only copy.
-    let backed = match runtimes_held(&conn) {
-        Ok(held) => held.is_subset(&runtime_ids),
+    let backed = match conn.as_ref().map(runtimes_held) {
+        None => true,
+        Some(Ok(held)) => held.is_subset(&runtime_ids),
         // It can be in pieces without its journal. The rebuild reads the
         // journal too, and asks the same of each runtime.
-        Err(_) if rows.is_none() => ledger_entries > 0,
-        Err(error) => return Err(error),
+        Some(Err(_)) if proven.is_none() => ledger_entries > 0,
+        Some(Err(error)) => return Err(error),
     };
     if !backed {
         return Err("no raw evidence for the rows of a History projection".into());
@@ -306,7 +328,7 @@ pub(super) fn check(
     } else {
         0
     };
-    Ok(StoreReport {
+    Ok(Some(StoreReport {
         name: name.to_owned(),
         enrolled: record.map(|r| r.store(name).is_some()),
         archives,
@@ -315,5 +337,5 @@ pub(super) fn check(
         runtimes: runtime_ids.len() as u64,
         segments,
         ledger_entries,
-    })
+    }))
 }
