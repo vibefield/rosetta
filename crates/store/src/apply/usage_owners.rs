@@ -1,15 +1,17 @@
 //! Cross-file usage ownership (ARCHITECTURE §4.1.3, counting rule 2).
 //!
-//! A model response copied into another transcript — a Claude Code subagent
-//! or compaction transcript replaying the parent's history, a fork carrying
-//! its origin's rows — keeps its timeline role but is not usage a second
-//! time. Adapters stamp every usage op of a response with the response's
-//! native identity; this process-local index keeps one owner per identity,
-//! the earliest-started session (then the lower session id), and tells the
-//! apply path to drop the other copies' usage. Like the RAM reconciliation
-//! buffer it is never persisted: a rebuild replays the raw ledger through
-//! it, and a daemon that opens a complete projection starts empty, so only
-//! copies it sees arrive after their owner are caught until the next rebuild.
+//! A model response copied into another transcript — an older Claude Code
+//! subagent or compaction transcript replaying the parent's history — keeps
+//! its timeline role but is not usage a second time. (A fork's copies name
+//! the session that made them on the line itself, so their adapter gives
+//! them no usage and they never get here.) Adapters stamp every usage op of
+//! a response with the response's native identity; this process-local index
+//! keeps one owner per identity, the earliest-started session (then the
+//! lower session id), and tells the apply path to drop the other copies'
+//! usage. Like the RAM reconciliation buffer it is never persisted: a
+//! rebuild replays the raw ledger through it, and a daemon that opens a
+//! complete projection starts empty, so only copies it sees arrive after
+//! their owner are caught until the next rebuild.
 //!
 //! The verdict is order-free. Each owner remembers every target its records
 //! wrote (a timeline row's usage columns, a `session_usage` sample), so when

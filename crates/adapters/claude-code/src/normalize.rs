@@ -42,7 +42,7 @@ use crate::spec;
 use crate::time::rfc3339_ms;
 use crate::usage::{
     ClaudeResponseUsage, ClaudeUsageTarget, SYNTHETIC_MODEL, USAGE_SUBSET_EXCEEDS_TOTAL, UsageRank,
-    iteration_samples, plan_response_usage, response_identity, snapshot,
+    is_copy, iteration_samples, plan_response_usage, response_identity, snapshot,
     streams_placeholder_output,
 };
 
@@ -1131,7 +1131,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
     // its owning row — never inside it — so every copy of the response
     // carries the same transient identity, and a real correction replaces
     // it on the same target ([`plan_response_usage`]). `<synthetic>` error
-    // records are no request.
+    // records are no request, and a copy is another session's ([`is_copy`]).
     let identity = response_identity(&line.message.id, line.request_id.as_deref());
     let mut plan = None;
     let mut iteration_ops = Vec::new();
@@ -1140,6 +1140,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
         .usage
         .as_ref()
         .filter(|_| line.message.model != SYNTHETIC_MODEL)
+        .filter(|_| !is_copy(line, emit.ctx.source_identity.as_deref()))
         .map(|usage| (usage, snapshot(usage)));
     if let Some((_, (_, true))) = recorded {
         emit.drift(

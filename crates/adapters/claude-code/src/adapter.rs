@@ -91,7 +91,9 @@ impl AgentAdapter for ClaudeCodeAdapter {
         // older `favicon` where it names no `icon`. Schema 31 already rebuilds
         // every projection from its ledger, so the bump re-streams nothing
         // more than that rebuild does.
-        41
+        // 42: a copy of another session's reply carries no usage; the line
+        // names the session that made it.
+        42
     }
 
     /// Every file a session writes names its tree's root and its own session

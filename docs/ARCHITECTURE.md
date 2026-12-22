@@ -2578,9 +2578,17 @@ its request count, when the agent reports one: Grok's `modelCalls`, Copilot's in
    there is no per-component reset (the pre-2026-09-22 Codex fold re-added a component's
    whole running total after any dip).
 2. *Replayed history is not usage.* A row that a child, forked or resumed file copies from
-   another session keeps its timeline role and drops its usage. Within one file the adapter
-   decides (Codex subagent rollouts before `subagent_history_start_ordinal`, Pi and Kimi
-   Code forks, OpenCode fork copies). Across files the adapter stamps every usage op of a
+   another session keeps its timeline role and drops its usage: a reply counts for the session
+   that made it, and a fork counts its own replies only. The adapter decides from the record
+   itself wherever the agent says enough there (Codex subagent rollouts before
+   `subagent_history_start_ordinal`, Pi and Kimi Code forks, OpenCode fork copies, and Claude Code
+   copies since 2026-12-22). A copied Claude reply names its maker: `requestSessionId`, else
+   `forkedFrom.sessionId`, and in a subagent's file the line's own `sessionId`, which is
+   otherwise the root whose folder holds the file. When the maker is another session the line
+   carries no usage, no iteration sample and no unrecorded output, whichever file lands first and
+   after any restart. What is left for the store is one response twice inside a session tree, which
+   no line says (older Claude Code subagent transcripts replay their parent's history): the
+   adapter stamps every usage op of a
    response with the response's native identity (Claude Code: `message.id:requestId`) and
    the store keeps one owner per identity — the earliest-started session, then the lower
    session id (`apply::UsageOwners`) — dropping later copies on arrival. The verdict is

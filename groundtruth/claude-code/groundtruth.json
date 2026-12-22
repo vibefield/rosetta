@@ -56,6 +56,14 @@
       "writer_version": "2.1.283"
     },
     {
+      "generator": "targeted structure-only census of every transcript of a live organic dataset, 2026-12-22",
+      "agent_version": "observed-copied-replies-2026-12-22",
+      "evidence": "observed",
+      "path": "sources/observed-copied-replies-2026-12-22.json",
+      "sha256": "2cd737a834fdee815be1cc7ed981c5c11718650a8b4cc445c0f5453ce2eecbad",
+      "captured_at": "copied-replies-2026-12-22"
+    },
+    {
       "generator": "tools.groundtruth census 2",
       "agent_version": "observed-subagent-metadata-2026-09-01",
       "evidence": "observed",
@@ -17715,6 +17723,44 @@
               "evidence": "observed"
             }
           }
+        },
+        {
+          "id": "copied-replies",
+          "path": "assistant",
+          "notes": "A fork's transcript opens with its origin's lines, written again under the fork's own sessionId. Every copied assistant line names the session that made the reply in requestSessionId (2.1.330 writes it alone; 2.1.332 to 2.1.354 also write forkedFrom), and no other line has the field: it never names the file's own session. forkedFrom names the record the line was copied from, so in a fork of a fork it names the middle session, not the maker. Copied user, system and attachment lines carry forkedFrom only. A fork may copy more of its origin's lines after its own first reply.",
+          "record_types": {
+            "forkedFrom": {
+              "observed": 16926,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "messageUuid": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true,
+                    "observed": 16926
+                  },
+                  "sessionId": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true,
+                    "observed": 16926
+                  }
+                }
+              },
+              "evidence": "observed"
+            },
+            "requestSessionId": {
+              "observed": 17709,
+              "shape": {
+                "kind": "string"
+              },
+              "evidence": "observed"
+            }
+          },
+          "discriminator": "how a copied line names its maker"
         }
       ]
     },
@@ -31913,6 +31959,21 @@
               "evidence": "observed"
             }
           }
+        },
+        {
+          "id": "copied-replies",
+          "path": "assistant",
+          "notes": "A fork's folder may hold copies of its origin's subagent files. Their lines are unchanged: sessionId names the origin, not the session whose folder holds the file. A subagent's own lines carry the id of the root session whose folder holds the file.",
+          "record_types": {
+            "sessionId": {
+              "observed": 16913,
+              "shape": {
+                "kind": "string"
+              },
+              "evidence": "observed"
+            }
+          },
+          "discriminator": "how a copied line names its maker"
         }
       ]
     },

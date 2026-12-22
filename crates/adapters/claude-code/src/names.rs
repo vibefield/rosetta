@@ -47,6 +47,13 @@ pub(crate) fn named_path(relative_path: &str) -> Option<NamedPath> {
     }
 }
 
+/// The root session whose folder holds the subagent's file at `path`.
+pub(crate) fn subagent_root(path: &str) -> Option<&str> {
+    let mut parts = path.split('/').skip(2);
+    let root = parts.next()?;
+    (parts.next() == Some("subagents")).then_some(root)
+}
+
 /// A file of a root session's own: its tree and its content are that session.
 fn own(session: &str) -> Option<NamedPath> {
     (!session.is_empty()).then(|| NamedPath {
