@@ -386,7 +386,7 @@ impl Window {
             .or_else(|| self.whole(file.trim_end_matches(')')));
         let (source, scope) = match plugin {
             Some(plugin) => (plugin, Some(ContextScope::Plugin)),
-            None => scope_of(path.as_deref().unwrap_or_default()),
+            None => scope_of(path.as_deref().unwrap_or_default(), &self.home),
         };
         let entry = (ContextEntryKind::Skills, source.to_owned(), scope);
         let skill = ContextItem {
@@ -657,8 +657,9 @@ fn root(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Whose a skill is that no plugin brought, from where it lies, and the word
-/// for it. A project keeps its own in the folders a person's home has.
-fn scope_of(path: &str) -> (&'static str, Option<ContextScope>) {
+/// for it. A project keeps its own in the folders a person's home has, and
+/// `home`, the agent's data folder, may be anywhere.
+fn scope_of(path: &str, home: &Path) -> (&'static str, Option<ContextScope>) {
     let path = path.replace('\\', "/");
     let mut own = ["/.agents/skills/", "/.codex/skills/"].iter();
     let folder = own.find_map(|own| Some(path.split_once(own)?.0));
@@ -666,6 +667,8 @@ fn scope_of(path: &str) -> (&'static str, Option<ContextScope>) {
         ("agent", Some(ContextScope::Agent))
     } else if path.starts_with("/etc/") {
         ("managed", Some(ContextScope::Managed))
+    } else if Path::new(&path).starts_with(home.join("skills")) {
+        ("user", Some(ContextScope::User))
     } else if let Some(folder) = folder {
         let names: Vec<_> = folder.split('/').collect();
         match names[..] {

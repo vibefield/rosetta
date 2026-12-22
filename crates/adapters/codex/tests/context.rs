@@ -695,6 +695,38 @@ These mappings replace earlier mappings for the same aliases.
 }
 
 #[test]
+fn a_skill_in_the_agents_own_folder_is_the_persons_wherever_that_folder_is() {
+    for home in ["/srv/profiles/work", "/srv/app/.codex"] {
+        let list = format!(
+            "### Skill roots
+- `r0` = `{home}/skills`
+### Available skills
+- tidy [r0]: Tidies up
+- making-skills: Makes a skill (file: r0/.system/making-skills/SKILL.md)
+- theirs: Kept there (file: /srv/other/.codex/skills/theirs/SKILL.md)
+"
+        );
+        let mut thread = Thread {
+            fold: (source().fold)(Path::new(home)),
+            ..Thread::new()
+        };
+        thread
+            .add(&item("additional_tools", json!({ "tools": [] })))
+            .add(&said("developer", &[("skills.catalog", &list)]))
+            .count(3_000, 0, 0);
+        assert_eq!(
+            outline(&thread.read(), ContextPartId::Skills),
+            [
+                "User user: tidy (Tidies up)",
+                "Agent agent: making-skills (Makes a skill)",
+                "Project project: theirs (Kept there)",
+            ],
+            "{home}"
+        );
+    }
+}
+
+#[test]
 fn a_window_that_cannot_be_told_is_refused() {
     let mut thread = Thread::new();
     assert_eq!(thread.fold.answer(), Err(ContextUnavailable::Uncounted));
