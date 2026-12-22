@@ -18,6 +18,7 @@ use rosetta_adapter_support::AgentAdapter;
 use rosetta_capture::Ledger;
 use rosetta_core::ids;
 use rosetta_core::rows::RuntimeRow;
+use rosetta_pipeline::RebuildReport;
 use serde::{Deserialize, Serialize};
 
 use crate::enroll::Enrollment;
@@ -51,6 +52,19 @@ pub(crate) fn ledger_dir_name(kind: &str, data_root: &str) -> String {
         kind.to_string()
     } else {
         format!("{kind}~{}", ids::root_digest(data_root))
+    }
+}
+
+/// Say how many of a runtime's records a replay could not read. They are in
+/// its ledger for good and read the same at every replay, so none refuses
+/// one: a projection on another schema would never open again. Their sessions
+/// stay Streaming with every row that could be read, as after a first build.
+pub(crate) fn note_unread(name: &str, report: &RebuildReport) {
+    if report.hard_errors > 0 {
+        println!(
+            "{name}: tolerated ledger normalization errors (hard_errors={}); raw records retained and affected sessions stay Streaming",
+            report.hard_errors
+        );
     }
 }
 

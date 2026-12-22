@@ -2,8 +2,8 @@
 //!
 //! A store's projection on another schema is rebuilt from the raw ledger in
 //! its folder: every runtime ledger there replays into a private projection
-//! beside `store.db`, which replaces it atomically once every runtime replayed
-//! cleanly. The replay writes each source's cursor at this build's normalizer
+//! beside `store.db`, which replaces it atomically once every runtime
+//! replayed. The replay writes each source's cursor at this build's normalizer
 //! versions, and each source whose file still holds exactly what the ledger
 //! replayed is then given its file's native tail, so the warm start that
 //! follows reads none of it again and writes nothing to the ledger for it. A
@@ -37,7 +37,7 @@ use rosetta_store::Store;
 use rosetta_store::schema::SCHEMA_VERSION;
 
 use crate::enroll::Enrollment;
-use crate::runtime_ledger::ledger_runtimes;
+use crate::runtime_ledger::{ledger_runtimes, note_unread};
 use crate::stores::Record;
 use crate::stores::paths::StorePaths;
 use crate::stores::selection_impl::RecordSelection;
@@ -179,13 +179,10 @@ pub(crate) fn rebuild_locked(
             )
             .map_err(|error| format!("store {name:?}: {error}"))?;
         }
-        if report.hard_errors > 0 {
-            return Err(format!(
-                "store {name:?}: {}: {} hard errors during replay",
-                entry.adapter.kind(),
-                report.hard_errors
-            ));
-        }
+        note_unread(
+            &format!("store {name:?}: {}", entry.adapter.kind()),
+            &report,
+        );
         if report.torn_segments > 0 {
             return Err(format!(
                 "store {name:?}: {}: ledger changed or tore during replay",

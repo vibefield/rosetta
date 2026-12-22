@@ -58,7 +58,7 @@ use rosetta_server::RuntimeIdentity;
 use rosetta_store::Store;
 
 use crate::enroll::{Enrollment, RuntimeTarget, resolve_targets};
-use crate::runtime_ledger::{LedgerRuntime, ledger_runtimes, open_runtime_ledger};
+use crate::runtime_ledger::{LedgerRuntime, ledger_runtimes, note_unread, open_runtime_ledger};
 
 /// Normal stdout is a report (the ready line, milestones, census, profiles).
 /// An opt-in capacity channel sends separate, strictly framed control records.
@@ -2524,7 +2524,7 @@ fn install_rebuilt_projection(db: &std::path::Path, temp: &std::path::Path) -> R
 }
 
 /// Rebuild into a private sibling database and atomically install it only
-/// after every runtime replays cleanly. The live projection is never the work
+/// after every runtime replayed. The live projection is never the work
 /// surface, so validation or replay failure leaves it byte-for-byte usable.
 fn cmd_rebuild(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(args)?;
@@ -2734,13 +2734,7 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
                     &instrument,
                 )?;
             }
-            if report.hard_errors > 0 {
-                return Err(format!(
-                    "{}: {} hard errors during replay",
-                    adapter.kind(),
-                    report.hard_errors
-                ));
-            }
+            note_unread(adapter.kind(), &report);
             if report.torn_segments > 0 {
                 return Err(format!(
                     "{}: ledger changed or tore during replay",

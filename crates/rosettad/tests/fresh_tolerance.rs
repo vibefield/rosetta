@@ -211,6 +211,17 @@ fn claude_user(native: &str, uuid: &str, content: &str) -> String {
     .to_string()
 }
 
+/// Write a malformed record between a transcript's first two.
+fn malform(transcript: &Path) {
+    let text = std::fs::read(transcript).unwrap();
+    let first = text.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    assert!(first < text.len(), "the transcript has a second record");
+    let mut dirty = text[..first].to_vec();
+    dirty.extend_from_slice(b"{not json\n");
+    dirty.extend_from_slice(&text[first..]);
+    std::fs::write(transcript, dirty).unwrap();
+}
+
 /// A malformed record between a transcript's first two no longer fails a
 /// fresh start: every parseable record publishes — the same rows a start over
 /// the clean transcript publishes — its first generation seals unclean, and
@@ -226,13 +237,7 @@ fn a_malformed_record_mid_transcript_publishes_its_session_streaming() {
     let home = temp.path().join("dirty");
     let claude = claude_home(&home);
     let transcript = find_jsonl(&claude.join("projects"));
-    let text = std::fs::read(&transcript).unwrap();
-    let first = text.iter().position(|byte| *byte == b'\n').unwrap() + 1;
-    assert!(first < text.len(), "the transcript has a second record");
-    let mut dirty = text[..first].to_vec();
-    dirty.extend_from_slice(b"{not json\n");
-    dirty.extend_from_slice(&text[first..]);
-    std::fs::write(&transcript, dirty).unwrap();
+    malform(&transcript);
     let db = temp.path().join("dirty/rosetta.db");
 
     let stdout = assert_success(&run_serve(&home, &db, "claude-code"));
@@ -322,12 +327,7 @@ fn a_resumed_start_publishes_past_a_malformed_record_in_its_staged_ledger() {
     let home = temp.path().join("home");
     let claude = claude_home(&home);
     let transcript = find_jsonl(&claude.join("projects"));
-    let text = std::fs::read(&transcript).unwrap();
-    let first = text.iter().position(|byte| *byte == b'\n').unwrap() + 1;
-    let mut dirty = text[..first].to_vec();
-    dirty.extend_from_slice(b"{not json\n");
-    dirty.extend_from_slice(&text[first..]);
-    std::fs::write(&transcript, dirty).unwrap();
+    malform(&transcript);
     let db = temp.path().join("archive/rosetta.db");
     assert_success(&run_serve(&home, &db, "claude-code"));
     let timelines = "SELECT timeline_id FROM message ORDER BY timeline_id";
@@ -339,7 +339,7 @@ fn a_resumed_start_publishes_past_a_malformed_record_in_its_staged_ledger() {
     assert!(resumed.contains("resuming cold generation"), "{resumed}");
     assert!(resumed.contains("milestone: canonical-ready"), "{resumed}");
     assert!(
-        resumed.contains("tolerated staged ledger normalization errors (hard_errors=1)"),
+        resumed.contains("tolerated ledger normalization errors (hard_errors=1)"),
         "{resumed}"
     );
     assert!(!staged.exists());
@@ -357,6 +357,39 @@ fn a_resumed_start_publishes_past_a_malformed_record_in_its_staged_ledger() {
             .iter()
             .any(|entry| matches!(entry, LedgerEntry::Raw { payload, .. } if payload.starts_with(b"{not json"))),
         "recovery retains the malformed raw record"
+    );
+}
+
+/// A version with another schema rebuilds the projection from the ledger
+/// before it serves. The malformed record is in there for good, so refusing
+/// it would keep the projection closed at every start: the rebuild publishes
+/// what the first build did.
+#[test]
+fn a_rebuild_publishes_past_a_malformed_record() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let transcript = find_jsonl(&claude_home(&home).join("projects"));
+    malform(&transcript);
+    let db = temp.path().join("archive/rosetta.db");
+    assert_success(&run_serve(&home, &db, "claude-code"));
+    let timelines = "SELECT timeline_id FROM message ORDER BY timeline_id";
+    let before = column(&db, timelines);
+    assert!(!before.is_empty());
+
+    let rebuilt = Command::new(env!("CARGO_BIN_EXE_rosettad"))
+        .args(["rebuild", "--db", db.to_str().unwrap()])
+        .args(["--home", home.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let said = assert_success(&rebuilt);
+    assert!(
+        said.contains("tolerated ledger normalization errors (hard_errors=1)"),
+        "{said}"
+    );
+    assert_eq!(column(&db, timelines), before);
+    assert_eq!(
+        stream_state(&db, &native_id(&transcript)).as_deref(),
+        Some("streaming")
     );
 }
 
@@ -391,7 +424,7 @@ fn unknown_workflow_journal_events_stay_indexed_through_resume() {
 
     let resumed = assert_success(&run_serve(&home, &db, "claude-code"));
     assert!(resumed.contains("milestone: canonical-ready"), "{resumed}");
-    assert!(!resumed.contains("tolerated staged ledger"), "{resumed}");
+    assert!(!resumed.contains("tolerated ledger"), "{resumed}");
     assert!(!staged.exists());
     assert_eq!(stream_state(&db, &native).as_deref(), Some("indexed"));
     assert_eq!(

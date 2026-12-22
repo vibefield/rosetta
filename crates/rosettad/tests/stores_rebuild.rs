@@ -345,6 +345,41 @@ fn the_start_after_a_rebuild_reads_no_codex_rollout_again_where_it_is_kept() {
     }
 }
 
+/// A record the adapter cannot read is in the ledger for good. Codex writes
+/// one: a tool's output that names no call. Refusing it would keep the store
+/// closed at every start, so its rebuild goes past it, as its first build did.
+#[test]
+fn a_store_with_a_record_no_reader_understands_rebuilds() {
+    let home = Home::new();
+    let root = home.path().join("roots/codex");
+    copy_tree(&codex_fixture(), &root);
+    let file = rollout(&root).unwrap();
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    let unread = json!({
+        "timestamp": "2026-12-12T18:07:34.000Z",
+        "type": "response_item",
+        "payload": { "type": "function_call_output", "id": "fco_1", "name": "wait", "output": "done" },
+    });
+    text.push_str(&format!("{unread}\n"));
+    std::fs::write(&file, text).unwrap();
+    home.write_record(json!([
+        { "name": "beta", "sources": [{ "kind": "codex", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let db = home.store("beta").join("store.db");
+    let held = projection_native_sessions(&db);
+    assert_eq!(held.len(), 1);
+
+    let current = schema_version(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", current - 1)
+        .unwrap();
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(schema_version(&db), current);
+    assert_eq!(projection_native_sessions(&db), held);
+}
+
 /// With the daemon down, `rosettad rebuild --store` rebuilds one store from
 /// its ledger. A session another store now takes and holds has moved: it is
 /// not read back into the store that gave it up. The other store is left as
