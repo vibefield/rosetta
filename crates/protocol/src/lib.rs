@@ -26,6 +26,8 @@ mod ingestion;
 pub use ingestion::*;
 mod sources;
 pub use sources::*;
+mod spend;
+pub use spend::*;
 mod stores;
 pub use stores::*;
 mod turns;
@@ -70,7 +72,9 @@ pub use rosetta_store::turns::{TurnGap, TurnSpan};
 /// `description` and `dropped_files`, the library revision as the list cursor's
 /// binding, `artifacts_changed` on `/ws/meta`, and `artifacts_revision` on
 /// `/api/status` (RO-32, RO-33, RO-34a, RO-35).
-pub const PROTOCOL_VERSION: u32 = 30;
+/// 31 (2026-12-22): `/api/spend`, what sessions used and cost in any window,
+/// and `usage_moved` on `/ws/meta` (ARCHITECTURE §4.1.3).
+pub const PROTOCOL_VERSION: u32 = 31;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]

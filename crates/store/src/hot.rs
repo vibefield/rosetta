@@ -99,6 +99,14 @@ pub enum Mutation {
         #[cfg_attr(feature = "ts", ts(type = "number"))]
         revision: u64,
     },
+    /// What a session used, or what it cost, changed (protocol 31): ask
+    /// `/api/spend` again for this root session, which its subagents' usage
+    /// moves too. Null: for every session, after stored usage was priced again
+    /// or a store was built. It carries no figure. Rides the meta topic, at
+    /// most twice a second for one root.
+    UsageMoved {
+        root_session_id: Option<String>,
+    },
 }
 
 impl Mutation {
@@ -114,7 +122,8 @@ impl Mutation {
             Self::Session(_)
             | Self::Project(_)
             | Self::Runtime(_)
-            | Self::ArtifactsChanged { .. } => None,
+            | Self::ArtifactsChanged { .. }
+            | Self::UsageMoved { .. } => None,
         }
     }
 
@@ -165,7 +174,8 @@ impl Mutation {
             | Self::SessionSwept { .. }
             | Self::TimelineMetaChanged { .. }
             | Self::Runtime(_)
-            | Self::ArtifactsChanged { .. } => 0,
+            | Self::ArtifactsChanged { .. }
+            | Self::UsageMoved { .. } => 0,
         };
         BASE + strings
     }

@@ -58,6 +58,7 @@ import type { ToolInteraction } from "./generated/ToolInteraction";
 import type { PricingResponse } from "./generated/PricingResponse";
 import type { UsageResponse } from "./generated/UsageResponse";
 import type { ActivityResponse } from "./generated/ActivityResponse";
+import type { SpendResponse } from "./generated/SpendResponse";
 import type { DayUsageResponse } from "./generated/DayUsageResponse";
 
 export const DEFAULT_BASE_URL = "http://127.0.0.1:4640";
@@ -880,6 +881,38 @@ export class RosettaClient {
         sessions: window.sessions === undefined ? undefined : window.sessions.join(","),
         gap_ms: window.gapMs,
         limit: window.limit,
+      })}`,
+      withSignal(signal),
+    );
+  }
+
+  /** What root sessions and their subagents used, and what it cost at list
+   * prices: each one's whole life and its part of the window, with that part
+   * by model and, when asked, in steps, by member, by kind and with its
+   * working time. Without `sessions`: every one with activity or spend in the
+   * window. A cost that is absent is unknown, never $0. It spans sessions, so
+   * it needs the bearer. */
+  spend(
+    ask: {
+      sinceMs: number;
+      untilMs?: number;
+      stepMs?: number;
+      sessions?: readonly string[];
+      split?: "kind";
+      members?: boolean;
+      worked?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<SpendResponse> {
+    return this.request(
+      `/api/spend${queryString({
+        since_ms: ask.sinceMs,
+        until_ms: ask.untilMs,
+        step_ms: ask.stepMs,
+        sessions: ask.sessions === undefined ? undefined : ask.sessions.join(","),
+        split: ask.split,
+        members: ask.members,
+        worked: ask.worked,
       })}`,
       withSignal(signal),
     );

@@ -19,7 +19,7 @@ struct WireGoldenTests {
     let frames = try golden("frames").arrayValue!.map { try decode(ServerFrame.self, $0) }
     #expect(frames.count == 10)
     let stamp = Stamp(epoch: 9, seq: 3)
-    #expect(frames[0] == .hello(protocolVersion: 30, stamp: stamp))
+    #expect(frames[0] == .hello(protocolVersion: 31, stamp: stamp))
     guard case .timelineSnapshot(let snapStamp, let entries, _, let cursor, let watermark) = frames[1] else {
       Issue.record("the second frame is the timeline snapshot: \(frames[1])")
       return
@@ -59,7 +59,8 @@ struct WireGoldenTests {
     #expect(
       tags == [
         "message", "message", "message", "tool_updated", "usage", "session_swept", "timeline_meta_changed",
-        "other:session", "other:project", "other:runtime", "other:artifacts_changed",
+        "other:session", "other:project", "other:runtime", "other:artifacts_changed", "other:usage_moved",
+        "other:usage_moved",
       ])
     #expect(mutations.prefix(3).map(\.timelineId) == ["t1", "t-command-output", "team-report-1"])
     let usage = goldenMutations("usage")[0]
