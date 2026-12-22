@@ -20,7 +20,7 @@ use rosetta_core::rows::RuntimeRow;
 use rosetta_store::{SourceMode, Store, queries};
 
 use super::{
-    AdmissionScan, FileReplay, RebuildOptions, RebuildReport, flush_chunk, open_file,
+    AdmissionScan, FileReplay, Opening, RebuildOptions, RebuildReport, flush_chunk, open_file,
     over_projection_limit, quarantined_record,
 };
 use crate::PipelineError;
@@ -92,7 +92,10 @@ pub fn activate_stopped_source(
                     // record, exactly as the ledger-order replay decides it.
                     let admission = admission.get_or_insert_with(|| {
                         let mut scan = AdmissionScan::default();
-                        scan.observe(adapter, &raw, generation, start_offset, &payload);
+                        if start_offset == 0 {
+                            let opening = Opening::read(adapter, &runtime.id, &raw, &payload);
+                            scan.note(&raw, generation, opening);
+                        }
                         scan.finish(&BTreeMap::from([(
                             path.clone(),
                             (generation, source.clone()),

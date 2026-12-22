@@ -32,7 +32,7 @@ use crate::stream::StreamReport;
 use crate::stream::{merge_stats, over_projection_limit, quarantined_record};
 
 mod admission;
-use admission::{AdmissionScan, ReplayAdmission};
+use admission::{AdmissionScan, Opening, ReplayAdmission};
 mod resume_prefix;
 mod reused_generation;
 pub use resume_prefix::{Reattached, RestoredPrefixes};
@@ -671,12 +671,12 @@ pub fn rebuild_runtime_with_options(
                     payload,
                 } => {
                     if start_offset == 0 {
+                        let opening = Opening::read(adapter, &runtime.id, &source, &payload);
                         retries.observe_opening(
                             &mut admission,
-                            adapter,
                             &source,
                             generation,
-                            &payload,
+                            opening,
                             position,
                         );
                     }
@@ -748,6 +748,9 @@ pub fn rebuild_runtime_with_options(
             }
         }
         let admission = admission.finish(&surviving);
+        for (_, source, _) in latest_seals.values_mut() {
+            admission.project_source(source);
+        }
         let state = ElectionState {
             replacements: retries.replacements,
             admission,
@@ -822,19 +825,18 @@ pub fn rebuild_runtime_with_options(
                     )));
                 }
                 let mut ops = crate::LedgerMetadata::decode(&payload)?.ops;
-                admission.filter_meta(&mut ops);
+                admission.project_meta(&mut ops, &mut sessions_seen);
                 for op in &mut ops {
-                    if let IngestOp::SessionMeta(row) = op {
-                        sessions_seen.insert(row.id.clone());
-                        if options.withhold_session_health {
-                            // A journaled state is a decision too (an older
-                            // resume journaled what it had committed): it is
-                            // withheld like replay's own, never applied.
-                            match std::mem::replace(&mut row.stream_state, StreamState::Pending) {
-                                StreamState::Pending => report.session_health.remove(&row.id),
-                                state => report.session_health.insert(row.id.clone(), state),
-                            };
-                        }
+                    if options.withhold_session_health
+                        && let IngestOp::SessionMeta(row) = op
+                    {
+                        // A journaled state is a decision too (an older
+                        // resume journaled what it had committed): it is
+                        // withheld like replay's own, never applied.
+                        match std::mem::replace(&mut row.stream_state, StreamState::Pending) {
+                            StreamState::Pending => report.session_health.remove(&row.id),
+                            state => report.session_health.insert(row.id.clone(), state),
+                        };
                     }
                 }
                 report.meta_batches += 1;
@@ -1186,6 +1188,7 @@ pub fn prepare_runtime(
         ..RebuildReport::default()
     };
     let mut meta_ops = Vec::new();
+    let mut sessions_seen = HashSet::new();
     let mut files: BTreeMap<String, PreparingFile> = BTreeMap::new();
     let surviving = &election.surviving;
     let mut position = 0;
@@ -1210,7 +1213,9 @@ pub fn prepare_runtime(
                     )));
                 }
                 let mut ops = crate::LedgerMetadata::decode(&payload)?.ops;
-                election.admission.filter_meta(&mut ops);
+                election
+                    .admission
+                    .project_meta(&mut ops, &mut sessions_seen);
                 meta_ops.push(ops);
                 report.meta_batches += 1;
             }

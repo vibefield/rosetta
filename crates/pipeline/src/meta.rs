@@ -1013,9 +1013,14 @@ struct AdmitSource {
     cut: Option<crate::skim::Cut>,
 }
 
-/// The session a source belongs to. A fork that goes on with its origin's
-/// subagent has a part of its own under the same native id, told apart by its
-/// root; that subagent's sidecar goes with the transcript beside it.
+/// A fork that goes on with its origin's subagent has a part of its own under
+/// the same native id, told apart by its root.
+pub(crate) fn own_part_id(runtime_id: &str, root: &str, native: &str) -> String {
+    ids::session_id(runtime_id, &format!("{root}/{native}"))
+}
+
+/// The session a source belongs to. The sidecar of a subagent a fork has its
+/// own part of goes with the transcript beside it.
 fn session_of(
     runtime: &RuntimeRow,
     output: &MetaOutput,
@@ -1025,7 +1030,7 @@ fn session_of(
 ) -> String {
     skim.root_session_id
         .as_deref()
-        .map(|root| ids::session_id(&runtime.id, &format!("{root}/{native}")))
+        .map(|root| own_part_id(&runtime.id, root, native))
         .filter(|own| {
             skim.own_part
                 || (driver == StreamDriver::DocumentSnapshot

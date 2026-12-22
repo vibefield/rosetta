@@ -9,10 +9,11 @@ use rosetta_adapter_claude_code::ClaudeCodeAdapter;
 use rosetta_adapter_codex::CodexAdapter;
 use rosetta_adapter_grok::GrokAdapter;
 use rosetta_adapter_support::{AgentAdapter, rfc3339_ms};
-use rosetta_capture::Ledger;
+use rosetta_capture::{Ledger, LedgerEntry, scan_ledger};
 use rosetta_core::{IngestOp, ids, rows::RuntimeRow};
 use rosetta_pipeline::{
-    IngestOptions, Instrument, meta_ingest_into, rebuild_runtime, stream_backfill_into,
+    IngestOptions, Instrument, LedgerMetadata, meta_ingest_into, rebuild_runtime,
+    stream_backfill_into,
 };
 use rosetta_store::{Batch, Store, queries};
 use serde_json::{Value, json};
@@ -435,6 +436,92 @@ fn a_forks_part_filed_under_the_origin_moves_to_the_fork_and_stays_there() {
         &Instrument::new(),
     )
     .unwrap();
+    assert_each_side_has_its_part(&rebuilt);
+}
+
+/// The archive an earlier version left of the files under `root`: one session,
+/// the origin's, for both sides' parts of the subagent. It was running when the
+/// subagent came, so that has a batch after its parents'.
+fn archived_before(root: &TempDir) -> TempDir {
+    let (now, before) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let mut ledger = Ledger::open(now.path()).unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    read_into(&mut store, &ClaudeCodeAdapter, root, Some(&mut ledger));
+    ledger.flush().unwrap();
+    let runtime = runtime(&ClaudeCodeAdapter, root).id;
+    let plain = |native: &str| ids::session_id(&runtime, native);
+    let known = ["origin", "fork", "a1"].map(plain);
+    let mut ledger = Ledger::open(before.path()).unwrap();
+    for entry in scan_ledger(now.path()).unwrap().entries {
+        match entry {
+            LedgerEntry::Meta {
+                schema_version,
+                payload,
+            } => {
+                let mut ops = LedgerMetadata::decode(&payload).unwrap().ops;
+                ops.retain(|op| {
+                    op.named_session()
+                        .is_none_or(|id| known.iter().any(|known| known == id))
+                });
+                let (later, first): (Vec<_>, Vec<_>) = ops
+                    .into_iter()
+                    .partition(|op| op.named_session() == Some(known[2].as_str()));
+                let batch = |ops: &Vec<IngestOp>| serde_json::to_string(ops).unwrap();
+                ledger
+                    .append_meta(schema_version, &batch(&first))
+                    .and_then(|_| ledger.append_meta(schema_version, &batch(&later)))
+            }
+            LedgerEntry::Raw {
+                mut source,
+                generation,
+                start_offset,
+                payload,
+            } => {
+                source.session_id = plain(&source.native_session_id);
+                ledger.append_raw(&source, generation, [(start_offset, payload)])
+            }
+            LedgerEntry::GenerationComplete {
+                mut source,
+                generation,
+                normalizer_version,
+                normalized_clean,
+            } => {
+                source.session_id = plain(&source.native_session_id);
+                ledger.complete_generation(
+                    &source,
+                    generation,
+                    normalizer_version,
+                    normalized_clean,
+                )
+            }
+            LedgerEntry::Document { .. } => unreachable!("no file was sent"),
+        }
+        .unwrap();
+    }
+    ledger.flush().unwrap();
+    before
+}
+
+#[test]
+fn a_rebuild_tells_the_two_parts_apart_in_an_archive_that_has_them_as_one() {
+    let root = a_fork_with_its_origins_sidecar();
+    both_go_on(&root);
+    let archive = archived_before(&root);
+    let mut rebuilt = Store::open_in_memory_for_rebuild().unwrap();
+    rebuild_runtime(
+        &ClaudeCodeAdapter,
+        &runtime(&ClaudeCodeAdapter, &root),
+        archive.path(),
+        &mut rebuilt,
+        &Instrument::new(),
+    )
+    .unwrap();
+    rebuilt.finish_bulk_load().unwrap();
+    // The files may be gone by now, so the archive alone has to say it.
+    assert_each_side_has_its_part(&rebuilt);
+    // And where they still stand, the next pass over them takes nothing back.
+    let mut ledger = Ledger::open(archive.path()).unwrap();
+    read_into(&mut rebuilt, &ClaudeCodeAdapter, &root, Some(&mut ledger));
     assert_each_side_has_its_part(&rebuilt);
 }
 

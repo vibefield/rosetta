@@ -5,15 +5,14 @@
 
 use std::collections::BTreeMap;
 
-use rosetta_adapter_support::AgentAdapter;
 use rosetta_capture::{LedgerEntry, SourceDef};
 
-use super::admission::AdmissionScan;
+use super::admission::{AdmissionScan, Opening};
 
 struct FailedSeal {
     generation: u64,
-    /// Ledger position and admission of the latest retry from byte zero.
-    opening: Option<(u64, bool)>,
+    /// Ledger position and opening record of the latest retry from byte zero.
+    opening: Option<(u64, Opening)>,
 }
 
 #[derive(Default)]
@@ -26,21 +25,17 @@ impl RetryScan {
     pub(super) fn observe_opening(
         &mut self,
         admission: &mut AdmissionScan,
-        adapter: &dyn AgentAdapter,
         source: &SourceDef,
         generation: u64,
-        payload: &[u8],
+        opening: Opening,
         position: u64,
     ) {
         if let Some(failed) = self.failed.get_mut(&source.relative_path)
             && failed.generation == generation
         {
-            failed.opening = Some((
-                position,
-                AdmissionScan::opening_excludes(adapter, source, payload),
-            ));
+            failed.opening = Some((position, opening));
         } else {
-            admission.observe(adapter, source, generation, 0, payload);
+            admission.note(source, generation, opening);
         }
     }
 
@@ -61,12 +56,12 @@ impl RetryScan {
             );
         } else if let Some(failed) = self.failed.remove(&source.relative_path)
             && failed.generation == generation
-            && let Some((start, excluded)) = failed.opening
+            && let Some((start, opening)) = failed.opening
         {
             self.replacements
                 .0
                 .insert(source.relative_path.clone(), (generation, start));
-            admission.replace_opening(source, generation, excluded);
+            admission.note(source, generation, opening);
         }
     }
 }

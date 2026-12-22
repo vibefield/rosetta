@@ -1822,10 +1822,13 @@ in the raw ledger's source definition so a fresh-ledger replay cannot recreate a
 placeholder. On rebuild, the election pass also asks the current adapter to skim
 archived opening records. Only elected generations can exclude a session; the
 result suppresses its old metadata/title batches and placeholder creation across
-all sibling sources, including empty metadata snapshots. The normalizer-versioned
-election cache retains those session ids for parallel replay. Raw source definitions
-remain unchanged, while the new projection receives ownerless capture cursors that
-agree with the next metadata skim. Codex's internal guardian approval reviews use
+all sibling sources, including empty metadata snapshots. The same skim tells apart
+two sessions an older ledger has as one: a source that is a fork's own part of its
+origin's subagent is replayed as that part, with the origin's archived row and title
+under the fork, where the ledger holds the fork ("Each agent under a take-in"). The
+normalizer-versioned election cache retains both answers for parallel replay. Raw
+source definitions remain unchanged, while the new projection receives ownerless
+capture cursors that agree with the next metadata skim. Codex's internal guardian approval reviews use
 this policy; ordinary delegated work and code-review subagents remain visible.
 Rescanning an older projection without rebuilding retains its existing cursor/source
 binding while capturing subsequent raw records. Reclassification happens only in a
@@ -5006,11 +5009,13 @@ folder the source does not leave out; an id whose folder the source leaves out i
   copied tool call opens. The first record of the fork's file says so: it names another session
   than the folder's (`sessionId`, or a `fork-context-ref`'s `parentSessionId`), or, from 2.1.69,
   it is a prompt that follows a record the file doesn't hold. The sidecar beside that file goes
-  with it. A source that belongs to another session than the one it was read for is moved by the
-  next pass that reads it (`stream::moved_source`): in one transaction its rows leave the old
-  session and its cursor starts again for the new one, so the ledger gets the file once more
-  under the right session and later rebuilds take that. Files of 2.1.2 to 2.1.5 (62 on the
-  measured Mac) don't say it and stay in the origin's part.
+  with it. An older ledger has both parts under the origin's session: its rebuild reads the same
+  first record and tells them apart, whether the files still stand or not. A source that belongs
+  to another session than the one it was read for, as that sidecar's copy does until the fork goes
+  on, is moved by the next pass that reads it (`stream::moved_source`): in one transaction its
+  rows leave the old session and its cursor starts again for the new one, so the ledger gets the
+  file once more under the right session and later rebuilds take that. Files of 2.1.2 to 2.1.5
+  (62 on the measured Mac) don't say it and stay in the origin's part.
 - **Codex.** A thread's rollouts are found by their names in every form (active or archived,
   plain or `.zst`): `named_path` answers the same name for a rollout's logical path and each
   physical form. Its row, its children and its folder are read from the state database in

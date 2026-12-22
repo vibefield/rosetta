@@ -1,43 +1,34 @@
 //! Reapply current adapter admission before any archived session metadata.
 //!
 //! Older ledgers may name sessions which today's normalizer deliberately
-//! omits. Their opening native record is still authoritative; the archived
-//! source bit alone cannot decide whether to recreate a canonical header.
+//! omits, or one session for two that today are told apart. Their opening
+//! native record is still authoritative; the archived source alone cannot
+//! decide whether to recreate a canonical header, or whose the source is.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rosetta_adapter_support::{AgentAdapter, FileStat, StreamDriver};
 use rosetta_capture::SourceDef;
-use rosetta_core::IngestOp;
+use rosetta_core::rows::{SessionRow, SessionTitleRow};
+use rosetta_core::{IngestOp, ids};
 use serde::{Deserialize, Serialize};
 
+/// What today's adapter reads in a source's opening record.
 #[derive(Default)]
-pub(super) struct AdmissionScan {
-    excluded_generations: HashSet<(String, u64)>,
+pub(super) struct Opening {
+    excluded: bool,
+    own_part: Option<OwnPart>,
 }
 
-impl AdmissionScan {
-    pub(super) fn observe(
-        &mut self,
+impl Opening {
+    pub(super) fn read(
         adapter: &dyn AgentAdapter,
-        source: &SourceDef,
-        generation: u64,
-        start_offset: u64,
-        payload: &[u8],
-    ) {
-        if start_offset == 0 && Self::opening_excludes(adapter, source, payload) {
-            self.excluded_generations
-                .insert((source.relative_path.clone(), generation));
-        }
-    }
-
-    pub(super) fn opening_excludes(
-        adapter: &dyn AgentAdapter,
+        runtime_id: &str,
         source: &SourceDef,
         payload: &[u8],
-    ) -> bool {
+    ) -> Self {
         if adapter.stream_driver(&source.stream_id) != Some(StreamDriver::JsonLines) {
-            return false;
+            return Self::default();
         }
         // A ledger frame holds one complete native record, without requiring
         // the original file or a second parser for its native provenance.
@@ -51,52 +42,137 @@ impl AdmissionScan {
             payload,
             &[],
         );
-        skim.ledger_only && skim.session_id.as_deref() == Some(source.native_session_id.as_str())
+        let native = &source.native_session_id;
+        let root = skim.root_session_id.as_deref().filter(|_| skim.own_part);
+        Self {
+            excluded: skim.ledger_only && skim.session_id.as_ref() == Some(native),
+            own_part: root.map(|root| OwnPart {
+                session_id: crate::meta::own_part_id(runtime_id, root, native),
+                origin: ids::session_id(runtime_id, native),
+                root: ids::session_id(runtime_id, root),
+            }),
+        }
     }
+}
 
-    pub(super) fn replace_opening(&mut self, source: &SourceDef, generation: u64, excluded: bool) {
+/// A fork's own part of its origin's subagent. An older ledger has one
+/// session, the origin's, for the parts of both.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OwnPart {
+    session_id: String,
+    origin: String,
+    root: String,
+}
+
+impl OwnPart {
+    /// The same row or title, of this part under its fork.
+    fn of(&self, op: &IngestOp) -> Option<IngestOp> {
+        match op {
+            IngestOp::SessionMeta(row) if row.id == self.origin => {
+                Some(IngestOp::SessionMeta(SessionRow {
+                    id: self.session_id.clone(),
+                    parent_session_id: Some(self.root.clone()),
+                    root_session_id: self.root.clone(),
+                    ..row.clone()
+                }))
+            }
+            IngestOp::SessionTitle(row) if row.session_id == self.origin => {
+                Some(IngestOp::SessionTitle(SessionTitleRow {
+                    session_id: self.session_id.clone(),
+                    ..row.clone()
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AdmissionScan {
+    openings: HashMap<(String, u64), Opening>,
+}
+
+impl AdmissionScan {
+    /// Keep what a generation's opening says. The opening of a replacement
+    /// that reuses a rejected generation's number speaks for it.
+    pub(super) fn note(&mut self, source: &SourceDef, generation: u64, opening: Opening) {
         let key = (source.relative_path.clone(), generation);
-        if excluded {
-            self.excluded_generations.insert(key);
+        if opening.excluded || opening.own_part.is_some() {
+            self.openings.insert(key, opening);
         } else {
-            self.excluded_generations.remove(&key);
+            self.openings.remove(&key);
         }
     }
 
-    pub(super) fn finish(self, surviving: &BTreeMap<String, (u64, SourceDef)>) -> ReplayAdmission {
-        ReplayAdmission {
-            excluded_sessions: surviving
-                .iter()
-                .filter(|(path, (generation, source))| {
-                    source.ledger_only
-                        || self
-                            .excluded_generations
-                            .contains(&((*path).clone(), *generation))
-                })
-                .map(|(_, (_, source))| source.session_id.clone())
-                .collect(),
+    pub(super) fn finish(
+        mut self,
+        surviving: &BTreeMap<String, (u64, SourceDef)>,
+    ) -> ReplayAdmission {
+        let mut admission = ReplayAdmission::default();
+        for (path, (generation, source)) in surviving {
+            let opening = self.openings.remove(&(path.clone(), *generation));
+            let Opening { excluded, own_part } = opening.unwrap_or_default();
+            if source.ledger_only || excluded {
+                admission
+                    .excluded_sessions
+                    .insert(source.session_id.clone());
+            }
+            // A ledger without the fork itself has no session to put it under.
+            if let Some(part) = own_part
+                && surviving
+                    .values()
+                    .any(|(_, source)| source.session_id == part.root)
+            {
+                admission.own_parts.insert(path.clone(), part);
+            }
         }
+        admission
     }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct ReplayAdmission {
     excluded_sessions: HashSet<String>,
+    /// By the path of its transcript.
+    own_parts: BTreeMap<String, OwnPart>,
 }
 
 impl ReplayAdmission {
-    pub(super) fn filter_meta(&self, ops: &mut Vec<IngestOp>) {
+    /// Let an archived metadata batch say what today's adapter would. `known`
+    /// holds the sessions that have a row by now.
+    pub(super) fn project_meta(&self, ops: &mut Vec<IngestOp>, known: &mut HashSet<String>) {
         ops.retain(|op| match op {
             IngestOp::SessionMeta(row) => !self.excluded_sessions.contains(&row.id),
             IngestOp::SessionTitle(row) => !self.excluded_sessions.contains(&row.session_id),
             _ => true,
         });
+        let mut named = HashSet::new();
+        for op in ops.iter() {
+            if let IngestOp::SessionMeta(row) = op {
+                named.insert(row.id.clone());
+            }
+        }
+        known.extend(named.iter().cloned());
+        for part in self.own_parts.values() {
+            // Once, when its fork has a row: what the origin's says later is
+            // the origin's.
+            if named.contains(&part.origin)
+                && known.contains(&part.root)
+                && known.insert(part.session_id.clone())
+            {
+                let rows: Vec<_> = ops.iter().filter_map(|op| part.of(op)).collect();
+                ops.extend(rows);
+            }
+        }
     }
 
     pub(super) fn project_source(&self, source: &mut SourceDef) {
         // Apply at session scope: a metadata-only sibling may have no opening
         // raw record of its own. This changes only the disposable projection,
         // never the source definitions already stored in the raw ledger.
+        if let Some(part) = self.own_parts.get(&source.relative_path) {
+            source.session_id.clone_from(&part.session_id);
+        }
         source.ledger_only |= self.excluded_sessions.contains(&source.session_id);
     }
 }
