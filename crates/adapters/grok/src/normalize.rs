@@ -703,7 +703,7 @@ fn turn_completed(
         return Err(());
     }
 
-    if let (Some(usage), Some(ts)) = (update.usage.as_ref(), stamp(line)) {
+    if let (Some(usage), Some(ts), false) = (update.usage.as_ref(), stamp(line), is_copy(line)) {
         turn_usage(ctx, state, prompt_id, usage, ts, ops);
     }
 
@@ -718,6 +718,17 @@ fn turn_completed(
         )?;
     }
     Ok(())
+}
+
+/// Whether another session made this turn. A resumed subagent's file opens
+/// with copies of the earlier one's turns, under its own session id and at the
+/// time of the resume. Only the event id, `<session id>-<n>`, still names the
+/// maker, whose own file holds the usage (ARCHITECTURE §4.1.3, counting rule 2).
+fn is_copy(line: &UpdateLine) -> bool {
+    event_id(line)
+        .ok()
+        .and_then(|id| id.rsplit_once('-'))
+        .is_some_and(|(maker, _)| maker != line.params.session_id)
 }
 
 /// One completed prompt's usage (RESEARCH_PLAN §5.13). `turn_completed`

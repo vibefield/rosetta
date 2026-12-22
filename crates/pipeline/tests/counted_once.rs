@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use rosetta_adapter_claude_code::ClaudeCodeAdapter;
+use rosetta_adapter_grok::GrokAdapter;
 use rosetta_adapter_support::{AgentAdapter, rfc3339_ms};
 use rosetta_core::{ids, rows::RuntimeRow};
 use rosetta_pipeline::{IngestOptions, Instrument, meta_ingest, stream_backfill};
@@ -218,5 +219,113 @@ fn a_model_named_with_its_window_is_the_same_model() {
     assert_eq!(
         hours(&root),
         [line("10", "recorded", 100), line("10", "reported", 67)]
+    );
+}
+
+const PARENT: &str = "01a03752-db6d-7210-a3d4-672b775ae289";
+const CHILD: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+const RESUMED: &str = "2b1f0c5e-98a4-4c1d-b0a7-5f7d2a6c9e11";
+
+/// One line of `session`'s Grok file, first written by `maker`.
+fn event(session: &str, maker: &str, n: u32, time: &str, update: Value) -> Value {
+    json!({
+        "timestamp": ms(time) / 1_000, "method": "_x.ai/session/update",
+        "params": {
+            "sessionId": session, "update": update,
+            "_meta": {"eventId": format!("{maker}-{n}"), "agentTimestampMs": ms(time)}
+        }
+    })
+}
+
+/// One finished turn: `own` model calls of its own among `calls`, `input`
+/// tokens in all.
+fn turn(session: &str, maker: &str, n: u32, time: &str, calls: i64, own: i64, input: i64) -> Value {
+    let usage = json!({
+        "inputTokens": input, "outputTokens": 0, "totalTokens": input,
+        "cachedReadTokens": 0, "cacheCreationTokens": 0, "reasoningTokens": 0,
+        "modelCalls": calls, "apiDurationMs": 4, "costUsdTicks": input * 1_000
+    });
+    let mut all = usage.clone();
+    all["modelUsage"] = json!({"grok-4.7-build": usage});
+    all["numTurns"] = json!(own);
+    let update = json!({
+        "sessionUpdate": "turn_completed", "prompt_id": format!("{maker}-p{n}"),
+        "stop_reason": "end_turn", "usage": all
+    });
+    event(session, maker, n, time, update)
+}
+
+/// A Grok session's own file and summary, and its record in `parent`'s folder.
+fn grok_session(root: &Path, session: &str, parent: Option<&str>, lines: &[Value]) {
+    let folder = format!("sessions/%2Fw%2Fapp/{session}");
+    write(root, &format!("{folder}/updates.jsonl"), lines);
+    let summary = json!({
+        "info": {"id": session, "cwd": "/w/app"}, "session_summary": "s",
+        "created_at": at("10:00"), "updated_at": at("11:00"),
+        "num_messages": 1, "num_chat_messages": 1, "current_model_id": "grok-4.7-build",
+        "next_trace_turn": 1, "chat_format_version": 1, "grok_home": "/w/.grok",
+        "agent_name": "grok-build"
+    });
+    write(root, &format!("{folder}/summary.json"), &[summary]);
+    if let Some(parent) = parent {
+        let record = json!({
+            "child_session_id": session, "parent_session_id": parent, "child_cwd": "/w/app",
+            "started_at": at("10:01"), "completed_at": at("10:30"), "status": "completed"
+        });
+        let path = format!("sessions/%2Fw%2Fapp/{parent}/subagents/{session}/meta.json");
+        write(root, &path, &[record]);
+    }
+}
+
+fn part(session: &str, source: &str, tokens: i64) -> (String, String, i64, i64) {
+    // `turn` charges a tenth of a millionth of a dollar for each token.
+    (session.into(), source.into(), tokens, tokens / 10)
+}
+
+/// (native session id, source, input tokens, charged millionths of a dollar).
+fn grok_sessions(root: &TempDir) -> Vec<(String, String, i64, i64)> {
+    read(&GrokAdapter, root)
+        .conn()
+        .prepare(
+            "SELECT s.native_session_id, b.source, SUM(b.in_tokens),
+                    COALESCE(SUM(b.billed_pusd), 0) / 1000000
+             FROM usage_bucket b JOIN session s ON s.id = b.session_id
+             GROUP BY 1, 2 HAVING SUM(b.in_tokens) > 0 ORDER BY 1, 2",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn a_resumed_grok_childs_copied_turns_count_once() {
+    // A resumed child's file opens with copies of the first child's turns,
+    // under its own session id and at the time of the resume. Only the event
+    // id still names the session that made them.
+    let root = TempDir::new().unwrap();
+    grok_session(
+        root.path(),
+        PARENT,
+        None,
+        &[turn(PARENT, PARENT, 1, "10:00", 1, 1, 70)],
+    );
+    let first = [turn(CHILD, CHILD, 1, "10:10", 3, 3, 300)];
+    grok_session(root.path(), CHILD, Some(PARENT), &first);
+    let resumed = [
+        turn(RESUMED, CHILD, 1, "10:20", 3, 3, 300),
+        turn(RESUMED, RESUMED, 2, "10:30", 1, 1, 40),
+    ];
+    grok_session(root.path(), RESUMED, Some(PARENT), &resumed);
+    assert_eq!(
+        grok_sessions(&root),
+        [
+            part(PARENT, "recorded", 70),
+            part(RESUMED, "recorded", 40),
+            part(CHILD, "recorded", 300),
+        ]
     );
 }

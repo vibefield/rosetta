@@ -2582,11 +2582,13 @@ its request count, when the agent reports one: Grok's `modelCalls`, Copilot's in
    that made it, and a fork counts its own replies only. The adapter decides from the record
    itself wherever the agent says enough there (Codex subagent rollouts before
    `subagent_history_start_ordinal`, Pi and Kimi Code forks, OpenCode fork copies, and Claude Code
-   copies since 2026-12-22). A copied Claude reply names its maker: `requestSessionId`, else
-   `forkedFrom.sessionId`, and in a subagent's file the line's own `sessionId`, which is
+   and Grok copies since 2026-12-22). A copied Claude reply names its maker: `requestSessionId`,
+   else `forkedFrom.sessionId`, and in a subagent's file the line's own `sessionId`, which is
    otherwise the root whose folder holds the file. When the maker is another session the line
    carries no usage, no iteration sample and no unrecorded output, whichever file lands first and
-   after any restart. What is left for the store is one response twice inside a session tree, which
+   after any restart. A resumed Grok subagent's file opens with the earlier one's turns, restamped
+   and under its own session id; only their event id, `<session id>-<n>`, still names the maker.
+   What is left for the store is one response twice inside a session tree, which
    no line says (older Claude Code subagent transcripts replay their parent's history): the
    adapter stamps every usage op of a
    response with the response's native identity (Claude Code: `message.id:requestId`) and

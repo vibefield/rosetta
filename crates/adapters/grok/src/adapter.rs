@@ -52,7 +52,9 @@ impl AgentAdapter for GrokAdapter {
         // renditions made after import (2026-11-01): legacy bundle refs stay
         // valid, so re-streaming every source is not worth it; a rebuild
         // converts them (docs/ARCHITECTURE.md).
-        13
+        // 14: a copied turn carries no usage; its event id names the session
+        // that made it.
+        14
     }
 
     /// Every file of a session is in a folder named after it, and a
