@@ -183,7 +183,8 @@ button.tr-anchor { border: 0; background: none; font-weight: 400; }
 .tr-prose p + p, .tr-prose p + ul, .tr-prose p + ol,
 .tr-prose ul + p, .tr-prose ol + p { margin-top: 12px; }
 .tr-prose h3 { margin: 22px 0 8px; font-size: 14.5px; font-weight: 600; }
-.tr-prose ul, .tr-prose ol { margin: 0; padding-left: 22px; }
+/* The browser's own marks, on a host's page that resets them too. */
+.tr-prose ul, .tr-prose ol { margin: 0; padding-left: 22px; list-style: revert; }
 .tr-prose li { margin-bottom: 5px; }
 .tr-prose li::marker { color: var(--vf-text-tertiary); }
 .tr-prose strong { font-weight: 600; }

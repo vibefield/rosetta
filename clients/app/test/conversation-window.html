@@ -2,7 +2,8 @@
 <html lang="en" class="dark">
   <head>
     <meta charset="utf-8"><title>Rosetta · The conversation view</title>
-    <style>html, body, #root { margin: 0; } body { background: var(--vf-canvas-bg, #0e1116); }</style>
+    <!-- A host's page, with a reset like Tailwind's: lists have no marks unless a sheet says so. -->
+    <style>html, body, #root { margin: 0; } ol, ul { list-style: none; } body { background: var(--vf-canvas-bg, #0e1116); }</style>
   </head>
   <body><div id="root"></div><script type="module" src="./conversation-window.fixture.jsx"></script></body>
 </html>

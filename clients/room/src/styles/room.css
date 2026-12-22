@@ -1156,7 +1156,8 @@
   padding: 1px 4px; border-radius: 4px; background: var(--vf-fill);
   font-family: var(--vf-font-mono); font-size: 12px; color: var(--vf-text-primary);
 }
-.ah-markdown ul, .ah-markdown ol { margin: 0 0 12px; padding-left: 22px; }
+/* The browser's own marks, on a host's page that resets them too. */
+.ah-markdown ul, .ah-markdown ol { margin: 0 0 12px; padding-left: 22px; list-style: revert; }
 .ah-markdown li { margin-bottom: 5px; }
 .ah-markdown li > ul, .ah-markdown li > ol { margin: 5px 0 0; }
 /* A tight list is one the author wrote without blank lines, and it should
@@ -1175,6 +1176,8 @@
   color: var(--vf-text-secondary);
 }
 .ah-md__code code { padding: 0; border-radius: 0; background: none; font-size: inherit; }
+/* A skill says when to use it in one long line. */
+.ah-md__front .ah-md__code { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A wide table scrolls inside its own box: the document's measure is a rule
    about the prose, and a table is not allowed to overrule it. */
 .ah-md__tablebox { margin: 0 0 14px; overflow-x: auto; }

@@ -1,7 +1,8 @@
 // The conversation view, windowed, in a real window (conversation-window.fixture.jsx), over the room's synthetic
 // conversation:
 //
-//   1. It opens at the end, mounts a bounded number of rows, and tells the host the newest turn.
+//   1. It opens at the end, mounts a bounded number of rows, and tells the host the newest turn. Its replies' lists
+//      have their marks.
 //   2. At the foot, a new turn keeps the foot in view. Away from it, a new turn moves nothing and the host hears it
 //      is away with one unseen; back at the foot, it hears it is not.
 //   2a. A scroll up in the moment the list settles, before the scroll's own event, is still the reader's: the view does
@@ -126,6 +127,8 @@ async function run() {
     assert.ok(opened.elements < 2741, `${opened.elements} elements under the view`);
     const newest = await check(() => window.convFixture.log.latest.at(-1));
     assert.ok(typeof newest === "string" && opened.keys.at(-1) === `t:c1:${newest}`, `the host heard the newest turn (${newest})`);
+    const marks = await check(() => [...document.querySelectorAll(".tr-prose :is(ul, ol)")].map((el) => getComputedStyle(el).listStyleType));
+    assert.deepEqual([...new Set(marks)].sort(), ["decimal", "disc"], "a reply's lists have their marks on a page that resets them");
     console.log(`window: opened at the end, ${opened.rows} rows and ${opened.elements} elements mounted for 300 turns`);
 
     // 2. Follow at the foot; hold away.

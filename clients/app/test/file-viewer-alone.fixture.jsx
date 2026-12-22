@@ -8,7 +8,20 @@ import { FileViewerDialog } from "@vibefield/rosetta-room";
 import "../renderer/src/styles/tokens.css";
 import "@vibefield/rosetta-room/styles/room.css";
 
-const texts = { "SKILL.md": "# Notes\n\nKeep them short.\n", "empty.md": "", "long.md": "x".repeat(2 * 1024 * 1024 + 1) };
+// A skill as they are written: what it is and when to use it stand between two rules, a sentence to a line.
+const skill = `---
+name: notes
+description: Write the notes of a release. Use when a version is cut, to say what changed, what it asks of a reader and why.
+---
+
+# Notes
+
+- Keep them short.
+  - One line each.
+
+1. What changed.
+`;
+const texts = { "SKILL.md": skill, "empty.md": "", "long.md": "x".repeat(2 * 1024 * 1024 + 1) };
 const source = {
   async read({ name }) {
     if (name === "slow.md") return new Promise(() => {});

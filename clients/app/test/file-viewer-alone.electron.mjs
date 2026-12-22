@@ -60,6 +60,13 @@ async function run() {
       return { room: document.querySelector(".ah-frame"), in: dialog.parentElement.id, focused: dialog === document.activeElement,
         position: getComputedStyle(dialog).position, folder: dialog.querySelector(".ah-fileview__path").textContent };
     }), { room: null, in: "layer", focused: true, position: "fixed", folder: "~/.claude/skills/notes" });
+    // What a skill opens with stands as it is written, wrapped, and is no heading. Its lists have their marks.
+    assert.deepEqual(await check(() => {
+      const [page, front] = [".ah-markdown", ".ah-markdown pre"].map(at => document.querySelector(at));
+      return { front: front?.textContent.split("\n").map(line => line.split(":")[0]), wraps: front?.scrollWidth <= front?.clientWidth,
+        headings: [...page.querySelectorAll("h1, h2")].map(el => el.textContent), rules: page.querySelectorAll("hr").length,
+        marks: [...page.querySelectorAll("ul, ol")].map(el => getComputedStyle(el).listStyleType) };
+    }), { front: ["name", "description"], wraps: true, headings: ["Notes"], rules: 0, marks: ["disc", "circle", "decimal"] });
     await copyPath();
     await escape();
     await until(() => document.activeElement.dataset.file === "SKILL.md", "The focus did not go back to the row that opened the viewer");
