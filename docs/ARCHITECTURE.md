@@ -5259,7 +5259,9 @@ projected into any session, its usage buckets, and each project left with no ses
 ledger keeps the bytes. A store whose projection is on another schema is rebuilt from its own
 ledger by its engine before it opens, in the daemon's one build turn, while the other stores serve
 (it lists `rebuilding`, then joins); `rosettad rebuild --db P --enroll F --store N` does the same
-with the daemon down (`crates/rosettad/src/stores/rebuild.rs`). After the replay, a session the
+with the daemon down (`crates/rosettad/src/stores/rebuild.rs`). It is built in a private file
+beside the store, `.rosetta-rebuild-*`. A rebuild that was killed leaves that file, as large as the
+store, and the next one clears it before it makes its own. After the replay, a session the
 store no longer takes, which another store takes and holds, is purged again, so a moved session
 never returns. The rebuild gives each cursor its file's native tail wherever the file still holds
 exactly what the ledger replayed (where the store's source walks the files, the kind's own root

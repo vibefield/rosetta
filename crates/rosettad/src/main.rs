@@ -2428,8 +2428,13 @@ fn publish_private_projection(
                 .map_err(|error| format!("backing up in-memory projection: {error}"))?;
         }
         drop(store);
-        let finished = rusqlite::Connection::open(&*temp)
-            .map_err(|error| format!("reopening private projection: {error}"))?;
+        // Never created here: a file that vanished meanwhile would come back
+        // empty and be installed so.
+        let finished = rusqlite::Connection::open_with_flags(
+            &*temp,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|error| format!("reopening private projection: {error}"))?;
         make_single_file(&finished, "private projection")?;
         drop(finished);
         if let Ok(permissions) = std::fs::metadata(db).map(|metadata| metadata.permissions()) {
@@ -2539,15 +2544,7 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
     }
     let _projection_lock = projection_lock(&db)?;
 
-    let parent = projection_parent(&db);
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("creating {}: {error}", parent.display()))?;
-    let named = tempfile::Builder::new()
-        .prefix(".rosetta-rebuild-")
-        .suffix(".sqlite")
-        .tempfile_in(parent)
-        .map_err(|error| format!("creating rebuild database in {}: {error}", parent.display()))?;
-    let temp = named.into_temp_path();
+    let temp = publication::rebuild_copy(&db)?;
 
     let mut store = Store::open_for_rebuild_with_assets(temp.as_ref(), &db)
         .map_err(|error| format!("opening rebuild database {}: {error:?}", temp.display()))?;

@@ -111,15 +111,7 @@ pub(crate) fn rebuild_locked(
         crate::preflight_runtime_ledger(&paths.db, entry)
             .map_err(|error| format!("store {name:?}: {error}"))?;
     }
-    let parent = crate::projection_parent(&paths.db);
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("creating {}: {error}", parent.display()))?;
-    let temp = tempfile::Builder::new()
-        .prefix(".rosetta-rebuild-")
-        .suffix(".sqlite")
-        .tempfile_in(parent)
-        .map_err(|error| format!("creating rebuild database in {}: {error}", parent.display()))?
-        .into_temp_path();
+    let temp = crate::publication::rebuild_copy(&paths.db)?;
     let mut store = Store::open_for_rebuild_with_assets(temp.as_ref(), &paths.db)
         .map_err(|error| format!("opening rebuild database {}: {error:?}", temp.display()))?;
     let mut rebuilt = Rebuilt {

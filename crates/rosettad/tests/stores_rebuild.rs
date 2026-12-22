@@ -456,6 +456,24 @@ fn a_store_with_a_torn_ledger_rebuilds_and_reads_on_from_its_last_whole_record()
     assert_eq!(raw_records(&ledger, TOOL_SESSION).len(), held + 1);
 }
 
+/// A rebuild that was killed leaves the file it built in, as large as the
+/// store. The next one clears it, whatever its name ends in, and nothing else.
+#[test]
+fn a_rebuild_clears_what_a_killed_one_left() {
+    let home = Home::new();
+    let (_, folder) = two_sessions(&home);
+    let ends = [".sqlite", ".sqlite-wal", ".sqlite-shm"];
+    let left = ends.map(|end| folder.join(format!(".rosetta-rebuild-0a1B2c{end}")));
+    let other = folder.join("rosetta-rebuild-notes.sqlite");
+    for path in left.iter().chain([&other]) {
+        std::fs::write(path, "half a store").unwrap();
+    }
+
+    start_after_an_update(&home, &folder);
+    assert_eq!(left.each_ref().map(|path| path.exists()), [false; 3]);
+    assert!(other.exists());
+}
+
 /// The ledger can be the only copy: the agent's files are gone, and one was
 /// still being read. The store opens with everything else in it, and the
 /// ledger keeps what was read of that one.
