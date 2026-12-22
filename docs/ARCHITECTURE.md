@@ -1549,6 +1549,16 @@ capture contract explicit.
   never waits for the walk; the poll then judges those sources against the cursors that settle
   committed, and settles what it finds with the rotating audit. The startup catch-up keeps one
   pass (2026-11-28).
+  macOS names a written file only once its writer closes it, and an agent can keep its transcript
+  (Codex) or its conversation's database (Antigravity) open for as long as it runs: such a write
+  waited for the poll, up to 30 seconds. So every second tick, at most twice a second, also stats
+  the roster's sources that moved within the last day, at most the 256 that moved last
+  (`live/open.rs`, 2026-12-22): a transcript itself, and a database that is one session's own
+  together with its write-ahead log, which is then read without an admission, as its membership
+  cannot change. A shared database stays with the watcher and the poll. A look costs about 4 µs a
+  file. SQLite syncs a commit to its log before any reader can see it, so a read in between finds
+  the old content under the new size and time. A database's stamp therefore proves nothing until
+  its last write is a second old, and then the database is read once more (`settled_ms`).
   A poll compares each walked roster file with its cursor's committed evidence — the
   checkpoint's normalizer version and tail-observed length — which the runner holds in RAM
   instead of re-reading and re-decoding every checkpoint (77–94 MB of JSON, mostly adapter
