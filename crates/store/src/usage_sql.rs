@@ -1,7 +1,7 @@
 //! The one usage-record projection both rollup folds read — the live
 //! per-bucket rebuild and the cold set-based fold — so they can never
 //! disagree about what a record contributes (ARCHITECTURE §4.1.3). The spend
-//! read takes the same records one by one ([`RECORDS`]).
+//! read takes the same records one by one ([`TREE_RECORDS`]).
 
 use std::sync::LazyLock;
 
@@ -85,27 +85,50 @@ pub(crate) static REBUILD_ONE: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The usage records of one session and model key (`?1`, `?2`) from `?3` up
-/// to, and without, `?4`: when each was, the price function's arguments in its
-/// order, and whether the output went unrecorded.
-pub(crate) static RECORDS: LazyLock<String> = LazyLock::new(|| {
-    let columns = |scope: &str| {
+/// Whether an ask reads the hour `b` record by record: its window or one of
+/// its steps cuts through the hour, or it wants each kind's cost, which no
+/// hour row holds. `?2` by kind, `?3` and `?4` the window, `?5` the step.
+const CUT: &str = "b.source = 'recorded' AND (?2 OR (
+     b.hour_ts + 3600000 > ?3 AND b.hour_ts < ?4 AND (
+         b.hour_ts < ?3 OR b.hour_ts + 3600000 > ?4
+         OR b.hour_ts / ?5 != (b.hour_ts + 3599999) / ?5)))";
+
+/// Every hour row of a root session (`?1`) and those below it, and whether it
+/// is [`CUT`]. `(SELECT ?1)` keeps the id from SQLite's planner, which plans a
+/// statement again for each new value it can see: for a small session that
+/// takes far longer than the read.
+pub(crate) static TREE_HOURS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT b.session_id, b.hour_ts, b.model, COALESCE({CUT}, 0), b.in_tokens, b.out_tokens,
+             b.cache_r_tokens, b.cache_w_tokens, b.cache_w1h_tokens, b.think_tokens, b.cost_pusd,
+             b.unpriced_tokens, b.unrecorded_output
+         FROM session s CROSS JOIN usage_bucket b ON b.session_id = s.id
+         WHERE s.root_session_id = (SELECT ?1)"
+    )
+});
+
+/// The records of the hours that are [`CUT`]: whose each is and when it was,
+/// the price function's arguments in its order, and whether the output went
+/// unrecorded. The `+` takes the type off the hour's columns: SQLite uses an
+/// index on an expression for untyped values only.
+pub(crate) static TREE_RECORDS: LazyLock<String> = LazyLock::new(|| {
+    let records = |table: &str, scope: &str, moment: &str| {
         format!(
-            "COALESCE(ts, 0) AS moment, COALESCE(model, 'unknown'), ts, {scope}, in_tokens,
-             out_tokens, cache_r_tokens, cache_w_tokens, cache_w1h_tokens, think_tokens,
-             web_searches, service_tier, route, requests, ({OUTPUT_UNRECORDED})"
+            "SELECT whose, {moment}, key, ts, {scope}, in_tokens, out_tokens, cache_r_tokens,
+                 cache_w_tokens, cache_w1h_tokens, think_tokens, web_searches, service_tier, route,
+                 requests, ({OUTPUT_UNRECORDED})
+             FROM (SELECT b.session_id AS whose, +b.hour_ts AS hour, +b.model AS key
+                   FROM session s CROSS JOIN usage_bucket b ON b.session_id = s.id
+                   WHERE s.root_session_id = (SELECT ?1) AND {CUT})
+             CROSS JOIN {table} ON session_id = whose AND COALESCE(model, 'unknown') = key
+                 AND {moment} >= hour AND {moment} < hour + 3600000
+             WHERE {HAS_USAGE}"
         )
     };
     format!(
-        "SELECT {message} FROM message
-         WHERE session_id = ?1 AND COALESCE(model, 'unknown') = ?2
-           AND COALESCE(ts, 0) >= ?3 AND COALESCE(ts, 0) < ?4 AND {HAS_USAGE}
-         UNION ALL
-         SELECT {sample} FROM session_usage
-         WHERE session_id = ?1 AND COALESCE(model, 'unknown') = ?2
-           AND ts >= ?3 AND ts < ?4 AND {HAS_USAGE}",
-        message = columns("usage_scope"),
-        sample = columns("scope"),
+        "{} UNION ALL {}",
+        records("message", "usage_scope", "COALESCE(ts, 0)"),
+        records("session_usage", "scope", "ts"),
     )
 });
 

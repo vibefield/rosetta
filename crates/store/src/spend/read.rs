@@ -3,7 +3,9 @@
 //! A session's whole life is its `usage_bucket` rows, one per hour and model.
 //! They also answer the hours that lie whole inside the window and inside one
 //! step. The window's edges, finer steps and a split by kind are read from the
-//! usage records of just those hours, priced as the hour rows were.
+//! usage records of just those hours, priced as the hour rows were. One
+//! statement reads the hours of a session and all its subagents, and one the
+//! records: a session can have thousands of subagents.
 //!
 //! What was read is one cell per member, step and model, and every figure is a
 //! sum of cells. Dollars are rounded once, in the cells: a running total of
@@ -12,7 +14,7 @@
 //! amount to half a micro-dollar, however it was split.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rosetta_core::fold::HOUR_MS;
 use rosetta_core::rows::{Ms, SessionRow};
@@ -65,11 +67,12 @@ pub fn session_spend(
     runtime: &str,
     ask: &SpendAsk,
 ) -> Result<SpendSession, StoreError> {
-    let mut read = Read::new(ask);
     let mut parts = members(conn, &session.id)?;
-    for (at, part) in parts.iter_mut().enumerate() {
-        read.member(conn, at, &part.id)?;
-        if ask.worked {
+    let mut read = Read::new(ask, &parts);
+    read.hours(conn, &session.id)?;
+    read.records(conn, &session.id)?;
+    if ask.worked {
+        for part in &mut parts {
             part.worked = worked::turns(conn, &part.id, ask.since, ask.until)?;
         }
     }
@@ -109,7 +112,7 @@ pub fn session_spend(
 /// The root, then every session below it, with nothing read yet.
 fn members(conn: &Connection, root: &str) -> Result<Vec<Part>, StoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, title FROM session WHERE root_session_id = ?1 ORDER BY id != ?1, id",
+        "SELECT id, title FROM session WHERE root_session_id = (SELECT ?1) ORDER BY id != ?1, id",
     )?;
     let parts = stmt.query_map([root], |row| {
         Ok(Part {
@@ -159,6 +162,8 @@ fn write_members(ask: &SpendAsk, parts: Vec<Part>, models: &[String]) -> Vec<Spe
 /// Reads a session's usage into cells.
 struct Read<'a> {
     ask: &'a SpendAsk,
+    /// A member's place among the parts, by its session id.
+    members: HashMap<String, usize>,
     total: Sum,
     /// The models met so far; a cell names one by its place here.
     models: Vec<String>,
@@ -166,79 +171,76 @@ struct Read<'a> {
     cells: BTreeMap<(usize, Ms, usize), Sum>,
 }
 
-const HOURS: &str = "SELECT hour_ts, model, source = 'reported', in_tokens, out_tokens,
-        cache_r_tokens, cache_w_tokens, cache_w1h_tokens, think_tokens, cost_pusd,
-        unpriced_tokens, unrecorded_output
-     FROM usage_bucket WHERE session_id = ?1";
-
 impl<'a> Read<'a> {
-    fn new(ask: &'a SpendAsk) -> Self {
+    fn new(ask: &'a SpendAsk, parts: &[Part]) -> Self {
+        let place = |(at, part): (usize, &Part)| (part.id.clone(), at);
         Self {
             ask,
+            members: parts.iter().enumerate().map(place).collect(),
             total: Sum::default(),
             models: Vec::new(),
             cells: BTreeMap::new(),
         }
     }
 
-    fn member(&mut self, conn: &Connection, at: usize, session: &str) -> Result<(), StoreError> {
+    /// The whole life, and the hours the ask doesn't cut. What a saved total
+    /// adds is no record, so it is never cut: one amount, at the moment the
+    /// total was read.
+    fn hours(&mut self, conn: &Connection, root: &str) -> Result<(), StoreError> {
         let ask = self.ask;
-        let mut hours = conn.prepare_cached(HOURS)?;
-        let mut hours = hours.query([session])?;
+        let mut hours = conn.prepare_cached(&usage_sql::TREE_HOURS)?;
+        let mut hours = hours.query(params![root, ask.kinds, ask.since, ask.until, ask.step])?;
         while let Some(row) = hours.next()? {
+            let cut: bool = row.get(3)?;
+            if cut && ask.kinds {
+                continue;
+            }
             let sum = Sum {
-                tokens: tokens(row, 3)?,
-                costs: [None, None, None, None, row.get(9)?],
-                unpriced: row.get(10)?,
-                unrecorded: row.get(11)?,
+                tokens: tokens(row, 4)?,
+                costs: [None, None, None, None, row.get(10)?],
+                unpriced: row.get(11)?,
+                unrecorded: row.get(12)?,
             };
             if sum.is_nothing() {
                 continue;
             }
-            let hour: Ms = row.get(0)?;
-            let model = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
-            if row.get(2)? {
-                // What a saved total adds is no record: it is one amount, at
-                // the moment the total was read.
-                self.total.add(&sum);
-                if ask.holds(hour) {
-                    self.place(at, hour, model, &sum);
-                }
-                continue;
-            }
-            let (mut from, mut to) = (hour, hour + HOUR_MS);
-            if !ask.kinds {
-                self.total.add(&sum);
-                let last = to - 1;
-                if ask.holds(hour) && ask.holds(last) && ask.step_of(hour) == ask.step_of(last) {
-                    self.place(at, hour, model, &sum);
-                    continue;
-                }
-                (from, to) = (from.max(ask.since), to.min(ask.until));
-                if from >= to {
-                    continue;
-                }
-            }
-            let mut records = conn.prepare_cached(&usage_sql::RECORDS)?;
-            let mut records = records.query(params![session, model, from, to])?;
-            while let Some(record) = records.next()? {
-                let moment: Ms = record.get(0)?;
-                let sum = Sum::of_record(record)?;
-                if ask.kinds {
-                    self.total.add(&sum);
-                }
-                if ask.holds(moment) {
-                    self.place(at, moment, model, &sum);
-                }
+            self.total.add(&sum);
+            if !cut {
+                self.place(row, &sum)?;
             }
         }
         Ok(())
     }
 
-    fn place(&mut self, at: usize, moment: Ms, model: &str, sum: &Sum) {
-        if sum.is_nothing() {
-            return;
+    /// What the window holds of the hours the ask cuts; by kind, the whole
+    /// life too.
+    fn records(&mut self, conn: &Connection, root: &str) -> Result<(), StoreError> {
+        let ask = self.ask;
+        let mut records = conn.prepare_cached(&usage_sql::TREE_RECORDS)?;
+        let mut records =
+            records.query(params![root, ask.kinds, ask.since, ask.until, ask.step])?;
+        while let Some(row) = records.next()? {
+            let sum = Sum::of_record(row)?;
+            if sum.is_nothing() {
+                continue;
+            }
+            if ask.kinds {
+                self.total.add(&sum);
+            }
+            self.place(row, &sum)?;
         }
+        Ok(())
+    }
+
+    /// Add a row to its cell, if the window holds it. Both statements begin
+    /// with whose it is, when it was and its model.
+    fn place(&mut self, row: &Row<'_>, sum: &Sum) -> rusqlite::Result<()> {
+        let moment: Ms = row.get(1)?;
+        if !self.ask.holds(moment) {
+            return Ok(());
+        }
+        let member = self.members[row.get_ref(0)?.as_str()?];
+        let model = row.get_ref(2)?.as_str()?;
         let model = match self.models.iter().position(|name| name == model) {
             Some(known) => known,
             None => {
@@ -246,8 +248,9 @@ impl<'a> Read<'a> {
                 self.models.len() - 1
             }
         };
-        let step = self.ask.step_of(moment);
-        self.cells.entry((at, step, model)).or_default().add(sum);
+        let cell = (member, self.ask.step_of(moment), model);
+        self.cells.entry(cell).or_default().add(sum);
+        Ok(())
     }
 }
 
@@ -343,16 +346,16 @@ fn known(cost: Option<i64>, tokens: i64) -> Option<i64> {
 }
 
 impl Sum {
-    /// A row of [`usage_sql::RECORDS`].
+    /// A row of [`usage_sql::TREE_RECORDS`].
     fn of_record(row: &Row<'_>) -> rusqlite::Result<Self> {
-        let tokens = tokens(row, 4)?;
-        let request = pricing::request(|at| row.get_ref(at + 1).unwrap_or(ValueRef::Null));
+        let tokens = tokens(row, 5)?;
+        let request = pricing::request(|at| row.get_ref(at + 2).unwrap_or(ValueRef::Null));
         let quote = request.and_then(|request| quote(&request).ok());
         Ok(Self {
             tokens,
             costs: quote.map_or([None; 5], |quote| quote.by_kind.map(Some)),
             unpriced: if quote.is_some() { 0 } else { tokens.total() },
-            unrecorded: row.get(14)?,
+            unrecorded: row.get(15)?,
         })
     }
 

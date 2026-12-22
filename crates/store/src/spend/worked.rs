@@ -11,12 +11,14 @@ use crate::turn_read::opener;
 /// From one moment up to another.
 pub(super) type Span = (Ms, Ms);
 
+/// Asked once for each member; see [`crate::usage_sql::TREE_HOURS`] for the
+/// inner `SELECT`.
 const TURN_ROWS: &str = concat!(
     "SELECT ",
     opener!(),
     ", COALESCE(activity_first_at, ts), COALESCE(activity_last_at, ts),
      response_derivation
-     FROM message WHERE session_id = ?1 ORDER BY ordinal"
+     FROM message WHERE session_id = (SELECT ?1) ORDER BY ordinal"
 );
 
 /// When a session was in a turn inside the window. A turn lasts from the first

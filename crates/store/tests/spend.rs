@@ -923,6 +923,14 @@ fn without_a_price_the_cost_is_absent_and_with_nothing_used_it_is_zero() {
     assert_eq!(empty.total.cost_micro_usd, None);
     assert!(empty.models.is_empty());
 
+    // A reply that used nothing gives the others no price, whatever its own.
+    apply(&mut store, reply("a", 1, Some(AT), Some(HAIKU), io(0, 0)));
+    for kinds in [false, true] {
+        let got = ask(&store, &SpendAsk { kinds, ..all() });
+        assert_eq!(got.window.cost_micro_usd, None);
+        assert_eq!(got.total.cost_micro_usd, None);
+    }
+
     // One priced reply beside it: at least that much, and it says so.
     apply(
         &mut store,
