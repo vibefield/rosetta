@@ -13,6 +13,9 @@ mod tests;
 /// store opens; see [`crate::pricing`].
 pub(crate) const PRICE_FN: &str = "rosetta_list_cost";
 
+/// The version of the book the connection's [`PRICE_FN`] prices by.
+pub(crate) const VERSION_FN: &str = "rosetta_pricing_version";
+
 /// A record carries usage when any bucket or the web-search count was
 /// reported. Rows without usage (most message rows) never reach the pricer
 /// and never count as unpriced.

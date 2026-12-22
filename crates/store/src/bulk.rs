@@ -263,17 +263,20 @@ fn with_sort_budget<T>(
 }
 
 /// Replace every `usage_bucket` row from the stored usage facts in one
-/// set-based pass, pricing each record with the compiled catalog, and stamp
-/// the pricing version (catalog plus calculator). SUM's NULL behavior preserves the model's
-/// never-reported != zero invariant. Cold finalization and a price-catalog
-/// change both come through here; neither replays the ledger.
+/// set-based pass, pricing each record by the connection's price book, and
+/// stamp the pricing version (book plus calculator). SUM's NULL behavior
+/// preserves the model's never-reported != zero invariant. Cold finalization
+/// and a new price book both come through here; neither replays the ledger.
 pub(crate) fn refold_usage_buckets(tx: &Connection) -> Result<(), StoreError> {
     tx.execute("DELETE FROM usage_bucket", [])?;
     tx.execute(&crate::usage_sql::FOLD_ALL, params![HOUR_MS])?;
     crate::usage_totals::reconcile_all(tx)?;
     tx.execute(
-        "UPDATE projection_state SET pricing_version = ?1 WHERE singleton = 1",
-        params![rosetta_pricing::pricing_version()],
+        &format!(
+            "UPDATE projection_state SET pricing_version = {}() WHERE singleton = 1",
+            crate::usage_sql::VERSION_FN
+        ),
+        [],
     )?;
     Ok(())
 }

@@ -1632,6 +1632,7 @@ fn drive_live_runners(
                 .map(|(identity, runner)| (&*identity, runner));
             crate::stores::reselect::answer(request, runners, store, instrument, health, hub)?;
         }
+        store.reprice().map_err(|error| error.to_string())?;
         for (identity, runner) in runners.iter_mut() {
             if stop.load(Ordering::SeqCst) {
                 break;

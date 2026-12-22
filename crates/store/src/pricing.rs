@@ -1,29 +1,30 @@
 //! The store's price function (docs/ARCHITECTURE.md §4.1.3). Every connection
 //! the store opens registers `rosetta_list_cost`, so the live bucket rebuild
-//! and the cold set-based fold price each usage record with the one compiled
-//! catalog. A writer opening a complete projection priced with another catalog
-//! re-folds the rollup from stored facts — never from the ledger.
+//! and the cold set-based fold price each usage record by one price book. A
+//! writer whose complete projection was priced by another book re-folds the
+//! rollup from stored facts — never from the ledger.
 
 use rosetta_core::{ServiceTier, TokenSnapshot, UsageCost, UsageScope};
-use rosetta_pricing::{Request, list_cost, pico_to_micro, pricing_version, quote};
+use rosetta_pricing::{Book, Request, pico_to_micro, pricing_version, quote};
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::StoreError;
-use crate::usage_sql::PRICE_FN;
+use crate::usage_sql::{PRICE_FN, VERSION_FN};
 
 /// Argument order: model, ts, scope, in, out, cache_r, cache_w, cache_w1h,
 /// think, web_searches, service_tier, route, requests. NULL means unpriced.
 const ARITY: i32 = 13;
 
+/// Binds the connection to the book in use now. It prices every row by that
+/// book and stamps that book's version, also once another has come into use:
+/// a rollup never mixes two.
 pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_scalar_function(
-        PRICE_FN,
-        ARITY,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| Ok(price(ctx)),
-    )
+    let book = rosetta_pricing::current();
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function(PRICE_FN, ARITY, flags, move |ctx| Ok(price(book, ctx)))?;
+    conn.create_scalar_function(VERSION_FN, 0, flags, move |_| Ok(book.version()))
 }
 
 fn text(value: ValueRef<'_>) -> Option<&str> {
@@ -48,8 +49,8 @@ fn instant(at_ms: Option<i64>) -> Option<i64> {
     at_ms.filter(|at_ms| *at_ms > 0)
 }
 
-fn price(ctx: &Context<'_>) -> Option<i64> {
-    list_cost(&request(|index| ctx.get_raw(index))?).ok()
+fn price(book: &'static Book, ctx: &Context<'_>) -> Option<i64> {
+    book.list_cost(&request(|index| ctx.get_raw(index))?).ok()
 }
 
 /// One usage record as the pricer takes it, from its values in the argument
@@ -98,12 +99,13 @@ pub fn stored_version(conn: &Connection) -> Result<Option<String>, StoreError> {
 }
 
 /// Re-price a complete projection whose rollup was computed with another
-/// catalog or calculator. One transaction re-folds `usage_bucket` from the stored usage
-/// facts and stamps the compiled version. Returns whether it re-priced.
+/// book or calculator. One transaction re-folds `usage_bucket` from the stored
+/// usage facts and stamps the version. Returns whether it re-priced.
 pub(crate) fn ensure_current(conn: &mut Connection) -> Result<bool, StoreError> {
     if stored_version(conn)?.as_deref() == Some(pricing_version()) {
         return Ok(false);
     }
+    register(conn)?;
     let tx = conn.transaction()?;
     crate::bulk::refold_usage_buckets(&tx)?;
     tx.commit()?;

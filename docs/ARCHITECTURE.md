@@ -2837,10 +2837,12 @@ change, and a hash.
   complete coverage.
 
 **Re-pricing never replays the ledger.** `projection_state.pricing_version` records the
-pricing version the rollup costs were computed with. A writer opening a complete projection
-compares it with the compiled one. On mismatch, one transaction recomputes the cost
-columns from the stored facts and stamps the new version; this took about 0.65 s for 327,520
-usage rows on the 2026-09-11 corpus (diagnostic). A cold fold stamps the version it used.
+pricing version the rollup costs were computed with. A writer compares it with the book in use
+when it opens a complete projection and on each tick of its live loop. On mismatch, one
+transaction recomputes the cost columns from the stored facts and stamps the new version; this
+took about 0.65 s for 327,520 usage rows on the 2026-09-11 corpus (diagnostic). A connection
+prices by the book it was bound to and stamps that book's version, so no rollup mixes two: a
+cold build that a new book overtakes finishes by its own and is priced again once it is live.
 
 **Pricing runs only for consumers that use it.** The general message decoder reads and
 validates stored facts without computing USD. Transcript pages, exact-row lookups, team
