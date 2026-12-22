@@ -1,6 +1,7 @@
 //! The one usage-record projection both rollup folds read — the live
 //! per-bucket rebuild and the cold set-based fold — so they can never
-//! disagree about what a record contributes (ARCHITECTURE §4.1.3).
+//! disagree about what a record contributes (ARCHITECTURE §4.1.3). The spend
+//! read takes the same records one by one ([`RECORDS`]).
 
 use std::sync::LazyLock;
 
@@ -81,6 +82,30 @@ pub(crate) static REBUILD_ONE: LazyLock<String> = LazyLock::new(|| {
          )",
         message = record_columns("usage_scope"),
         sample = record_columns("scope"),
+    )
+});
+
+/// The usage records of one session and model key (`?1`, `?2`) from `?3` up
+/// to, and without, `?4`: when each was, the price function's arguments in its
+/// order, and whether the output went unrecorded.
+pub(crate) static RECORDS: LazyLock<String> = LazyLock::new(|| {
+    let columns = |scope: &str| {
+        format!(
+            "COALESCE(ts, 0) AS moment, COALESCE(model, 'unknown'), ts, {scope}, in_tokens,
+             out_tokens, cache_r_tokens, cache_w_tokens, cache_w1h_tokens, think_tokens,
+             web_searches, service_tier, route, requests, ({OUTPUT_UNRECORDED})"
+        )
+    };
+    format!(
+        "SELECT {message} FROM message
+         WHERE session_id = ?1 AND COALESCE(model, 'unknown') = ?2
+           AND COALESCE(ts, 0) >= ?3 AND COALESCE(ts, 0) < ?4 AND {HAS_USAGE}
+         UNION ALL
+         SELECT {sample} FROM session_usage
+         WHERE session_id = ?1 AND COALESCE(model, 'unknown') = ?2
+           AND ts >= ?3 AND ts < ?4 AND {HAS_USAGE}",
+        message = columns("usage_scope"),
+        sample = columns("scope"),
     )
 });
 

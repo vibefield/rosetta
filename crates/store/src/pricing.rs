@@ -26,18 +26,18 @@ pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-fn text<'a>(ctx: &'a Context<'_>, index: usize) -> Option<&'a str> {
-    match ctx.get_raw(index) {
+fn text(value: ValueRef<'_>) -> Option<&str> {
+    match value {
         ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
         _ => None,
     }
 }
 
-fn integer(ctx: &Context<'_>, index: usize) -> Result<i64, ()> {
-    match ctx.get_raw(index) {
-        ValueRef::Null => Ok(0),
-        ValueRef::Integer(value) => Ok(value),
-        _ => Err(()),
+fn integer(value: ValueRef<'_>) -> Option<i64> {
+    match value {
+        ValueRef::Null => Some(0),
+        ValueRef::Integer(value) => Some(value),
+        _ => None,
     }
 }
 
@@ -49,35 +49,40 @@ fn instant(at_ms: Option<i64>) -> Option<i64> {
 }
 
 fn price(ctx: &Context<'_>) -> Option<i64> {
-    let model = text(ctx, 0)?;
-    let at_ms = instant(match ctx.get_raw(1) {
+    list_cost(&request(|index| ctx.get_raw(index))?).ok()
+}
+
+/// One usage record as the pricer takes it, from its values in the argument
+/// order. `None`: a value no usage record has.
+pub(crate) fn request<'a>(value: impl Fn(usize) -> ValueRef<'a>) -> Option<Request<'a>> {
+    let model = text(value(0))?;
+    let at_ms = instant(match value(1) {
         ValueRef::Integer(value) => Some(value),
         _ => None,
     });
-    let scope = match text(ctx, 2) {
+    let scope = match text(value(2)) {
         Some(value) => UsageScope::parse(value)?,
         None => UsageScope::Request,
     };
-    let service_tier = match text(ctx, 10) {
+    let service_tier = match text(value(10)) {
         Some(value) => Some(ServiceTier::parse(value)?),
         None => None,
     };
-    let request = Request {
+    Some(Request {
         model,
         at_ms,
         scope,
-        input: integer(ctx, 3).ok()?,
-        output: integer(ctx, 4).ok()?,
-        cache_read: integer(ctx, 5).ok()?,
-        cache_write: integer(ctx, 6).ok()?,
-        cache_write_1h: integer(ctx, 7).ok()?,
-        thinking: integer(ctx, 8).ok()?,
-        web_searches: integer(ctx, 9).ok()?,
+        input: integer(value(3))?,
+        output: integer(value(4))?,
+        cache_read: integer(value(5))?,
+        cache_write: integer(value(6))?,
+        cache_write_1h: integer(value(7))?,
+        thinking: integer(value(8))?,
+        web_searches: integer(value(9))?,
         service_tier,
-        route: text(ctx, 11),
-        requests: integer(ctx, 12).ok()?,
-    };
-    list_cost(&request).ok()
+        route: text(value(11)),
+        requests: integer(value(12))?,
+    })
 }
 
 /// The pricing version the projection's rollup costs were computed with.

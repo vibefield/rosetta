@@ -10,6 +10,11 @@
 use rosetta_core::rows::Ms;
 use serde::{Deserialize, Serialize};
 
+mod read;
+mod worked;
+
+pub use read::{SpendAsk, roots_with_usage, session_spend};
+
 /// Subagents with a member of their own; the rest are one member together. A
 /// session can have thousands.
 pub const MAX_SUBAGENTS: usize = 40;
