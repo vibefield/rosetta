@@ -111,6 +111,29 @@ output_mtok = { base = "12", tiers = [{ start = 199999, price = "18" }] }
 # "Web Search | web_search | $5" per 1,000 calls (https://docs.x.ai/developers/pricing).
 web_searches_kcount = "5"
 
+# OpenAI lists no price under this name, but says which model it stands for, and
+# that model has one. When the reviewer moves to another model, or that model's
+# price changes, add a dated price here. An alias has no dates: pointed at the
+# next model, it would price every past review again.
+[[model]]
+provider = "openai"
+id = "codex-auto-review"
+name = "Codex Auto-review"
+source = """"We're also upgrading Auto-review in the ChatGPT app and Codex CLI from GPT-5.4 to GPT-5.6 Luna" \
+(OpenAI, 2026-07-30, https://x.com/OpenAI/status/2082878180478910571); before that "Auto-review uses GPT-5.4 Thinking \
+(low reasoning)" (https://openai.com/safety-alignment/auto-review/, 2026-04-30). On an API key Codex asks for \
+gpt-5.6-luna by name (openai/codex, codex-rs/model-provider/src/provider.rs, rust-v0.147.0 to 0.179.0). The rates are \
+those two models' (https://developers.openai.com/api/docs/pricing, 2026-12-22). Signed in with ChatGPT, "auto-review \
+safety checks are free" (https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business): \
+this is what they would cost at list."""
+
+[[model.prices]]
+prices = { input_mtok = { base = "2.5", tiers = [{ start = 272000, price = "5" }] }, cache_read_mtok = { base = "0.25", tiers = [{ start = 272000, price = "0.5" }] }, output_mtok = { base = "15", tiers = [{ start = 272000, price = "22.5" }] }, web_searches_kcount = "10" }
+
+[[model.prices]]
+constraint = { start_date = "2026-07-30" }
+prices = { input_mtok = { base = "0.2", tiers = [{ start = 272000, price = "0.4" }] }, cache_write_mtok = { base = "0.25", tiers = [{ start = 272000, price = "0.5" }] }, cache_write_1h_mtok = { base = "0.5", tiers = [{ start = 272000, price = "1" }] }, cache_read_mtok = { base = "0.02", tiers = [{ start = 272000, price = "0.04" }] }, output_mtok = { base = "1.2", tiers = [{ start = 272000, price = "1.8" }] }, web_searches_kcount = "10" }
+
 # ── Patches to upstream rates ──────────────────────────────────────────────
 
 [[patch]]
@@ -305,6 +328,15 @@ tiers = ["batch", "flex"]
 multiplier = "1/2"
 source = """Gemini API Batch offers a "50% cost reduction" against Standard and Flex inference \
 "matches Batch pricing" (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24)."""
+
+[[tier]]
+provider = "openai"
+model = "codex-auto-review"
+tiers = ["priority", "fast"]
+multiplier = "2"
+source = """The reviewer runs in the conversation's own tier. OpenAI's Fast table lists gpt-5.6-luna at $0.40 / $0.04 \
+cached / $2.40 and gpt-5.4 at $5 / $0.50 / $30, twice the standard rates \
+(https://developers.openai.com/api/docs/pricing, 2026-12-22)."""
 
 # ── Routes ─────────────────────────────────────────────────────────────────
 

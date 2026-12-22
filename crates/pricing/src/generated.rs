@@ -10,12 +10,12 @@ use crate::catalog::{
     Constraint, Model, Period, Prices, Rate, RouteRule, Source, TierRule, TierStep,
 };
 
-pub(crate) const DATE: &str = "2026-12-22T05:12:37Z";
-pub(crate) const HASH: &str = "45948abf9132434ec2194dd41fd4e6890fe425e15eb5c33ba37e99be602e9123";
+pub(crate) const DATE: &str = "2026-12-22T06:02:35Z";
+pub(crate) const HASH: &str = "b803781f2b2f922626b07129eb35a597a35bfe1f0cfd5e293e2158179cbef2b9";
 
 pub(crate) static SOURCES: &[Source] = &[
     Source { name: Borrowed("pydantic/genai-prices"), url: Borrowed("https://github.com/pydantic/genai-prices"), revision: Borrowed("19f8440d4a0dec2bc491e441007e3bdc8b60721d"), sha256: Borrowed("428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d"), license: Borrowed("MIT") },
-    Source { name: Borrowed("rosetta overlay"), url: Borrowed("crates/pricing/catalog/overlay.toml"), revision: Borrowed("gen2"), sha256: Borrowed("66da50d5c8539ac1de374e5ed110366b3f4d403185e97c17cc7202d8ae15c072"), license: Borrowed("rosetta") },
+    Source { name: Borrowed("rosetta overlay"), url: Borrowed("crates/pricing/catalog/overlay.toml"), revision: Borrowed("gen2"), sha256: Borrowed("bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e"), license: Borrowed("rosetta") },
 ];
 
 pub(crate) static MODELS: &[Model] = &[
@@ -4570,6 +4570,29 @@ pub(crate) static MODELS: &[Model] = &[
             request: None,
         } },
     ]) },
+    Model { provider: Borrowed("openai"), id: Borrowed("codex-auto-review"), name: Borrowed("Codex Auto-review"),
+        names: Borrowed(&[Borrowed("codex-auto-review")]), periods: Borrowed(&[
+        Period { constraint: Constraint::Always, prices: Prices {
+            input: Some(Rate { base: 2_500_000, tiers: Borrowed(&[TierStep { start: 272_000, rate: 5_000_000 }]) }),
+            output: Some(Rate { base: 15_000_000, tiers: Borrowed(&[TierStep { start: 272_000, rate: 22_500_000 }]) }),
+            cache_read: Some(Rate { base: 250_000, tiers: Borrowed(&[TierStep { start: 272_000, rate: 500_000 }]) }),
+            cache_write: None,
+            cache_write_1h: None,
+            output_reasoning: None,
+            web_search_call: Some(10_000_000_000),
+            request: None,
+        } },
+        Period { constraint: Constraint::FromDay(20664), prices: Prices {
+            input: Some(Rate { base: 200_000, tiers: Borrowed(&[TierStep { start: 272_000, rate: 400_000 }]) }),
+            output: Some(Rate { base: 1_200_000, tiers: Borrowed(&[TierStep { start: 272_000, rate: 1_800_000 }]) }),
+            cache_read: Some(Rate { base: 20_000, tiers: Borrowed(&[TierStep { start: 272_000, rate: 40_000 }]) }),
+            cache_write: Some(Rate { base: 250_000, tiers: Borrowed(&[TierStep { start: 272_000, rate: 500_000 }]) }),
+            cache_write_1h: Some(Rate { base: 500_000, tiers: Borrowed(&[TierStep { start: 272_000, rate: 1_000_000 }]) }),
+            output_reasoning: None,
+            web_search_call: Some(10_000_000_000),
+            request: None,
+        } },
+    ]) },
     Model { provider: Borrowed("moonshotai"), id: Borrowed("kimi-for-coding"), name: Borrowed("Kimi For Coding (Kimi Code plan alias)"),
         names: Borrowed(&[Borrowed("kimi-for-coding")]), periods: Borrowed(&[
         Period { constraint: Constraint::Always, prices: Prices {
@@ -4768,6 +4791,8 @@ pub(crate) static TIER_RULES: &[TierRule] = &[
     TierRule { provider: Borrowed("google"), model: None, tier: ServiceTier::Priority, numerator: 9, denominator: 5, from_day: None, until_day: None, source: Borrowed("Gemini API Priority tier \"costs 1.8x Standard rates\" across the Gemini model family (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24).") },
     TierRule { provider: Borrowed("google"), model: None, tier: ServiceTier::Batch, numerator: 1, denominator: 2, from_day: None, until_day: None, source: Borrowed("Gemini API Batch offers a \"50% cost reduction\" against Standard and Flex inference \"matches Batch pricing\" (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24).") },
     TierRule { provider: Borrowed("google"), model: None, tier: ServiceTier::Flex, numerator: 1, denominator: 2, from_day: None, until_day: None, source: Borrowed("Gemini API Batch offers a \"50% cost reduction\" against Standard and Flex inference \"matches Batch pricing\" (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24).") },
+    TierRule { provider: Borrowed("openai"), model: Some(Borrowed("codex-auto-review")), tier: ServiceTier::Priority, numerator: 2, denominator: 1, from_day: None, until_day: None, source: Borrowed("The reviewer runs in the conversation's own tier. OpenAI's Fast table lists gpt-5.6-luna at $0.40 / $0.04 cached / $2.40 and gpt-5.4 at $5 / $0.50 / $30, twice the standard rates (https://developers.openai.com/api/docs/pricing, 2026-12-22).") },
+    TierRule { provider: Borrowed("openai"), model: Some(Borrowed("codex-auto-review")), tier: ServiceTier::Fast, numerator: 2, denominator: 1, from_day: None, until_day: None, source: Borrowed("The reviewer runs in the conversation's own tier. OpenAI's Fast table lists gpt-5.6-luna at $0.40 / $0.04 cached / $2.40 and gpt-5.4 at $5 / $0.50 / $30, twice the standard rates (https://developers.openai.com/api/docs/pricing, 2026-12-22).") },
     TierRule { provider: Borrowed("anthropic"), model: Some(Borrowed("claude-fable-5-2")), tier: ServiceTier::Fast, numerator: 2, denominator: 1, from_day: Some(20766), until_day: None, source: Borrowed("Fast mode for Claude Fable 5.2 is $16 input and $80 output per MTok, twice its $8 / $40, across the full context window, with the caching multipliers on top (https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing, 2026-12-22); launched 2026-11-09 (https://platform.claude.com/docs/en/release-notes/overview).") },
     TierRule { provider: Borrowed("openai"), model: Some(Borrowed("gpt-6.3-astra")), tier: ServiceTier::Priority, numerator: 2, denominator: 1, from_day: None, until_day: None, source: Borrowed("OpenAI's Fast table lists gpt-6.3-astra at $16 / $0.80 / $80 against $8 / $0.40 / $40 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22).") },
     TierRule { provider: Borrowed("openai"), model: Some(Borrowed("gpt-6.3-astra")), tier: ServiceTier::Fast, numerator: 2, denominator: 1, from_day: None, until_day: None, source: Borrowed("OpenAI's Fast table lists gpt-6.3-astra at $16 / $0.80 / $80 against $8 / $0.40 / $40 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22).") },

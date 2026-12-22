@@ -978,7 +978,8 @@ schema-23 projection the audit read. List-price totals moved from $79,656 to $80
 | OpenCode | unpriced | `big-pickle` has no list price. |
 | Copilot, Antigravity | absent from the rebuild | Their usage now comes from SQLite streams the audit ledger never captured (`session-store.db`, `conversations/<id>.db`). A fresh capture with the same binary prices Copilot at exactly its billed $0.1865338 from five metered rows, and Antigravity at $0.31 (47 requests, 1.42M tokens; 227 tokens of placeholder-model steps unpriced). An existing ledger gains those streams at its next live run. |
 
-Still unpriced, by decision: `codex-auto-review`, `gpt-5.3-codex-spark`, `big-pickle`, and
+Still unpriced, by decision: `codex-auto-review` (priced since 2026-12-22 at the model OpenAI
+names for it, ARCHITECTURE §4.1.3), `gpt-5.3-codex-spark`, `big-pickle`, and
 aggregates whose tier cannot be decided. Cross-file copies are dropped only when their owner is
 projected in the same run; a daemon that opens a complete projection catches the rest at its
 next rebuild (ARCHITECTURE §4.1.3, rule 2).

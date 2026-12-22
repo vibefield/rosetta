@@ -1,10 +1,10 @@
 {
   "format": 1,
-  "date": "2026-12-22T05:12:37Z",
-  "hash": "45948abf9132434ec2194dd41fd4e6890fe425e15eb5c33ba37e99be602e9123",
+  "date": "2026-12-22T06:02:35Z",
+  "hash": "b803781f2b2f922626b07129eb35a597a35bfe1f0cfd5e293e2158179cbef2b9",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
-    {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "66da50d5c8539ac1de374e5ed110366b3f4d403185e97c17cc7202d8ae15c072", "license": "rosetta"}
+    {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"}
   ],
   "models": [
     {"provider": "anthropic", "id": "claude-2", "name": "Claude 2.0 / 2.1", "names": ["claude-2"], "periods": [
@@ -984,6 +984,10 @@
     {"provider": "x-ai", "id": "grok-4.7-fast", "name": "Grok 4.7 Fast", "names": ["grok-4.7-build-fast", "grok-4.7-fast"], "periods": [
       {"input": {"base": 4000000, "above": [[199999, 6000000]]}, "output": {"base": 12000000, "above": [[199999, 18000000]]}, "cache_read": {"base": 1000000, "above": [[199999, 1500000]]}, "web_search_call": 5000000000}
     ]},
+    {"provider": "openai", "id": "codex-auto-review", "name": "Codex Auto-review", "names": ["codex-auto-review"], "periods": [
+      {"input": {"base": 2500000, "above": [[272000, 5000000]]}, "output": {"base": 15000000, "above": [[272000, 22500000]]}, "cache_read": {"base": 250000, "above": [[272000, 500000]]}, "web_search_call": 10000000000},
+      {"from": "2026-07-30", "input": {"base": 200000, "above": [[272000, 400000]]}, "output": {"base": 1200000, "above": [[272000, 1800000]]}, "cache_read": {"base": 20000, "above": [[272000, 40000]]}, "cache_write": {"base": 250000, "above": [[272000, 500000]]}, "cache_write_1h": {"base": 500000, "above": [[272000, 1000000]]}, "web_search_call": 10000000000}
+    ]},
     {"provider": "moonshotai", "id": "kimi-for-coding", "name": "Kimi For Coding (Kimi Code plan alias)", "names": ["kimi-for-coding"], "periods": [
       {},
       {"from": "2026-06-12", "input": 950000, "output": 4000000, "cache_read": 190000},
@@ -1053,6 +1057,8 @@
     {"provider": "google", "tier": "priority", "numerator": 9, "denominator": 5, "source": "Gemini API Priority tier \"costs 1.8x Standard rates\" across the Gemini model family (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24)."},
     {"provider": "google", "tier": "batch", "numerator": 1, "denominator": 2, "source": "Gemini API Batch offers a \"50% cost reduction\" against Standard and Flex inference \"matches Batch pricing\" (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24)."},
     {"provider": "google", "tier": "flex", "numerator": 1, "denominator": 2, "source": "Gemini API Batch offers a \"50% cost reduction\" against Standard and Flex inference \"matches Batch pricing\" (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24)."},
+    {"provider": "openai", "model": "codex-auto-review", "tier": "priority", "numerator": 2, "denominator": 1, "source": "The reviewer runs in the conversation's own tier. OpenAI's Fast table lists gpt-5.6-luna at $0.40 / $0.04 cached / $2.40 and gpt-5.4 at $5 / $0.50 / $30, twice the standard rates (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "codex-auto-review", "tier": "fast", "numerator": 2, "denominator": 1, "source": "The reviewer runs in the conversation's own tier. OpenAI's Fast table lists gpt-5.6-luna at $0.40 / $0.04 cached / $2.40 and gpt-5.4 at $5 / $0.50 / $30, twice the standard rates (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
     {"provider": "anthropic", "model": "claude-fable-5-2", "tier": "fast", "numerator": 2, "denominator": 1, "source": "Fast mode for Claude Fable 5.2 is $16 input and $80 output per MTok, twice its $8 / $40, across the full context window, with the caching multipliers on top (https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing, 2026-12-22); launched 2026-11-09 (https://platform.claude.com/docs/en/release-notes/overview).", "from": "2026-11-09"},
     {"provider": "openai", "model": "gpt-6.3-astra", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.3-astra at $16 / $0.80 / $80 against $8 / $0.40 / $40 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
     {"provider": "openai", "model": "gpt-6.3-astra", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.3-astra at $16 / $0.80 / $80 against $8 / $0.40 / $40 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},

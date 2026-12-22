@@ -2790,8 +2790,10 @@ change, and a hash.
   servings of a listed model alias the listed model — Grok Build's `grok-4.x-build` (xAI's
   charge equals list to the tick until a mid-August 2026 discount), OpenCode Zen's `*-free`
   ids — because the figure is what the usage would cost at list. A model with no published
-  list price, such as Zen's stealth `big-pickle` or `codex-auto-review`, stays unpriced, and
-  any billed amount is still shown.
+  list price, such as Zen's stealth `big-pickle`, stays unpriced, and any billed amount is
+  still shown. `codex-auto-review` (Codex's automatic reviewer) is a name and not a model:
+  OpenAI says which model answers to it, so it costs what that model lists, GPT-5.4 until
+  2026-07-29 and GPT-5.6 Luna from the 30th, dated like any price.
 - *Multipliers scale tokens only:* service-tier and residency rules multiply the token cost,
   as their sources cite. Per-call search fees and per-request fees stay flat. Anthropic fast
   mode is 2× on Fable 5.2 (from 2026-11-09), Opus 5.5 (from 2026-09-22), Opus 5 and Opus 4.8
