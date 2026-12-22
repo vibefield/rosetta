@@ -488,7 +488,9 @@ fn lookup(candidate: &str) -> Option<&'static Model> {
         .map(|index| &generated::MODELS[usize::from(aliases[index].1)])
 }
 
-fn strip_context_tag(model: &str) -> &str {
+/// A model's name without the context window some agents put behind it:
+/// `claude-opus-5-5[1m]` is `claude-opus-5-5`.
+pub fn strip_context_tag(model: &str) -> &str {
     match (model.strip_suffix(']'), model.rfind('[')) {
         (Some(_), Some(open)) if open > 0 => &model[..open],
         _ => model,

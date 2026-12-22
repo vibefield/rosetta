@@ -2655,35 +2655,45 @@ partial when priced and unpriced records mix, and unavailable when `cost_pusd` i
 tokens present. The transcript's per-response cost is computed at read time from the stored
 facts, at tens of nanoseconds per row; it is never stored per message.
 
-**Reported cumulative totals (James's product decision, 2026-09-30).** Consume Claude Code's
-`cost-state` alongside the request facts and use the higher reported/calculated estimate
-per model over the session tree. `SessionUsageTotals` replaces the selected per-model
-totals in `session_usage_total`; repeated snapshots never become additive samples.
-This is the user-visible cumulative reading, not a journal of native snapshots. The
-adapter checks the native session identity, ignores copies in child transcripts, and
-emits facts without consulting prices. It uses the latest preceding transcript timestamp
-(checkpointed), or the native start time, for attribution because the snapshot is undated.
+**Reported cumulative totals (James's product decision, 2026-09-30; per counter since
+2026-12-22).** Consume Claude Code's `cost-state` alongside the request facts and use the higher
+reported/calculated estimate per model. That choice is made for each counter over its own span,
+not once for a session's whole life. A counter is a session and the time the counter started
+(`startTime`): each run of the CLI counts from zero, and may write its count more than once.
+`SessionUsageTotals` is one *reading* of one counter, over the session and everything beneath
+it, from `since` to `ts`; `session_usage_total` keeps every reading. The adapter checks the
+native session identity, ignores copies in child transcripts, and emits facts without consulting
+prices. A `cost-state` line is undated: the reading's time is the latest transcript timestamp
+before it (checkpointed), or the native start time.
 
-The ordinary `usage_bucket` rows have `source = recorded` and still price each request
-independently. After those rows change, the store compares the selected totals with all
-requests in the session's subtree and writes only positive differences as `source = reported`
-rows on the reporting session. Nested totals reconcile from descendants toward ancestors.
-Model aliases resolve through the same catalog identity used for pricing. Cost takes the
-maximum per model; input, inclusive output, cache reads, combined cache writes, and search
-counts each take their maximum. Thinking fills only the missing inclusive output, never
-adds another copy of those tokens. Known 1-hour writes retain their TTL; additional writes
-with no TTL use the general cache-write bucket and are not independently re-priced.
-The original request facts and per-response costs remain untouched.
+The ordinary `usage_bucket` rows have `source = recorded` and price each request independently.
+For each reading, in order, the store takes what the counter says, less what the session's
+subtree recorded in the counter's span up to that moment, less what the same counter's earlier
+readings already added. Only the positive rest is written, as `source = reported` rows on the
+reporting session in the hour of the reading. So nothing recorded is ever replaced, and work
+after a reading, or in another run, takes nothing back. Nested sessions' readings reconcile from
+descendants toward ancestors. A model is one model under each of its names: catalog aliases,
+and a name with its context window behind it (`claude-opus-5-5[1m]`). Cost, input, inclusive
+output, cache reads, combined cache writes and search counts each follow the rule by themselves.
+Thinking fills only the missing inclusive output, never adds another copy of those tokens. Known
+1-hour writes retain their TTL; additional writes with no TTL use the general cache-write bucket
+and are not independently re-priced. The original request facts and per-response costs remain
+untouched.
+
+Until 2026-12-22 the store kept only a session's last reading and held it against everything the
+session had ever recorded. A second run's small count then hid the first run's missing requests,
+and every new request ate into a total that had already been shown. In the 744 sessions with a
+counter measured that day it added half of what their counters know of.
 
 Live updates (including later-arriving children), source replacement, cold folding and
-catalog re-pricing all rebuild the differences. Provenance retracts a replaced source's
-selected total. `reported_cost_adjustment_micro_usd` exposes the added estimate separately
-from list-price request cost and provider billing; the app describes both parts. Unknown
-prices and missing per-response output retain their coverage markers: a cumulative reading
-does not prove every response complete. A stale snapshot is a floor, not an increment to
-new requests, so the total may hold at that floor until request accounting exceeds it or
-a newer snapshot arrives. Corrections have coarse timestamp attribution; they cannot
-reconstruct when the missing requests occurred or their cache TTLs.
+catalog re-pricing all rebuild the differences; a change after a tree's last reading leaves them
+alone. Only an hour that a start or a reading falls into is read request by request; elsewhere
+the hourly rows say the same. Provenance retracts a replaced source's readings.
+`reported_cost_adjustment_micro_usd` exposes the added estimate separately from list-price
+request cost and provider billing; the app describes both parts. Unknown prices and missing
+per-response output retain their coverage markers: a cumulative reading does not prove every
+response complete. An addition is dated at its reading; it cannot say when the missing requests
+occurred or their cache TTLs.
 
 **Money is an integer.** Inside Rosetta every amount is integer pico-USD (10⁻¹² USD; Langfuse
 stores the same unit, Helicone 10⁻⁹). Catalog rates are integer pico-USD per token, which is
@@ -3407,7 +3417,7 @@ now does too, through a start-time **enrollment file**:
   drift, cursors, generation staging, and the proposed search revision/repair set each
   need a named consumer; a new table without one is not justified.
 - Two optional indexes are built at cold finalization or the next writer open of a
-  completed schema 31 projection. `message_session_source` checks for another cursor
+  completed schema 32 projection. `message_session_source` checks for another cursor
   on either side of the appending source before a session renumber. `message_turn_end`
   holds just the recorded turn ends. Readers and writers retain the same answers
   without either index while a progressive build is underway.

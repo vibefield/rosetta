@@ -266,6 +266,7 @@ fn session_ops(session_id: &str, scale: i64) -> Vec<IngestOp> {
         // member's recorded requests: a displacement moves that difference.
         ops.push(IngestOp::SessionUsageTotals(SessionUsageTotals {
             session_id: s.into(),
+            since: T,
             ts: T + 2_000,
             models: vec![ModelUsageTotal {
                 model: OPUS.into(),

@@ -908,9 +908,12 @@ ingestion source for this feature. The adapter's normalizer 32 reads the transcr
 and verifies its session identity. `outputTokens` includes `thinkingTokens`; cache writes
 have no TTL split. Costs are agent estimates, never billed amounts.
 
-The canonical cumulative-total op replaces the selected model map. The store compares it
-with the session and descendants' recorded requests, taking per-model monetary floors and
-positive token differences without adding the parent ledger to child usage. Existing cache
+Each line is one reading of one counter, which a session and its `startTime` name: a run that
+restores the last snapshot keeps its start and counts on, any other run counts from zero
+(2026-12-22: 760 counters with 897 readings in 744 sessions; none of the 16 later counters of
+one session holds what an earlier one said). The store adds what a reading says beyond the
+requests that the session and its descendants recorded in the counter's span, and beyond that
+counter's earlier readings, without adding the parent ledger to child usage. Existing cache
 TTL and thinking facts survive; repeated exit snapshots are idempotent. Architecture §4.1.3
 defines the generic store contract, provenance, re-pricing, timestamp attribution, and the
 remaining limits. Synthetic adapter/store tests cover absent optional thinking, copied

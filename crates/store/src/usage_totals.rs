@@ -1,38 +1,43 @@
-//! Reconcile cumulative session-tree totals with independently priced requests.
-//! Only the selected totals and their user-facing rollup survive; no snapshot
-//! history or native parser state is persisted.
+//! What a session's cumulative readings know beyond its recorded requests.
+//!
+//! A reading says what one counter had counted from its start (`since`) to
+//! the moment it was read (`ts`), over a session and everything beneath it.
+//! It adds, at that moment, what the counter says beyond the requests
+//! recorded in its span and beyond what its earlier readings added. Nothing
+//! recorded is ever replaced, and work outside the span takes nothing back.
+//! The additions are derived rows, rebuilt whenever something in a span moves.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rosetta_core::SessionUsageTotals;
 use rosetta_core::fold::hour_bucket;
+use rosetta_core::{Ms, SessionUsageTotals};
+use rosetta_pricing::{resolve, strip_context_tag};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::StoreError;
+use crate::usage_sql::{SPAN_HOURS, SPAN_RECORDS};
 
+/// Store one reading in place of what the same counter said at that moment.
 pub(crate) fn replace(
     conn: &Connection,
     totals: &SessionUsageTotals,
     src_cursor: Option<i64>,
-) -> Result<Vec<(i64, String)>, StoreError> {
-    let mut touched = conn
-        .prepare_cached("SELECT ts, model FROM session_usage_total WHERE session_id = ?1")?
-        .query_map([&totals.session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    conn.execute(
-        "DELETE FROM session_usage_total WHERE session_id = ?1",
-        [&totals.session_id],
-    )?;
+) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "DELETE FROM session_usage_total WHERE session_id = ?1 AND since = ?2 AND ts = ?3",
+    )?
+    .execute(params![totals.session_id, totals.since, totals.ts])?;
     let mut insert = conn.prepare_cached(
-        "INSERT INTO session_usage_total (session_id, model, ts, in_tokens, output_total,
+        "INSERT INTO session_usage_total (session_id, since, ts, model, in_tokens, output_total,
          think_tokens, cache_r_tokens, cache_write_total, web_searches, estimated_pusd, src_cursor)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?;
     for model in &totals.models {
         insert.execute(params![
             totals.session_id,
-            model.model,
+            totals.since,
             totals.ts,
+            model.model,
             model.input,
             model.output,
             model.thinking,
@@ -42,241 +47,341 @@ pub(crate) fn replace(
             model.estimated_pico_usd,
             src_cursor
         ])?;
-        touched.push((totals.ts, model.model.clone()));
-    }
-    Ok(touched)
-}
-
-pub(crate) fn reconcile_all(conn: &Connection) -> Result<(), StoreError> {
-    let sessions = conn
-        .prepare("SELECT DISTINCT session_id FROM session_usage_total")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<BTreeSet<String>, _>>()?;
-    reconcile_sessions(conn, &sessions)
-}
-
-pub(crate) fn reconcile_sessions(
-    conn: &Connection,
-    sessions: &BTreeSet<String>,
-) -> Result<(), StoreError> {
-    let mut roots = BTreeSet::new();
-    let mut root = conn.prepare_cached("SELECT root_session_id FROM session WHERE id = ?1")?;
-    for session in sessions {
-        if let Some(id) = root
-            .query_row([session], |r| r.get::<_, String>(0))
-            .optional()?
-        {
-            roots.insert(id);
-        }
-    }
-    for root in roots {
-        reconcile_tree(conn, &root)?;
     }
     Ok(())
 }
 
-#[derive(Default)]
-struct Total {
-    // input, inclusive output, cache read, combined cache write, thinking, searches
-    counts: [i64; 6],
-    cost: Option<i64>,
-    model: String,
-    ts: i64,
-    unpriced_tokens: i64,
+pub(crate) fn reconcile_all(conn: &Connection) -> Result<(), StoreError> {
+    let roots = conn
+        .prepare(
+            "SELECT DISTINCT s.root_session_id FROM session_usage_total t
+             JOIN session s ON s.id = t.session_id",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for root in roots {
+        reconcile_tree(conn, &root, Ms::MIN)?;
+    }
+    Ok(())
 }
 
-impl Total {
-    fn add(&mut self, row: &Self) -> Result<(), StoreError> {
-        if row.cost.is_none() {
-            for value in &row.counts[..4] {
-                self.unpriced_tokens = checked_add(self.unpriced_tokens, *value)?;
-            }
+/// Rebuild the additions of every tree a batch touched: each session with the
+/// earliest time at which something of it moved.
+pub(crate) fn reconcile_touched(
+    conn: &Connection,
+    touched: &BTreeMap<String, Ms>,
+) -> Result<(), StoreError> {
+    let mut roots = BTreeMap::<String, Ms>::new();
+    let mut root = conn.prepare_cached("SELECT root_session_id FROM session WHERE id = ?1")?;
+    for (session, at) in touched {
+        if let Some(root) = root.query_row([session], |r| r.get(0)).optional()? {
+            let from = roots.entry(root).or_insert(*at);
+            *from = (*from).min(*at);
         }
-        for (sum, value) in self.counts.iter_mut().zip(row.counts) {
-            *sum = checked_add(*sum, value)?;
+    }
+    for (root, from) in roots {
+        reconcile_tree(conn, &root, from)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    /// Input, output with its thinking, cache reads, cache writes of either
+    /// lifetime, thinking, web searches.
+    counts: [i64; 6],
+    /// `None` until someone says.
+    cost: Option<i64>,
+    unpriced: i64,
+}
+
+impl Usage {
+    fn add(&mut self, other: &Self) {
+        for (sum, value) in self.counts.iter_mut().zip(other.counts) {
+            *sum = sum.saturating_add(value);
         }
-        self.cost = match (self.cost, row.cost) {
-            (Some(a), Some(b)) => Some(checked_add(a, b)?),
+        self.cost = match (self.cost, other.cost) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
             (a, b) => a.or(b),
         };
-        if self.model.is_empty() {
-            self.ts = row.ts;
-            self.model.clone_from(&row.model);
-        } else {
-            self.ts = self.ts.max(row.ts);
+        self.unpriced = self.unpriced.saturating_add(other.unpriced);
+    }
+
+    fn tokens(&self) -> i64 {
+        self.counts[..4]
+            .iter()
+            .fold(0, |sum, value| sum.saturating_add(*value))
+    }
+
+    /// What a counter that says `self` knows beyond `known`.
+    fn beyond(&self, known: &Self) -> Self {
+        let mut counts = self.counts;
+        for (value, known) in counts.iter_mut().zip(known.counts) {
+            *value = (*value - known).max(0);
         }
-        Ok(())
+        // Thinking is a part of output: a better split of output that is
+        // already known adds no tokens.
+        counts[4] = counts[4].min(counts[1]);
+        let mut beyond = Self {
+            counts,
+            cost: self
+                .cost
+                .map(|cost| (cost - known.cost.unwrap_or(0)).max(0)),
+            unpriced: 0,
+        };
+        beyond.unpriced = beyond.tokens().min(self.unpriced);
+        beyond
+    }
+
+    fn is_nothing(&self) -> bool {
+        self.counts == [0; 6] && self.cost.unwrap_or(0) == 0
     }
 }
 
-fn checked_add(a: i64, b: i64) -> Result<i64, StoreError> {
-    a.checked_add(b)
-        .ok_or_else(|| StoreError::ProjectionInvalid {
-            message: "cumulative usage exceeds the projection's integer range".into(),
-        })
+/// Usage at one moment: a recorded request, a recorded hour, or what a
+/// reading added.
+struct Spent {
+    session: String,
+    at: Ms,
+    model: String,
+    usage: Usage,
 }
 
-fn model_key(model: &str) -> String {
-    rosetta_pricing::resolve(model)
-        .map_or(model, |m| m.id)
-        .to_owned()
+/// One model's line of one reading.
+struct Reading {
+    session: String,
+    since: Ms,
+    ts: Ms,
+    model: String,
+    usage: Usage,
 }
 
-fn reconcile_tree(conn: &Connection, root: &str) -> Result<(), StoreError> {
-    // Subagent records may arrive after the parent's snapshot, or be corrected
-    // or removed later. Rebuild the difference from current facts each time.
+/// One model under each of its names: dated, aliased, or with its context
+/// window behind it.
+fn model_key(model: &str) -> &str {
+    resolve(model).map_or_else(|| strip_context_tag(model), |model| model.id)
+}
+
+fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<(), StoreError> {
+    let readings = readings(conn, root)?;
+    let last = readings.iter().map(|reading| reading.ts).max();
+    if last.is_some_and(|last| from > last) {
+        return Ok(());
+    }
     conn.prepare_cached(
         "DELETE FROM usage_bucket WHERE source = 'reported' AND session_id IN
          (SELECT id FROM session WHERE root_session_id = ?1)",
     )?
     .execute([root])?;
-    let reported_sessions = conn
-        .prepare_cached(
-            "SELECT DISTINCT t.session_id FROM session_usage_total t
-         JOIN session s ON s.id = t.session_id WHERE s.root_session_id = ?1",
-        )?
-        .query_map([root], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    if reported_sessions.is_empty() {
+    if readings.is_empty() {
         return Ok(());
     }
 
     let parents = conn
         .prepare_cached("SELECT id, parent_session_id FROM session WHERE root_session_id = ?1")?
-        .query_map([root], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let mut scopes = Vec::new();
-    for session in reported_sessions {
-        let members: Vec<_> = parents
-            .keys()
-            .filter(|member| session == root || is_descendant(member, &session, &parents))
-            .cloned()
-            .collect();
-        scopes.push((session, members));
+        .query_map([root], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<BTreeMap<String, Option<String>>, _>>()?;
+    let mut spent = recorded(conn, parents.keys(), &readings)?;
+    // What a reading adds is filed under the name its model's requests are
+    // recorded under, where there are any.
+    let mut names = BTreeMap::<String, String>::new();
+    let recorded = spent.iter().map(|spent| spent.model.as_str());
+    let said = readings
+        .iter()
+        .map(|reading| strip_context_tag(&reading.model));
+    for name in recorded.chain(said) {
+        names
+            .entry(model_key(name).to_owned())
+            .or_insert_with(|| name.to_owned());
     }
-    // A nested total is reconciled first. Its parent's comparison includes
-    // that correction, so overlapping cumulative ledgers still count once.
-    scopes.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then(a.0.cmp(&b.0)));
-    for (session, members) in scopes {
-        reconcile_one(conn, &session, &members)?;
-    }
-    Ok(())
-}
 
-fn is_descendant(member: &str, ancestor: &str, parents: &BTreeMap<String, Option<String>>) -> bool {
-    let mut cursor = Some(member);
-    // Bounded even if malformed metadata contains a parent cycle.
-    for _ in 0..=parents.len() {
-        let Some(id) = cursor else { break };
-        if id == ancestor {
-            return true;
-        }
-        cursor = parents.get(id).and_then(|p| p.as_deref());
-    }
-    false
-}
-
-fn reconcile_one(conn: &Connection, session: &str, members: &[String]) -> Result<(), StoreError> {
-    let mut recorded: BTreeMap<String, Total> = BTreeMap::new();
-    let mut buckets = conn.prepare_cached(
-        "SELECT model, COALESCE(SUM(in_tokens),0),
-         SUM(COALESCE(out_tokens,0) + COALESCE(think_tokens,0)),
-         COALESCE(SUM(cache_r_tokens),0),
-         SUM(COALESCE(cache_w_tokens,0) + COALESCE(cache_w1h_tokens,0)),
-         COALESCE(SUM(think_tokens),0), COALESCE(SUM(web_searches),0), SUM(cost_pusd)
-         FROM usage_bucket WHERE session_id = ?1 GROUP BY model",
-    )?;
-    for member in members {
-        let values = buckets.query_map([member], |r| {
-            Ok(Total {
-                model: r.get(0)?,
-                counts: [
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ],
-                cost: r.get(7)?,
-                ts: 0,
-                unpriced_tokens: 0,
-            })
-        })?;
-        for row in values {
-            let row = row?;
-            recorded
-                .entry(model_key(&row.model))
-                .or_default()
-                .add(&row)?;
-        }
-    }
-    let mut reported: BTreeMap<String, Total> = BTreeMap::new();
-    let mut stmt = conn.prepare_cached(
-        "SELECT model, in_tokens, output_total, cache_r_tokens, cache_write_total,
-         COALESCE(think_tokens,0), web_searches, estimated_pusd, ts
-         FROM session_usage_total WHERE session_id = ?1 ORDER BY model",
-    )?;
-    for row in stmt.query_map([session], |r| {
-        Ok(Total {
-            model: r.get(0)?,
-            counts: [
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-            ],
-            cost: r.get(7)?,
-            ts: r.get(8)?,
-            unpriced_tokens: 0,
+    // A session's readings cover it and everything beneath it. One beneath
+    // another goes first: what it adds is known to the one above.
+    let mut scopes: Vec<_> = readings
+        .chunk_by(|a, b| a.session == b.session)
+        .map(|readings| {
+            let session = &readings[0].session;
+            let members: BTreeSet<_> = parents
+                .keys()
+                .filter(|member| session == root || is_beneath(member, session, &parents))
+                .cloned()
+                .collect();
+            (members, readings)
         })
-    })? {
-        let row = row?;
-        reported
-            .entry(model_key(&row.model))
-            .or_default()
-            .add(&row)?;
+        .collect();
+    scopes.sort_by_key(|(members, _)| members.len());
+    let mut added = BTreeMap::<(String, Ms, String), Usage>::new();
+    for (members, readings) in scopes {
+        spent.sort_by_key(|spent| spent.at);
+        let within: Vec<_> = spent
+            .iter()
+            .filter(|spent| members.contains(&spent.session))
+            .collect();
+        let mut more = Vec::new();
+        for counter in readings.chunk_by(|a, b| a.since == b.since) {
+            let start = within.partition_point(|spent| spent.at < counter[0].since);
+            let mut ahead = within[start..].iter().peekable();
+            let mut known = BTreeMap::<&str, Usage>::new();
+            for reading in counter.chunk_by(|a, b| a.ts == b.ts) {
+                let ts = reading[0].ts;
+                while let Some(spent) = ahead.next_if(|spent| spent.at <= ts) {
+                    let known = known.entry(model_key(&spent.model)).or_default();
+                    known.add(&spent.usage);
+                }
+                let mut says = BTreeMap::<&str, Usage>::new();
+                for line in reading {
+                    let says = says.entry(model_key(&line.model)).or_default();
+                    says.add(&line.usage);
+                }
+                for (model, says) in says {
+                    let known = known.entry(model).or_default();
+                    let beyond = says.beyond(known);
+                    if beyond.is_nothing() {
+                        continue;
+                    }
+                    known.add(&beyond);
+                    more.push(Spent {
+                        session: reading[0].session.clone(),
+                        at: ts,
+                        model: names[model].clone(),
+                        usage: beyond,
+                    });
+                }
+            }
+        }
+        for spent in &more {
+            added
+                .entry((
+                    spent.session.clone(),
+                    hour_bucket(spent.at),
+                    spent.model.clone(),
+                ))
+                .or_default()
+                .add(&spent.usage);
+        }
+        spent.extend(more);
     }
     let mut insert = conn.prepare_cached(
         "INSERT INTO usage_bucket (session_id, hour_ts, model, source, in_tokens, out_tokens,
          cache_r_tokens, cache_w_tokens, think_tokens, web_searches, cost_pusd, unpriced_tokens)
          VALUES (?1, ?2, ?3, 'reported', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?;
-    for (key, total) in reported {
-        let known = recorded.get(&key);
-        let mut extra = [0_i64; 6];
-        for (index, value) in extra.iter_mut().enumerate() {
-            *value = (total.counts[index] - known.map_or(0, |k| k.counts[index])).max(0);
-        }
-        // Thinking is a subset of output. It may fill missing output, but
-        // cannot increase that inclusive total a second time. Likewise cache
-        // writes compare both TTLs together, preserving every recorded 1h write.
-        extra[4] = extra[4].min(extra[1]);
-        let cost = total
-            .cost
-            .map(|c| (c - known.and_then(|k| k.cost).unwrap_or(0)).max(0));
-        let added_tokens = extra[..4]
-            .iter()
-            .try_fold(0, |sum, v| checked_add(sum, *v))?;
-        let unpriced = added_tokens.min(total.unpriced_tokens);
-        let model = known.map_or(&total.model, |k| &k.model);
+    for ((session, hour, model), usage) in added {
+        let [input, output, cache_read, cache_write, thinking, searches] = usage.counts;
         insert.execute(params![
             session,
-            hour_bucket(total.ts),
+            hour,
             model,
-            extra[0],
-            extra[1] - extra[4],
-            extra[2],
-            extra[3],
-            extra[4],
-            extra[5],
-            cost,
-            unpriced
+            input,
+            output - thinking,
+            cache_read,
+            cache_write,
+            thinking,
+            searches,
+            usage.cost,
+            usage.unpriced
         ])?;
     }
     Ok(())
+}
+
+fn is_beneath(member: &str, above: &str, parents: &BTreeMap<String, Option<String>>) -> bool {
+    let mut cursor = Some(member);
+    // Bounded even if malformed metadata contains a parent cycle.
+    for _ in 0..=parents.len() {
+        let Some(id) = cursor else { break };
+        if id == above {
+            return true;
+        }
+        cursor = parents.get(id).and_then(|parent| parent.as_deref());
+    }
+    false
+}
+
+fn readings(conn: &Connection, root: &str) -> Result<Vec<Reading>, StoreError> {
+    let readings = conn
+        .prepare_cached(
+            "SELECT t.session_id, t.since, t.ts, t.model, t.in_tokens, t.output_total,
+             t.cache_r_tokens, t.cache_write_total, COALESCE(t.think_tokens, 0), t.web_searches,
+             t.estimated_pusd
+             FROM session s JOIN session_usage_total t ON t.session_id = s.id
+             WHERE s.root_session_id = ?1 ORDER BY t.session_id, t.since, t.ts, t.model",
+        )?
+        .query_map([root], |r| {
+            let mut usage = Usage {
+                counts: [
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ],
+                cost: r.get(10)?,
+                unpriced: 0,
+            };
+            if usage.cost.is_none() {
+                usage.unpriced = usage.tokens();
+            }
+            Ok(Reading {
+                session: r.get(0)?,
+                since: r.get(1)?,
+                ts: r.get(2)?,
+                model: r.get(3)?,
+                usage,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(readings)
+}
+
+/// What the tree's sessions recorded between the first counter's start and
+/// the last reading.
+fn recorded<'a>(
+    conn: &Connection,
+    sessions: impl Iterator<Item = &'a String>,
+    readings: &[Reading],
+) -> Result<Vec<Spent>, StoreError> {
+    let first = readings.iter().map(|reading| reading.since).min();
+    let last = readings.iter().map(|reading| reading.ts).max();
+    // A start or a reading splits its hour, so a session that worked in such
+    // an hour is read request by request; otherwise its hours say the same.
+    let split: BTreeSet<_> = readings
+        .iter()
+        .flat_map(|reading| [hour_bucket(reading.since), hour_bucket(reading.ts)])
+        .collect();
+    let mut hours = conn.prepare_cached(&SPAN_HOURS)?;
+    let mut requests = conn.prepare_cached(&SPAN_RECORDS)?;
+    let mut spent = Vec::new();
+    for session in sessions {
+        let read = |statement: &mut rusqlite::CachedStatement<'_>| {
+            statement
+                .query_map(params![session, first.map(hour_bucket), last], |r| {
+                    Ok(Spent {
+                        session: session.clone(),
+                        at: r.get(0)?,
+                        model: r.get(1)?,
+                        usage: Usage {
+                            counts: [
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                            ],
+                            cost: r.get(8)?,
+                            unpriced: 0,
+                        },
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let mut own = read(&mut hours)?;
+        if own.iter().any(|spent| split.contains(&spent.at)) {
+            own = read(&mut requests)?;
+        }
+        spent.append(&mut own);
+    }
+    Ok(spent)
 }

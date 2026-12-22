@@ -13,6 +13,7 @@ use std::time::Instant;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use rosetta_core::IngestOp;
+use rosetta_core::fold::hour_bucket;
 use rosetta_core::rows::{FileEditRow, GitCommitRow, Ms, PlanRow, TaskRow};
 use rosetta_core::{TimelineBody, ToolAction, WorkflowJournalObservation, WorkflowRun};
 
@@ -720,13 +721,13 @@ fn remove_cursor_projection(
         let old_samples = {
             let mut statement = tx.prepare_cached(
                 "SELECT session_id, ts, model FROM session_usage WHERE src_cursor = ?1
-                 UNION ALL SELECT session_id, ts, model FROM session_usage_total WHERE src_cursor = ?1",
+                 UNION ALL SELECT session_id, NULL, NULL FROM session_usage_total WHERE src_cursor = ?1",
             )?;
             statement
                 .query_map(params![cursor_id], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, Ms>(1)?,
+                        row.get::<_, Option<Ms>>(1)?,
                         row.get::<_, Option<String>>(2)?,
                     ))
                 })?
@@ -737,7 +738,7 @@ fn remove_cursor_projection(
                 dirty_buckets,
                 maintenance,
                 &session_id,
-                Some(ts),
+                ts,
                 model.as_deref(),
             );
         }
@@ -1305,15 +1306,10 @@ fn apply_op(
             effects,
         )?,
         IngestOp::SessionUsageTotals(row) => {
-            for (ts, model) in crate::usage_totals::replace(tx, row, src_cursor)? {
-                mark_bucket(
-                    dirty_buckets,
-                    maintenance,
-                    &row.session_id,
-                    Some(ts),
-                    Some(&model),
-                );
-            }
+            crate::usage_totals::replace(tx, row, src_cursor)?;
+            // No bucket of its own: the mark has the tree's readings held
+            // against its requests again, from the start.
+            mark_bucket(dirty_buckets, maintenance, &row.session_id, None, None);
             stats.usage_applied += 1;
         }
         IngestOp::FileEdit(row) => profile_other(stats, || apply_file_edit(tx, row, src_cursor))?,
@@ -1761,13 +1757,20 @@ fn fold_dirty_buckets(
     stats: &mut ApplyStats,
 ) -> Result<(), StoreError> {
     let started = Instant::now();
+    let mut hours = BTreeSet::new();
+    let mut touched = BTreeMap::<String, Ms>::new();
+    for key in dirty_buckets {
+        let first = touched.entry(key.session_id.clone()).or_insert(key.at);
+        *first = (*first).min(key.at);
+        hours.insert((key.session_id, hour_bucket(key.at), key.model));
+    }
     // Only a single successful insert can reuse the previous recorded sum.
     // The projected batch includes drained late usage. Any such merge, replay,
     // source swap, or other operation keeps the full recomputation below.
     let inserted = match batch.ops.as_slice() {
         [IngestOp::Message(row)]
             if stats.messages_inserted == 1
-                && dirty_buckets.len() == 1
+                && hours.len() == 1
                 && batch
                     .source
                     .as_ref()
@@ -1777,15 +1780,11 @@ fn fold_dirty_buckets(
         }
         _ => None,
     };
-    let sessions: BTreeSet<_> = dirty_buckets
-        .iter()
-        .map(|key| key.session_id.clone())
-        .collect();
-    for key in dirty_buckets {
-        rebuild_bucket(tx, &key.session_id, key.hour_ts, &key.model, inserted)?;
+    for (session_id, hour_ts, model) in &hours {
+        rebuild_bucket(tx, session_id, *hour_ts, model, inserted)?;
         stats.bucket_rebuilds += 1;
     }
-    crate::usage_totals::reconcile_sessions(tx, &sessions)?;
+    crate::usage_totals::reconcile_touched(tx, &touched)?;
     stats.canonical_apply_nanos += elapsed_nanos(started);
     Ok(())
 }

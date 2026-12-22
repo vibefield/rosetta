@@ -4,13 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ms;
 
-/// The latest reported totals for a session and its descendants. Replacement,
-/// never an additive sample: the store compares these with recorded requests
-/// and contributes only a positive difference to the aggregate.
+/// One reading of a counter that runs over a session and everything beneath
+/// it. Never an additive sample: the store holds it against the requests
+/// recorded in the same span and adds only what those don't hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionUsageTotals {
     pub session_id: String,
-    /// Attribution time, not a claim that every request happened at this time.
+    /// When the counter started. With the session, it says which counter this
+    /// is: a later reading of the same one includes the earlier.
+    pub since: Ms,
+    /// When the counter was read: its figures cover requests up to here.
     pub ts: Ms,
     pub models: Vec<ModelUsageTotal>,
 }

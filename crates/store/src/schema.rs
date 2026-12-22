@@ -20,7 +20,10 @@ use crate::StoreError;
 /// 31 (2026-12-04): `html_artifact` keeps the publish's `icon` word (RO-41).
 /// A schema 30 projection fails closed the same way, and a rebuild replays
 /// every source under normalizer 41.
-pub const SCHEMA_VERSION: i64 = 31;
+///
+/// 32 (2026-12-22): `session_usage_total` keeps every reading of every
+/// counter, not one selected total per session and model.
+pub const SCHEMA_VERSION: i64 = 32;
 
 pub const DDL: &str = r#"
 -- ————— phase 1 · discovery ——————————————————————————————————————
@@ -424,12 +427,15 @@ CREATE TABLE IF NOT EXISTS session_usage (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS session_usage_src ON session_usage(src_cursor);
 
--- One selected cumulative total per session/model, never snapshot history.
--- Separate from additive samples and provider-billed amounts.
+-- Every reading of an agent's cumulative counters: one counter is a session
+-- and the time it started (`since`), read at `ts`. Separate from additive
+-- samples and provider-billed amounts; `usage_bucket` gets only what the
+-- requests recorded in the same span don't hold.
 CREATE TABLE IF NOT EXISTS session_usage_total (
   session_id TEXT NOT NULL REFERENCES session(id),
-  model TEXT NOT NULL,
+  since INTEGER NOT NULL,
   ts INTEGER NOT NULL,
+  model TEXT NOT NULL,
   in_tokens INTEGER NOT NULL CHECK (in_tokens >= 0),
   output_total INTEGER NOT NULL CHECK (output_total >= 0),
   think_tokens INTEGER CHECK (think_tokens >= 0 AND think_tokens <= output_total),
@@ -438,7 +444,7 @@ CREATE TABLE IF NOT EXISTS session_usage_total (
   web_searches INTEGER NOT NULL CHECK (web_searches >= 0),
   estimated_pusd INTEGER CHECK (estimated_pusd >= 0),
   src_cursor INTEGER REFERENCES ingest_cursor(id),
-  PRIMARY KEY (session_id, model)
+  PRIMARY KEY (session_id, since, ts, model)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS session_usage_total_src ON session_usage_total(src_cursor);
 

@@ -43,7 +43,8 @@ src(component, r) AS (
     LEFT JOIN loc l ON l.id = g.src_cursor
   UNION ALL SELECT 'session_usage_src', concat_ws(char(31), quote(u.session_id), quote(u.sample_key), quote(l.l)) FROM session_usage u
     LEFT JOIN loc l ON l.id = u.src_cursor
-  UNION ALL SELECT 'session_usage_total_src', concat_ws(char(31), quote(u.session_id), quote(u.model), quote(l.l)) FROM session_usage_total u
+  UNION ALL SELECT 'session_usage_total_src', concat_ws(char(31), quote(u.session_id), quote(u.since), quote(u.ts), quote(u.model), quote(l.l))
+    FROM session_usage_total u
     LEFT JOIN loc l ON l.id = u.src_cursor
   UNION ALL SELECT 'drift_sample', concat_ws(char(31), quote(d.runtime_id), quote(d.agent_version), quote(d.stream), quote(d.record_kind),
     quote(d.error_code), quote(d.shape_hash), quote(l.l), quote(d.sample_offset)) FROM drift_agg d LEFT JOIN loc l ON l.id = d.sample_cursor

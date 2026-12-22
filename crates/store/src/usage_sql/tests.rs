@@ -89,9 +89,9 @@ fn inserts_replay_and_corrections_match_full_fold() {
     store
         .conn()
         .execute(
-            "INSERT INTO session_usage_total(session_id, model, ts, in_tokens, output_total,
+            "INSERT INTO session_usage_total(session_id, model, since, ts, in_tokens, output_total,
                                          cache_r_tokens, cache_write_total, web_searches)
-         VALUES ('a','claude-opus-4-8',?1,500,100,0,0,0)",
+         VALUES ('a','claude-opus-4-8',?1,?1,500,100,0,0,0)",
             [TS],
         )
         .unwrap();

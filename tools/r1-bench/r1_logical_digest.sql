@@ -68,7 +68,7 @@ rows(ord, component, r) AS (
     quote(in_tokens), quote(out_tokens), quote(cache_r_tokens), quote(cache_w_tokens), quote(think_tokens), quote(cache_w1h_tokens),
     quote(web_searches), quote(service_tier), quote(route), quote(billed_pusd)) FROM session_usage
   UNION ALL
-  SELECT 7, 'session_usage_total', concat_ws(char(31), quote(session_id), quote(model), quote(ts), quote(in_tokens), quote(output_total),
+  SELECT 7, 'session_usage_total', concat_ws(char(31), quote(session_id), quote(since), quote(ts), quote(model), quote(in_tokens), quote(output_total),
     quote(think_tokens), quote(cache_r_tokens), quote(cache_write_total), quote(web_searches), quote(estimated_pusd)) FROM session_usage_total
   UNION ALL
   SELECT 8, 'usage_bucket', concat_ws(char(31), quote(session_id), quote(hour_ts), quote(model), quote(source), quote(in_tokens),
@@ -130,7 +130,8 @@ src(component, r) AS (
     quote(f.snapshot_ref), quote(f.at), quote(f.src_cursor)) FROM file_edit f LEFT JOIN message m ON m.id = f.message_id
   UNION ALL SELECT 'git_commit_src', concat_ws(char(31), quote(commit_id), quote(session_id), quote(src_cursor)) FROM git_commit
   UNION ALL SELECT 'session_usage_src', concat_ws(char(31), quote(session_id), quote(sample_key), quote(src_cursor)) FROM session_usage
-  UNION ALL SELECT 'session_usage_total_src', concat_ws(char(31), quote(session_id), quote(model), quote(src_cursor)) FROM session_usage_total
+  UNION ALL SELECT 'session_usage_total_src', concat_ws(char(31), quote(session_id), quote(since), quote(ts), quote(model), quote(src_cursor))
+    FROM session_usage_total
   UNION ALL SELECT 'drift_sample', concat_ws(char(31), quote(runtime_id), quote(agent_version), quote(stream), quote(record_kind),
     quote(error_code), quote(shape_hash), quote(sample_cursor), quote(sample_offset)) FROM drift_agg
 ),
@@ -170,7 +171,7 @@ src(component, r) AS (
     FROM git_commit t LEFT JOIN cur c ON c.id = t.src_cursor
   UNION ALL SELECT 'session_usage_src', concat_ws(char(31), quote(t.session_id), quote(t.sample_key), quote(c.p))
     FROM session_usage t LEFT JOIN cur c ON c.id = t.src_cursor
-  UNION ALL SELECT 'session_usage_total_src', concat_ws(char(31), quote(t.session_id), quote(t.model), quote(c.p))
+  UNION ALL SELECT 'session_usage_total_src', concat_ws(char(31), quote(t.session_id), quote(t.since), quote(t.ts), quote(t.model), quote(c.p))
     FROM session_usage_total t LEFT JOIN cur c ON c.id = t.src_cursor
   UNION ALL SELECT 'drift_sample', concat_ws(char(31), quote(t.runtime_id), quote(t.agent_version), quote(t.stream), quote(t.record_kind),
     quote(t.error_code), quote(t.shape_hash), quote(c.p), quote(t.sample_offset)) FROM drift_agg t LEFT JOIN cur c ON c.id = t.sample_cursor

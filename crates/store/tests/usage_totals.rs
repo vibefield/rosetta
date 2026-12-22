@@ -1,4 +1,4 @@
-//! Cumulative usage is a floor over a session tree, never another request.
+//! What a cumulative reading adds to its session tree: never another request.
 use rosetta_core::{
     IngestOp, ModelUsageTotal, RuntimeRow, SessionRole, SessionRow, SessionUsageRow,
     SessionUsageTotals, StreamState, TokenSnapshot,
@@ -100,6 +100,7 @@ fn total(input: i64, output: i64, cost: Option<i64>) -> ModelUsageTotal {
 fn report(session: &str, models: Vec<ModelUsageTotal>) -> IngestOp {
     IngestOp::SessionUsageTotals(SessionUsageTotals {
         session_id: session.into(),
+        since: AT,
         ts: AT,
         models,
     })
@@ -177,7 +178,7 @@ fn duplicates_and_late_children_never_add_the_cumulative_total_twice() {
 }
 
 #[test]
-fn the_calculated_estimate_can_win_and_a_stale_report_is_only_a_floor() {
+fn a_reading_below_what_was_recorded_adds_nothing() {
     let mut store = Store::open_in_memory().unwrap();
     setup(&mut store);
     apply(

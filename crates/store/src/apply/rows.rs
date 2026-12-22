@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use rosetta_core::fold::{HOUR_MS, hour_bucket};
+use rosetta_core::fold::HOUR_MS;
 use rosetta_core::rows::{Ms, ServiceTier, TokenSnapshot};
 use rosetta_core::timeline::StatusBasis;
 use rosetta_core::{
@@ -39,8 +39,10 @@ pub(crate) const BULK_MAINTENANCE: Maintenance = Maintenance { buckets: false };
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct BucketKey {
     pub(super) session_id: String,
-    pub(super) hour_ts: Ms,
     pub(super) model: String,
+    /// The moment that moved, not its hour: a cumulative reading that ended
+    /// before it is not concerned.
+    pub(super) at: Ms,
 }
 
 pub(super) fn mark_bucket(
@@ -53,8 +55,8 @@ pub(super) fn mark_bucket(
     if maintenance.buckets {
         dirty.insert(BucketKey {
             session_id: session_id.to_string(),
-            hour_ts: hour_bucket(ts.unwrap_or(0)),
             model: bucket_model(model).to_string(),
+            at: ts.unwrap_or(0),
         });
     }
 }
