@@ -40,6 +40,9 @@ pub fn pricing_version() -> &'static str {
     &VERSION
 }
 
+/// When the catalog's prices last changed, `YYYY-MM-DD`.
+pub const CATALOG_DATE: &str = "2026-12-22";
+
 const DAY_MS: i64 = 86_400_000;
 const PICO_PER_MICRO: i128 = 1_000_000;
 

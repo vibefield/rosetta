@@ -255,6 +255,84 @@ async fn an_aggregate_waits_until_every_store_is_published() {
 }
 
 #[tokio::test]
+async fn spend_over_two_stores_answers_as_one_store_holding_both() {
+    let t = two(
+        db(&["a1", "a2"], usage_of(ALPHA_USAGE)),
+        db(&["b1"], usage_of(BETA_USAGE)),
+        None,
+    );
+    let mut both = usage_of(ALPHA_USAGE);
+    both.extend(usage_of(BETA_USAGE));
+    let union = db(&["a1", "a2", "b1"], both);
+    let alone = one(&union);
+    for query in ["", "&sessions=b1,a1", "&step_ms=3600000&members=true"] {
+        let uri = format!("/api/spend?since_ms=0&until_ms=100000000{query}");
+        let mut merged = get(&t.app, &uri).await;
+        let mut single = get(&alone, &uri).await;
+        assert_eq!(merged.status, StatusCode::OK, "{uri}: {}", merged.body);
+        assert_eq!(single.status, StatusCode::OK, "{uri}: {}", single.body);
+        for body in [&mut merged.body, &mut single.body] {
+            body.as_object_mut().unwrap().remove("as_of_ms").unwrap();
+        }
+        assert_eq!(merged.body, single.body, "{uri}");
+    }
+}
+
+/// A store still being built holds a part of its rows: a sum over them would
+/// be a wrong figure, so its sessions wait and the answer says it is not all.
+#[tokio::test]
+async fn spend_leaves_out_a_store_that_is_still_being_built() {
+    let alpha = db(&["a1", "a2"], usage_of(ALPHA_USAGE));
+    let mut delta = building("delta");
+    delta
+        ._store
+        .apply(&Batch {
+            ops: vec![IngestOp::SessionMeta(session("d1"))],
+            ..Batch::default()
+        })
+        .unwrap();
+    let hub = Arc::new(Hub::new(HubConfig::default(), 1));
+    hub.set_stores(vec!["alpha".into(), "delta".into()]);
+    hub.warm_store("alpha", alpha.store.conn()).unwrap();
+    hub.warm_store("delta", delta._store.conn()).unwrap();
+    let (_home, app) = served(
+        hub,
+        vec![handle("alpha", &alpha), delta.handle.clone()],
+        EnrolledRuntimes::default(),
+    );
+    let ids = |body: &serde_json::Value| {
+        let sessions = body["sessions"].as_array().unwrap().iter();
+        sessions
+            .map(|session| session["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let window = "/api/spend?since_ms=0&until_ms=100000000";
+    let answer = get(&app, window).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(ids(&answer.body), ["a2", "a1"]);
+    assert_eq!(answer.body["truncated"], true);
+    // Named, it is left out the same way; alpha's own sessions are whole.
+    let named = get(&app, &format!("{window}&sessions=d1")).await;
+    assert_eq!(ids(&named.body), [""; 0]);
+    assert_eq!(named.body["truncated"], true);
+    // So is a session no one has heard of yet: it can be in what is missing.
+    let unknown = get(&app, &format!("{window}&sessions=a1,d2")).await;
+    assert_eq!(ids(&unknown.body), ["a1"]);
+    assert_eq!(unknown.body["truncated"], true);
+    let whole = get(&app, &format!("{window}&sessions=a1")).await;
+    assert_eq!(whole.body["truncated"], false);
+
+    let (_home, building) = served(
+        Arc::new(Hub::new(HubConfig::default(), 1)),
+        vec![delta.handle.clone()],
+        EnrolledRuntimes::default(),
+    );
+    let refused = get(&building, window).await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.body["error"]["code"], "not_ready");
+}
+
+#[tokio::test]
 async fn activity_reads_each_sessions_turns_from_the_store_that_owns_it() {
     let t = two(
         db(

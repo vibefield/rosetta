@@ -277,7 +277,7 @@ only that a grant carries it.
 
 **A grant never opens** the lists (`/api/runtimes`, `/api/projects`,
 `/api/sessions`), search, `/ws/meta`, `/api/status`, `/api/discoveries`,
-`/api/pricing`, `/api/activity`, the project aggregates, the artifact library
+`/api/pricing`, `/api/activity`, `/api/spend`, the project aggregates, the artifact library
 (`/api/artifacts`), the store routes (`/api/stores`, `/api/stores/{name}/sessions`,
 the reload, the delete; 2026-11-28), `/api/session-sources` (2026-12-19: it says
 which transcripts are on this machine's disk) or the writes, whatever its scope.
