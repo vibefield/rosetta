@@ -1,5 +1,5 @@
 //! The aggregates: a project's heatmap, its usage by model and by hour, one
-//! day's usage, its contribution rows, and the price catalog's coverage.
+//! day's usage, its contribution rows, and the price book's coverage.
 //!
 //! Each is a fold over a store's derived rollups. A daemon of one store
 //! answers from it exactly as before. Over several stores each store is read
@@ -265,8 +265,8 @@ pub(super) async fn day_usage(
     }))
 }
 
-/// The price catalog behind every cost figure, and the pricing version the
-/// open projection's rollup was priced with. Its coverage report reads the
+/// The price book behind every cost figure, and the pricing version the open
+/// projection's rollup was priced with. Its coverage report reads the
 /// same `usage_bucket` rollup the other aggregates do, which an unpublished
 /// RAM build has not folded yet, so it shares their gate.
 ///
@@ -286,7 +286,8 @@ pub(super) async fn pricing(
         Ok((version, unpriced))
     })
     .await?;
-    let catalog_version = rosetta_pricing::pricing_version().to_owned();
+    let book = rosetta_pricing::current();
+    let catalog_version = book.version().to_owned();
     let versions: Vec<Option<String>> = answers
         .iter()
         .map(|(_, (version, _))| version.clone())
@@ -312,7 +313,7 @@ pub(super) async fn pricing(
         .into_iter()
         .map(
             |(model, (tokens, first_hour_ms, last_hour_ms))| UnpricedModel {
-                reason: if rosetta_pricing::resolve(&model).is_none() {
+                reason: if book.resolve(&model).is_none() {
                     "unknown_model".to_owned()
                 } else {
                     "unpriced".to_owned()
@@ -330,16 +331,17 @@ pub(super) async fn pricing(
         basis: "list_price_equivalent".to_owned(),
         catalog_version,
         projection_version,
-        models: u32::try_from(rosetta_pricing::models().len()).unwrap_or(u32::MAX),
+        models: u32::try_from(book.models.len()).unwrap_or(u32::MAX),
         unpriced,
-        sources: rosetta_pricing::sources()
+        sources: book
+            .sources
             .iter()
             .map(|source| PricingSource {
-                name: source.name.to_owned(),
-                url: source.url.to_owned(),
-                revision: source.revision.to_owned(),
-                sha256: source.sha256.to_owned(),
-                license: source.license.to_owned(),
+                name: source.name.to_string(),
+                url: source.url.to_string(),
+                revision: source.revision.to_string(),
+                sha256: source.sha256.to_string(),
+                license: source.license.to_string(),
             })
             .collect(),
     }))

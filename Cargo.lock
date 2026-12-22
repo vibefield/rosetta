@@ -1543,7 +1543,10 @@ name = "rosetta-pricing"
 version = "0.1.16"
 dependencies = [
  "rosetta-core",
+ "serde",
  "serde_json",
+ "sha2",
+ "time",
 ]
 
 [[package]]

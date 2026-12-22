@@ -2757,10 +2757,12 @@ exact integer product, and sums never drift. `i64` pico-USD covers $9.2M per sum
 carries aggregates as integer micro-USD, rounded half-up once at the boundary, which
 JavaScript represents exactly up to $9 billion.
 
-**The price catalog.** `crates/pricing` compiles a static table that `tools/pricing`
+**The price book.** `crates/pricing` compiles a static table that `tools/pricing`
 generates. The source is pydantic/genai-prices v2 data (MIT), vendored at a pinned commit
 with its license and SHA-256, plus a repo-owned overlay. The generated table is committed, so
-every price change is a reviewable diff.
+every price change is a reviewable diff. The same run writes the same book as a file,
+`crates/pricing/src/prices.json`, one line for each price period. A book has a date, its last
+change, and a hash.
 
 - *Basis:* the model creator's first-party API list price ("API-equivalent"). Reseller
   tables (OpenRouter, Copilot, Bedrock) never feed the headline figure.
@@ -2821,12 +2823,10 @@ every price change is a reviewable diff.
   placeholder and never a guess (decision, 2026-09-24); the record prices for its prompt, and
   `usage_bucket.unrecorded_output` counts these records so every aggregate holding one reads
   as partial, a lower bound. The transcript head marks the reply the same way.
-- *Version:* `rosetta_pricing::CATALOG_VERSION` combines the upstream commit, the data's
-  SHA-256, the overlay's hash, the generator version and a digest of the rendered tables, so a
-  generator change that alters any table re-prices projections whether or not the constant was
-  bumped. `pricing_version()` adds the calculator's revision, bumped with any change to what a
-  record costs under an unchanged catalog (3: dated tier and route rules, Bedrock and `@`
-  spellings).
+- *Version:* `pricing_version()` is the date and hash of the book in use, plus the
+  calculator's revision, bumped with any change to what a record costs under an unchanged book
+  (3: dated tier and route rules, Bedrock and `@` spellings). The hash covers the whole file,
+  so any change to a table re-prices projections.
 - *Coverage report:* `/api/pricing` lists every model in the open projection with unpriced
   usage — id, tokens, first and last hour, and whether the id is unknown to the catalog — so
   a model launched yesterday shows up the day it is first used, before anyone notices a low

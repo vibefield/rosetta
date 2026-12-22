@@ -2,39 +2,36 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
+from datetime import datetime, timezone
 
-from .generate import GENERATED, PricingError, build, write
+from .book import stamp
+from .generate import ROOT, PricingError, build
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python3 -m tools.pricing",
-        description="Generate crates/pricing/src/generated.rs from the vendored catalog.",
+        description="Generate the price book (crates/pricing/src/generated.rs and prices.json) from the vendored catalog.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    generate = commands.add_parser("generate", help="write the generated Rust catalog")
+    generate = commands.add_parser("generate", help="write the generated Rust table and the same book as a file")
     generate.add_argument(
         "--check",
         action="store_true",
-        help="fail if the committed generated catalog is stale instead of writing it",
+        help="fail if either committed file is stale instead of writing them",
     )
     args = parser.parse_args(argv)
     try:
-        source = build()
-        if args.command == "generate":
-            if args.check:
-                current = GENERATED.read_text() if GENERATED.exists() else ""
-                if current != source:
-                    print(
-                        f"{GENERATED} is stale; run `python3 -m tools.pricing generate`",
-                        file=sys.stderr,
-                    )
-                    return 1
-                print(f"{GENERATED} is current")
-                return 0
-            write(source)
-            print(f"wrote {GENERATED.relative_to(Path.cwd()) if GENERATED.is_relative_to(Path.cwd()) else GENERATED}")
+        for path, text in build(stamp(datetime.now(timezone.utc))).items():
+            name = path.relative_to(ROOT)
+            if not args.check:
+                path.write_text(text)
+                print(f"wrote {name}")
+            elif not path.exists() or path.read_text() != text:
+                print(f"{name} is stale; run `python3 -m tools.pricing generate`", file=sys.stderr)
+                return 1
+            else:
+                print(f"{name} is current")
     except PricingError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

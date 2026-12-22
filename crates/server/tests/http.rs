@@ -1656,7 +1656,6 @@ async fn pricing_reports_the_compiled_catalog_and_the_projections() {
         pricing["catalog_version"],
         rosetta_pricing::pricing_version()
     );
-    assert!(rosetta_pricing::pricing_version().starts_with(rosetta_pricing::CATALOG_VERSION));
     // An opened projection is priced with the compiled catalog and calculator.
     assert_eq!(pricing["projection_version"], pricing["catalog_version"]);
     assert_eq!(pricing["sources"][0]["name"], "pydantic/genai-prices");
