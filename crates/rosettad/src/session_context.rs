@@ -167,6 +167,11 @@ fn record_of(
 }
 
 fn database(path: &Path, context: &DatabaseContext) -> ContextAnswer {
+    // The agent makes the file a moment before it first writes to it, and a
+    // lock of ours in that moment can make its write fail.
+    if path.metadata().is_ok_and(|file| file.len() == 0) {
+        return Err(ContextUnavailable::Uncounted);
+    }
     let InPlaceOutcome::Ready(reader) =
         open_in_place_bounded(path, DATABASE_BOUNDS).map_err(unreadable)?
     else {
@@ -493,6 +498,12 @@ mod tests {
             "and nothing is created"
         );
         assert!(!path.exists());
+        File::create(&path).unwrap();
+        assert_eq!(
+            database(&path, &CONTEXT),
+            Err(ContextUnavailable::Uncounted),
+            "its writer has not begun"
+        );
         let writer = rusqlite::Connection::open(&path).unwrap();
         writer
             .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE other (n INTEGER)")

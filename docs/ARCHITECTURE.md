@@ -5878,7 +5878,9 @@ The adapter says where the record is and what it means (`AgentAdapter::context_s
   and is `unreadable` when that takes longer than two seconds.
 - **A database** of the session's own, which is asked one statement each time, in place, by the
   bounded read-only door every live SQLite read goes through. An agent that holds it locked for more
-  than about two seconds makes it `unreadable`, and the caller may ask again.
+  than about two seconds makes it `unreadable`, and the caller may ask again. A file the agent has
+  made and not written to yet is `uncounted`, and is not opened: a lock in that moment can make the
+  agent's own first write fail.
 
 The record is found by name: the agent's root is walked by its layout and each file is asked for its
 session, as for session sources above. Of several records of one session the newest is read.
