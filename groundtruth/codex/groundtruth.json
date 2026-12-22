@@ -39,6 +39,14 @@
       "writer_version": "rust-v0.167.2@ce21072c90d32c40af7a55b60b2fb35c84a43a6a"
     },
     {
+      "generator": "writer-source openai/codex@rust-v0.179.0 codex-rs/protocol/src/{models.rs,openai_models.rs}; codex-rs/core/src/session/{mod.rs,compaction_replacement.rs}; codex-rs/core/src/context/{user_instructions.rs,world_state/tools.rs}; codex-rs/ext/skills/src/{render.rs,catalog_delta.rs}",
+      "agent_version": "0.179.0",
+      "evidence": "writer",
+      "path": "sources/0.179.0.writer.json",
+      "sha256": "2c54c03ef9f8a189c53e2415ffef2d71b3fd78c06c35fcdc22a80deee79b1a01",
+      "writer_version": "rust-v0.179.0"
+    },
+    {
       "generator": "tools.groundtruth farm 1",
       "agent_version": "0.149.1",
       "evidence": "fixture",
@@ -61,36 +69,104 @@
           "shape": {
             "kind": "object",
             "fields": {
-              "timestamp": {
-                "shape": {
-                  "kind": "string"
-                },
-                "required": true
-              },
               "ordinal": {
                 "shape": {
                   "kind": "number"
                 },
                 "required": false
               },
-              "type": {
-                "shape": {
-                  "kind": "string",
-                  "values": {
-                    "compacted": 0
-                  }
-                },
-                "required": true
-              },
               "payload": {
                 "shape": {
                   "kind": "object",
                   "fields": {
+                    "compaction_response_id": {
+                      "shape": {
+                        "kind": "string"
+                      },
+                      "required": false
+                    },
+                    "first_window_id": {
+                      "shape": {
+                        "kind": "string"
+                      },
+                      "required": false
+                    },
+                    "latest_token_usage_record": {
+                      "shape": {
+                        "kind": "object",
+                        "fields": {
+                          "response_id": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": true
+                          },
+                          "usage": {
+                            "shape": {
+                              "kind": "object",
+                              "fields": {
+                                "input_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "cached_input_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "cache_write_input_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "output_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "reasoning_output_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "total_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                }
+                              }
+                            },
+                            "required": true
+                          }
+                        }
+                      },
+                      "required": false
+                    },
+                    "mcp_resource_origins": {
+                      "shape": {
+                        "kind": "object",
+                        "fields": {}
+                      },
+                      "required": false
+                    },
                     "message": {
                       "shape": {
                         "kind": "string"
                       },
                       "required": true
+                    },
+                    "previous_window_id": {
+                      "shape": {
+                        "kind": "string"
+                      },
+                      "required": false
                     },
                     "replacement_history": {
                       "shape": {
@@ -112,31 +188,6 @@
                       },
                       "required": false
                     },
-                    "mcp_resource_origins": {
-                      "shape": {
-                        "kind": "object",
-                        "fields": {}
-                      },
-                      "required": false
-                    },
-                    "window_number": {
-                      "shape": {
-                        "kind": "number"
-                      },
-                      "required": false
-                    },
-                    "first_window_id": {
-                      "shape": {
-                        "kind": "string"
-                      },
-                      "required": false
-                    },
-                    "previous_window_id": {
-                      "shape": {
-                        "kind": "string"
-                      },
-                      "required": false
-                    },
                     "window_id": {
                       "shape": {
                         "kind": "any_of",
@@ -150,7 +201,28 @@
                         ]
                       },
                       "required": false
+                    },
+                    "window_number": {
+                      "shape": {
+                        "kind": "number"
+                      },
+                      "required": false
                     }
+                  }
+                },
+                "required": true
+              },
+              "timestamp": {
+                "shape": {
+                  "kind": "string"
+                },
+                "required": true
+              },
+              "type": {
+                "shape": {
+                  "kind": "string",
+                  "values": {
+                    "compacted": 0
                   }
                 },
                 "required": true
@@ -3600,6 +3672,94 @@
           "path": "response_item.payload (by payload.type)",
           "discriminator": "type",
           "record_types": {
+            "additional_tools": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "type": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "additional_tools": 0
+                      }
+                    },
+                    "required": true
+                  },
+                  "id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": false
+                  },
+                  "role": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true
+                  },
+                  "tools": {
+                    "shape": {
+                      "kind": "array",
+                      "items": {
+                        "kind": "object",
+                        "fields": {
+                          "type": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": true
+                          },
+                          "name": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": false
+                          },
+                          "description": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": false
+                          },
+                          "tools": {
+                            "shape": {
+                              "kind": "array",
+                              "items": {
+                                "kind": "object",
+                                "fields": {
+                                  "type": {
+                                    "shape": {
+                                      "kind": "string"
+                                    },
+                                    "required": false
+                                  },
+                                  "name": {
+                                    "shape": {
+                                      "kind": "string"
+                                    },
+                                    "required": true
+                                  },
+                                  "description": {
+                                    "shape": {
+                                      "kind": "string"
+                                    },
+                                    "required": false
+                                  }
+                                }
+                              }
+                            },
+                            "required": false
+                          }
+                        }
+                      }
+                    },
+                    "required": true
+                  }
+                }
+              },
+              "evidence": "writer"
+            },
             "agent_message": {
               "observed": 0,
               "shape": {
@@ -3676,6 +3836,38 @@
                   "encrypted_content": {
                     "shape": {
                       "kind": "string"
+                    },
+                    "required": true
+                  }
+                }
+              },
+              "evidence": "writer"
+            },
+            "configuration_update": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "type": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "configuration_update": 0
+                      }
+                    },
+                    "required": true
+                  },
+                  "reasoning": {
+                    "shape": {
+                      "kind": "object",
+                      "fields": {
+                        "effort": {
+                          "shape": {
+                            "kind": "string"
+                          },
+                          "required": false
+                        }
+                      }
                     },
                     "required": true
                   }
@@ -4100,6 +4292,15 @@
                     "shape": {
                       "kind": "object",
                       "fields": {
+                        "content_item_kinds": {
+                          "shape": {
+                            "kind": "array",
+                            "items": {
+                              "kind": "string"
+                            }
+                          },
+                          "required": false
+                        },
                         "create_time": {
                           "shape": {
                             "kind": "number"
@@ -4111,13 +4312,12 @@
                           "shape": {
                             "kind": "string"
                           },
-                          "required": true,
+                          "required": false,
                           "observed": 14
                         }
                       }
                     },
-                    "required": false,
-                    "observed": 14
+                    "required": false
                   },
                   "phase": {
                     "shape": {

@@ -1,0 +1,316 @@
+{
+  "format": "rosetta-groundtruth/1",
+  "agent": "codex",
+  "agent_version": "0.179.0",
+  "evidence": "writer",
+  "generator": "writer-source openai/codex@rust-v0.179.0 codex-rs/protocol/src/{models.rs,openai_models.rs}; codex-rs/core/src/session/{mod.rs,compaction_replacement.rs}; codex-rs/core/src/context/{user_instructions.rs,world_state/tools.rs}; codex-rs/ext/skills/src/{render.rs,catalog_delta.rs}",
+  "data_root": "~/.codex",
+  "writer_version": "rust-v0.179.0",
+  "streams": [
+    {
+      "id": "rollout",
+      "glob": "sessions/*/*/*/rollout-*.jsonl",
+      "file_format": "jsonl",
+      "discipline": "append_only",
+      "evidence": "writer",
+      "notes": "What a rollout says of the context window. https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/models.rs: ResponseItem::AdditionalTools holds the tool definitions sent with a request, a namespace of them as one entry whose tools are its members (an MCP server's namespace is mcp__server); InternalChatMessageMetadataPassthrough.content_item_kinds is one label for each entry of a message's content. Labels: model.base_instructions, model.instructions, permissions.*, environments.environment_context, multi_agent.*, collaboration_mode.instructions, plugins.*, hooks.additional_context, user.text, user.image, user.goal, exec.command_sessions, shell.user_command; skills.instructions, host_skills.instructions and skills.catalog are a list of skills (https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/ext/skills/src/render.rs, catalog_delta.rs: folders with a short name under '### Skill roots', then a line for each skill under '### Available skills' or '### Added or updated skills:'); tools.deferred_namespaces is a line for each namespace that is loaded when it is needed (https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/context/world_state/tools.rs); agents_md.instructions is the person's AGENTS.md, then the project's below '--- project-doc ---', its first line naming the folder (https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/context/user_instructions.rs, core/src/agents_md.rs). A compacted record's replacement_history is all of the history that goes on from it, the tool definitions included; where compaction_response_id is the response_id of latest_token_usage_record, that record is the usage of the request that wrote the summary (https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/session/compaction_replacement.rs). The token_count after it has last_token_usage 0 but for total_tokens, which is an estimate (https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/session/mod.rs recompute_token_usage); the next request's is a count again. model_context_window is effective_context_window_percent of the model's own window, 95 by default, and a compaction starts at nine tenths of that window or at a lower configured limit (https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/openai_models.rs). Order between two token_count events: what went into the request, what the model answered, then results of its calls that were done before the count was written. Read from the source at the tag; the order, and every label but the ones under ext/ and shell., seen in organic rollouts of 0.164 to 0.179 as structure only.",
+      "discriminator": "type",
+      "record_types": {
+        "compacted": {
+          "observed": 0,
+          "shape": {
+            "kind": "object",
+            "fields": {
+              "timestamp": {
+                "shape": {
+                  "kind": "string"
+                },
+                "required": true
+              },
+              "ordinal": {
+                "shape": {
+                  "kind": "number"
+                },
+                "required": false
+              },
+              "type": {
+                "shape": {
+                  "kind": "string",
+                  "values": {
+                    "compacted": 0
+                  }
+                },
+                "required": true
+              },
+              "payload": {
+                "shape": {
+                  "kind": "object",
+                  "fields": {
+                    "message": {
+                      "shape": {
+                        "kind": "string"
+                      },
+                      "required": true
+                    },
+                    "replacement_history": {
+                      "shape": {
+                        "kind": "array",
+                        "items": {
+                          "kind": "object",
+                          "fields": {}
+                        }
+                      },
+                      "required": false
+                    },
+                    "compaction_response_id": {
+                      "shape": {
+                        "kind": "string"
+                      },
+                      "required": false
+                    },
+                    "latest_token_usage_record": {
+                      "shape": {
+                        "kind": "object",
+                        "fields": {
+                          "response_id": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": true
+                          },
+                          "usage": {
+                            "shape": {
+                              "kind": "object",
+                              "fields": {
+                                "input_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "cached_input_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "cache_write_input_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "output_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "reasoning_output_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                },
+                                "total_tokens": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": true
+                                }
+                              }
+                            },
+                            "required": true
+                          }
+                        }
+                      },
+                      "required": false
+                    }
+                  }
+                },
+                "required": true
+              }
+            }
+          }
+        }
+      },
+      "facets": [
+        {
+          "id": "response-items",
+          "path": "response_item.payload (by payload.type)",
+          "discriminator": "type",
+          "record_types": {
+            "additional_tools": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "type": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "additional_tools": 0
+                      }
+                    },
+                    "required": true
+                  },
+                  "id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": false
+                  },
+                  "role": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true
+                  },
+                  "tools": {
+                    "shape": {
+                      "kind": "array",
+                      "items": {
+                        "kind": "object",
+                        "fields": {
+                          "type": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": true
+                          },
+                          "name": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": false
+                          },
+                          "description": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": false
+                          },
+                          "tools": {
+                            "shape": {
+                              "kind": "array",
+                              "items": {
+                                "kind": "object",
+                                "fields": {
+                                  "type": {
+                                    "shape": {
+                                      "kind": "string"
+                                    },
+                                    "required": false
+                                  },
+                                  "name": {
+                                    "shape": {
+                                      "kind": "string"
+                                    },
+                                    "required": true
+                                  },
+                                  "description": {
+                                    "shape": {
+                                      "kind": "string"
+                                    },
+                                    "required": false
+                                  }
+                                }
+                              }
+                            },
+                            "required": false
+                          }
+                        }
+                      }
+                    },
+                    "required": true
+                  }
+                }
+              }
+            },
+            "configuration_update": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "type": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "configuration_update": 0
+                      }
+                    },
+                    "required": true
+                  },
+                  "reasoning": {
+                    "shape": {
+                      "kind": "object",
+                      "fields": {
+                        "effort": {
+                          "shape": {
+                            "kind": "string"
+                          },
+                          "required": false
+                        }
+                      }
+                    },
+                    "required": true
+                  }
+                }
+              }
+            },
+            "message": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "type": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "message": 0
+                      }
+                    },
+                    "required": true
+                  },
+                  "role": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true
+                  },
+                  "content": {
+                    "shape": {
+                      "kind": "array",
+                      "items": {
+                        "kind": "object",
+                        "fields": {}
+                      }
+                    },
+                    "required": true
+                  },
+                  "internal_chat_message_metadata_passthrough": {
+                    "shape": {
+                      "kind": "object",
+                      "fields": {
+                        "content_item_kinds": {
+                          "shape": {
+                            "kind": "array",
+                            "items": {
+                              "kind": "string"
+                            }
+                          },
+                          "required": false
+                        }
+                      }
+                    },
+                    "required": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

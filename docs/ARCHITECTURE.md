@@ -5861,9 +5861,9 @@ parts in one order: `system`, `mcp`, `skills`, `instructions`, `conversation`.
   An agent's own division is an estimate; its reader sizes it to the count.
 - **A figure nobody gives is left out**, never 0. A part with no tokens, no count and no entries
   holds nothing.
-- **Names and numbers alone.** No text of a prompt, a reply, a tool's result or a file is in an
-  answer, an error or a log. The names were written by the agent and by programs it started, so
-  they are shown and nothing acts on them.
+- **Names and numbers alone**, and the line a tool or a skill has from its author. No text of a
+  prompt, a reply, a tool's result or a file is in an answer, an error or a log. The names were
+  written by the agent and by programs it started, so they are shown and nothing acts on them.
 - **A read grant for the session opens it**, as it opens the session's text (docs/AUTH.md §5.4).
 
 The adapter says where the record is and what it means (`AgentAdapter::context_source`,
@@ -5885,6 +5885,27 @@ When there is no reading. `unsupported` (not retryable): the daemon reads no win
 agent's records, or this session's are from before they told its parts. `missing`: the root holds no
 record of the session. `uncounted`: the model has not counted a request yet. `unreadable`: the
 record is there and could not be read. A session the daemon does not hold is 404.
+
+**Codex** (`crates/adapters/codex/src/context.rs`). A rollout never says the division, but it lets it
+be told: since 0.164 it holds the tool definitions sent with a request and a label for every text
+(`content_item_kinds`), and after each answer the model's own count of the request. What was recorded
+between two counts is what the window grew by, so no tokenizer is needed. Only pieces that came between
+the same two counts share what they grew it by, after their length; a picture takes what the texts
+beside it leave, reasoning is the count the model gives of it, and growth that nothing was recorded for
+is a row of its own, `overhead`. When a window holds less with no compaction, the reasoning goes first,
+since the model drops that once it has answered.
+
+A compaction's record holds all of the history that goes on from it, the tool definitions included, so
+a thread is read from its last one, and its summary has the size its own usage record gives. Until the
+next request the total is the agent's own estimate, which is told as the total and never taken for a
+count. The window is the one the agent reports, 95% of the model's own; it makes room at 90% of the
+model's own, so at 18/19 of the window. A lower limit in the person's config is not in the rollout.
+
+Tools that are loaded when they are needed stand under their MCP server, with the tokens of the line that
+names them. Skills are listed by where each comes from, a plugin's by the plugin's name; one whose place
+says neither has no scope. A thread from before 0.164 is `unsupported`. One that goes on from another
+rollout (`history_base`) is `unreadable` until its own first compaction, since what it began with is not
+in its file.
 
 Nothing is persisted: no schema, cursor or ledger frame changes, and the protocol stays 30. The
 TypeScript client has `sessionContext(sessionId)`; the Swift client has no call for it.

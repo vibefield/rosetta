@@ -16,6 +16,7 @@
 //! @atlas layer agents · domain normalize
 
 pub mod adapter;
+mod context;
 mod exec_program;
 mod html_artifacts;
 pub mod normalize;
