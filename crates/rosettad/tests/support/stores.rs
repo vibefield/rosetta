@@ -281,7 +281,7 @@ impl Daemon {
         request(&self.origin, "POST", path, Some(body))
     }
 
-    /// [`Daemon::post`] of a file whose exact text matters.
+    /// [`Daemon::post`] of a body of an exact text.
     pub fn post_text(&self, path: &str, body: &str) -> (u16, serde_json::Value) {
         exchange(&self.origin, "POST", path, Some(body))
     }
@@ -410,7 +410,8 @@ pub fn request(
     exchange(origin, method, path, text.as_deref())
 }
 
-fn exchange(
+/// [`request`] with a body of an exact text.
+pub fn exchange(
     origin: &str,
     method: &str,
     path: &str,

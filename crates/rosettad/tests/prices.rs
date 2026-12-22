@@ -6,7 +6,7 @@ mod support;
 
 use price_file::{model, price_file};
 use serde_json::{Value, json};
-use support::stores::{Daemon, Home};
+use support::stores::{Daemon, Home, exchange, meta_frames_until};
 
 #[path = "../../pricing/tests/price_file/mod.rs"]
 mod price_file;
@@ -35,6 +35,36 @@ fn priced(daemon: &Daemon) -> Value {
     })
 }
 
+/// Has the daemon take a price file, and returns the book in use once `/ws/meta`
+/// has said that what any session cost may be another figure.
+fn take(daemon: &Daemon, file: String) -> Value {
+    let origin = daemon.origin.clone();
+    let post = move || {
+        let (status, book) = exchange(&origin, "POST", "/api/pricing", Some(&file));
+        assert_eq!(status, 200, "{book}");
+    };
+    meta_frames_until(&daemon.origin, post, |seen| {
+        seen.iter().any(|frame| {
+            frame["mutation"]["type"] == "usage_moved"
+                && frame["mutation"]["root_session_id"].is_null()
+        })
+    });
+    daemon.get("/api/pricing")["book"].clone()
+}
+
+/// What a reader of that frame asks next, and the prices the answer names.
+fn spent(daemon: &Daemon) -> (i64, Value) {
+    let spend = daemon.get("/api/spend?since_ms=0");
+    let sessions = spend["sessions"].as_array().unwrap().iter();
+    let cost = sessions.map(|session| session["total"]["cost_micro_usd"].as_i64().unwrap());
+    (cost.sum(), spend["prices"].clone())
+}
+
+/// A book as `/api/spend` names it.
+fn named(book: &Value) -> Value {
+    json!({ "name": book["version"], "date": book["date"].as_str().unwrap()[..10] })
+}
+
 fn stored_cost(daemon: &Daemon) -> i64 {
     let projects = daemon.get("/api/projects");
     let id = projects["projects"][0]["id"].as_str().unwrap();
@@ -52,14 +82,14 @@ fn a_newer_price_file_prices_the_stored_rows_and_outlives_a_restart() {
     let built_in = priced(&daemon)["book"].clone();
     assert_eq!(built_in["built_in"], true, "{built_in}");
     assert_eq!(stored_cost(&daemon), COST);
+    assert_eq!(spent(&daemon), (COST, named(&built_in)));
 
     let twice = opus_times(1, 2);
-    let (status, book) = daemon.post_text("/api/pricing", &twice);
-    assert_eq!(status, 200, "{book}");
+    let book = take(&daemon, twice.clone());
     assert_eq!(book["built_in"], false);
     assert_ne!(book["date"], built_in["date"]);
-    assert_eq!(priced(&daemon)["book"], book);
     assert_eq!(stored_cost(&daemon), 2 * COST);
+    assert_eq!(spent(&daemon), (2 * COST, named(&book)));
     assert_eq!(std::fs::read_to_string(&kept).unwrap(), twice);
 
     // Ten times the price in use.
@@ -107,9 +137,8 @@ fn a_store_whose_load_was_interrupted_is_priced_again_too() {
     let on_disk = |line: &String| line.starts_with("milestone: cold-drained");
     assert!(said.iter().any(on_disk), "{said:?}");
 
-    let (status, book) = daemon.post_text("/api/pricing", &opus_times(1, 2));
-    assert_eq!(status, 200, "{book}");
-    assert_eq!(priced(&daemon)["book"], book);
+    let book = take(&daemon, opus_times(1, 2));
     assert_eq!(stored_cost(&daemon), 2 * COST);
+    assert_eq!(spent(&daemon), (2 * COST, named(&book)));
     assert!(daemon.interrupt().success());
 }

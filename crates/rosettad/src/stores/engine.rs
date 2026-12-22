@@ -1002,7 +1002,9 @@ pub(crate) fn run(
                     hub,
                 )?;
             }
-            store.reprice().map_err(|error| error.to_string())?;
+            if store.reprice().map_err(|error| error.to_string())? {
+                hub.usage_moved_all();
+            }
             for (identity, runner, _) in &mut runners {
                 if stop.load(Ordering::SeqCst) {
                     break;
