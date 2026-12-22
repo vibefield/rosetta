@@ -70,6 +70,9 @@ wire_enum!(GroupDerivation {
     ParentLinked,
     Ordered,
     Synthetic,
+    // A response's alone: another session made it, under the same native id,
+    // and this one holds a copy, as a fork does of its origin's replies.
+    Copied,
 });
 wire_enum!(CorrelationDerivation {
     NativeId,

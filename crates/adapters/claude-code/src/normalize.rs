@@ -1113,6 +1113,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
         .unwrap_or_default();
     let response =
         emit.response_projection(&line.message.id, &block_identities, fallback_first_block);
+    let copied = is_copy(line, emit.ctx.source_identity.as_deref());
     for ((row, _), block_index) in rows.iter_mut().zip(&response.block_indices) {
         row.group = Some(TimelineGroup {
             id: line.message.id.clone(),
@@ -1121,7 +1122,11 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
         });
         row.response = Some(ResponseGroup {
             id: line.message.id.clone(),
-            derivation: GroupDerivation::Native,
+            derivation: if copied {
+                GroupDerivation::Copied
+            } else {
+                GroupDerivation::Native
+            },
         });
         row.block_index = Some(*block_index);
     }
@@ -1140,7 +1145,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
         .usage
         .as_ref()
         .filter(|_| line.message.model != SYNTHETIC_MODEL)
-        .filter(|_| !is_copy(line, emit.ctx.source_identity.as_deref()))
+        .filter(|_| !copied)
         .map(|usage| (usage, snapshot(usage)));
     if let Some((_, (_, true))) = recorded {
         emit.drift(

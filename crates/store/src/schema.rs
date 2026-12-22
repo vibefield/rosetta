@@ -235,8 +235,10 @@ CREATE TABLE IF NOT EXISTS message (
   group_derivation TEXT NOT NULL CHECK (group_derivation IN
                     ('native','parent_linked','ordered','synthetic')),
   response_id    TEXT,
+  -- 'copied': another session made the reply. What stands up to a session's
+  -- last copied reply is not its own work, and no working time of it.
   response_derivation TEXT CHECK (response_derivation IS NULL OR response_derivation IN
-                    ('native','parent_linked','ordered','synthetic')),
+                    ('native','parent_linked','ordered','synthetic','copied')),
   block_index    INTEGER CHECK (block_index IS NULL OR block_index >= 0),
   type           TEXT NOT NULL CHECK (type IN
                     ('user','agent','thinking','collaboration','tool_use','notice','summary')),

@@ -1850,7 +1850,8 @@ user-facing semantic projection. These are deliberately different jobs:
 - Every entry belongs to a deterministic causal group classified as a human turn, agent cycle,
   parent invocation, system cycle, or synthetic group. Group and optional response derivation
   (`native`, `parent_linked`, `ordered`, or `synthetic`) prevents clients from presenting an
-  inferred boundary as exact source evidence.
+  inferred boundary as exact source evidence. A response can also be `copied`: another session
+  made it and this one holds a copy (counting rule 2, §4.1.3).
 
 Claude's single-block assistant records use their native `apiBlockIndex` when present
 (normalizer 36). One response can continue from a workflow transcript into an ordinary
@@ -2597,7 +2598,11 @@ its request count, when the agent reports one: Grok's `modelCalls`, Copilot's in
    else `forkedFrom.sessionId`, and in a subagent's file the line's own `sessionId`, which is
    otherwise the root whose folder holds the file. When the maker is another session the line
    carries no usage, no iteration sample and no unrecorded output, whichever file lands first and
-   after any restart. A resumed Grok subagent's file opens with the earlier one's turns, restamped
+   after any restart. Its rows say so (`response_derivation = 'copied'`), because its time is not
+   the fork's either: a fork's file opens with its origin's turns, so what stands up to a
+   session's last copied reply is no working time of it. (17 forks of 30 days, 2026-12-22: 463
+   hours with the copied turns, 140 without. Copied prompts and system lines often name no maker;
+   the mark on replies alone is 22 seconds off.) A resumed Grok subagent's file opens with the earlier one's turns, restamped
    and under its own session id; only their event id, `<session id>-<n>`, still names the maker.
    What is left for the store is one response twice inside a session tree, which
    no line says (older Claude Code subagent transcripts replay their parent's history): the

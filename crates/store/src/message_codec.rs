@@ -415,6 +415,7 @@ pub(crate) const fn derivation_name(value: GroupDerivation) -> &'static str {
         GroupDerivation::ParentLinked => "parent_linked",
         GroupDerivation::Ordered => "ordered",
         GroupDerivation::Synthetic => "synthetic",
+        GroupDerivation::Copied => "copied",
     }
 }
 
@@ -435,6 +436,7 @@ fn parse_derivation(value: &str) -> rusqlite::Result<GroupDerivation> {
         "parent_linked" => Ok(GroupDerivation::ParentLinked),
         "ordered" => Ok(GroupDerivation::Ordered),
         "synthetic" => Ok(GroupDerivation::Synthetic),
+        "copied" => Ok(GroupDerivation::Copied),
         _ => Err(invalid(format!("invalid group derivation {value:?}"))),
     }
 }

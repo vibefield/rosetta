@@ -377,6 +377,13 @@ fn assert_each_side_has_its_part(store: &Store) {
     assert_eq!(trees(store), [("fork".into(), 60), ("origin".into(), 960)]);
     let part = |side: &str, tokens| (side.into(), "Explore".into(), tokens);
     assert_eq!(parts(store), [part("fork", 40), part("origin", 800)]);
+    // The reply the fork took over stands in its part, marked as a copy.
+    let copied = "SELECT s.native_session_id FROM message m JOIN session s ON s.id = m.session_id
+                  JOIN session p ON p.id = s.parent_session_id
+                  WHERE m.response_derivation = 'copied' AND p.native_session_id = 'fork'";
+    let conn = store.conn();
+    let marked = conn.query_row(copied, [], |row| row.get::<_, String>(0));
+    assert_eq!(marked.unwrap(), "a1");
 }
 
 #[test]
