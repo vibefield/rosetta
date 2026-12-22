@@ -57,11 +57,21 @@ static BUILT_IN: Book = Book {
     version: OnceLock::new(),
 };
 
-static IN_USE: RwLock<&'static Book> = RwLock::new(&BUILT_IN);
+/// The price files this process has taken, the one in use last.
+static TAKEN: RwLock<Vec<&'static Book>> = RwLock::new(Vec::new());
 
 /// The book prices come from now.
 pub fn current() -> &'static Book {
-    *IN_USE.read().unwrap_or_else(PoisonError::into_inner)
+    let taken = TAKEN.read().unwrap_or_else(PoisonError::into_inner);
+    taken.last().copied().unwrap_or(&BUILT_IN)
+}
+
+/// The book of that [`Book::version`], if this process has used it: stored rows
+/// keep the prices of an earlier one until they are priced again.
+pub fn used(version: &str) -> Option<&'static Book> {
+    let taken = TAKEN.read().unwrap_or_else(PoisonError::into_inner);
+    let mut books = taken.iter().copied().chain([&BUILT_IN]);
+    books.find(|book| book.version() == version)
 }
 
 /// Puts a price file in use and returns it, or says why the book in use stays.
@@ -69,11 +79,14 @@ pub fn current() -> &'static Book {
 /// times a month, and every quote points into its book.
 pub fn adopt(text: &str, now_ms: i64) -> Result<&'static Book, String> {
     let book = Book::parse(text)?;
-    let mut in_use = IN_USE.write().unwrap_or_else(PoisonError::into_inner);
-    if book.replaces(*in_use, now_ms)? {
-        *in_use = Box::leak(Box::new(book));
+    let mut taken = TAKEN.write().unwrap_or_else(PoisonError::into_inner);
+    let in_use = taken.last().copied().unwrap_or(&BUILT_IN);
+    if !book.replaces(in_use, now_ms)? {
+        return Ok(in_use);
     }
-    Ok(*in_use)
+    let book: &'static Book = Box::leak(Box::new(book));
+    taken.push(book);
+    Ok(book)
 }
 
 impl Book {

@@ -2869,6 +2869,7 @@ transaction recomputes the cost columns from the stored facts and stamps the new
 took about 0.65 s for 327,520 usage rows on the 2026-09-11 corpus (diagnostic). A connection
 prices by the book it was bound to and stamps that book's version, so no rollup mixes two: a
 cold build that a new book overtakes finishes by its own and is priced again once it is live.
+Until then `/api/spend` prices what it reads beside the hour rows by their book too.
 
 **Pricing runs only for consumers that use it.** The general message decoder reads and
 validates stored facts without computing USD. Transcript pages, exact-row lookups, team

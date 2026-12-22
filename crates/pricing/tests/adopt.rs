@@ -4,7 +4,7 @@
 mod price_file;
 
 use price_file::{model, price_file};
-use rosetta_pricing::{Request, adopt, current, list_cost, pricing_version, resolve};
+use rosetta_pricing::{Request, adopt, current, list_cost, pricing_version, resolve, used};
 
 const NOW_MS: i64 = 4_070_908_800_000; // 2099-01-01
 
@@ -38,8 +38,12 @@ fn a_newer_book_prices_everything_from_then_on_and_a_refused_one_changes_nothing
         resolve("claude-opus-5").unwrap(),
         book.resolve("claude-opus-5").unwrap()
     ));
-    // Whoever holds the old book still prices by it.
+    // Whoever holds the old book still prices by it, and so does whoever finds
+    // rows of its version.
     assert_eq!(built_in.list_cost(&request), Ok(5_000_000_000_000));
+    assert!(std::ptr::eq(used(version).unwrap(), built_in));
+    assert!(std::ptr::eq(used(pricing_version()).unwrap(), book));
+    assert!(used("another").is_none());
 
     assert!(std::ptr::eq(adopt(&newer, NOW_MS).unwrap(), book));
     let older = adopt(&opus_input_at(1, 4_500_000), NOW_MS);

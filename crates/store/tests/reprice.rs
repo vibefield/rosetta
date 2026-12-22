@@ -7,7 +7,8 @@ use rosetta_core::rows::{
     RuntimeRow, SessionRole, SessionRow, SessionUsageRow, StreamState, TokenSnapshot,
 };
 use rosetta_pricing::pricing_version;
-use rosetta_store::{Batch, Store, pricing};
+use rosetta_store::spend::{SpendAsk, session_spend};
+use rosetta_store::{Batch, Store, pricing, queries};
 use serde_json::json;
 
 #[path = "../../pricing/tests/price_file/mod.rs"]
@@ -84,6 +85,25 @@ fn hours(store: &Store) -> Vec<(Option<f64>, i64)> {
     rows.unwrap().map(Result::unwrap).collect()
 }
 
+/// The session's whole cost as its hour rows have it, and as its records add up
+/// to it when it is split by kind, in millionths of a dollar.
+fn spent(store: &Store) -> [Option<i64>; 2] {
+    let session = queries::session(store.conn(), "s").unwrap().unwrap();
+    [false, true].map(|kinds| {
+        let ask = SpendAsk {
+            since: 0,
+            until: NOW_MS,
+            step: None,
+            kinds,
+            members: false,
+            worked: false,
+        };
+        let spend = session_spend(store.conn(), &session, "claude-code", &ask).unwrap();
+        assert_eq!(spend.window.cost_micro_usd, spend.total.cost_micro_usd);
+        spend.total.cost_micro_usd
+    })
+}
+
 fn priced_by(store: &Store) -> String {
     pricing::stored_version(store.conn()).unwrap().unwrap()
 }
@@ -103,7 +123,7 @@ fn an_open_store_prices_its_rows_by_the_new_book_and_no_store_ever_mixes_two() {
     let newer = price_file::price_file(1, |book| {
         price_file::model(book, "claude-opus-5")["periods"][0]["input"] = 4_000_000.into();
         let gpt_9 = json!({"provider": "openai", "id": "gpt-9", "name": "GPT-9",
-            "names": ["gpt-9"], "periods": [{"input": 2_000_000}]});
+            "names": ["gpt-9"], "periods": [{"input": 1_000_000}]});
         book["models"].as_array_mut().unwrap().push(gpt_9);
     });
     rosetta_pricing::adopt(&newer, NOW_MS).unwrap();
@@ -115,14 +135,16 @@ fn an_open_store_prices_its_rows_by_the_new_book_and_no_store_ever_mixes_two() {
     let by_the_old = [(Some(5.0), 0), (None, 1_000_000), (Some(5.0), 0)];
     assert_eq!(hours(&live), by_the_old);
     assert_eq!(priced_by(&live), old);
+    assert_eq!(spent(&live), [Some(10_000_000); 2]);
     cold.finish_bulk_load().unwrap();
     assert_eq!(hours(&cold), by_the_old[..2]);
     assert_eq!(priced_by(&cold), old);
 
     assert!(live.reprice().unwrap());
-    let by_the_new = [(Some(4.0), 0), (Some(2.0), 0), (Some(4.0), 0)];
+    let by_the_new = [(Some(4.0), 0), (Some(1.0), 0), (Some(4.0), 0)];
     assert_eq!(hours(&live), by_the_new);
     assert_eq!(priced_by(&live), pricing_version());
+    assert_eq!(spent(&live), [Some(9_000_000); 2]);
     apply(&mut live, vec![million(4, "claude-opus-5")]);
     assert_eq!(hours(&live)[3], (Some(4.0), 0));
     assert!(!live.reprice().unwrap());

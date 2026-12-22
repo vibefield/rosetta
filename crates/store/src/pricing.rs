@@ -98,6 +98,14 @@ pub fn stored_version(conn: &Connection) -> Result<Option<String>, StoreError> {
         .flatten())
 }
 
+/// The book the hour rows were priced by, so that what is worked out beside them
+/// in the same read is not priced by another.
+pub(crate) fn stored_book(conn: &Connection) -> Result<&'static Book, StoreError> {
+    let version = stored_version(conn)?;
+    let used = version.as_deref().and_then(rosetta_pricing::used);
+    Ok(used.unwrap_or_else(rosetta_pricing::current))
+}
+
 /// Re-price a complete projection whose rollup was computed with another
 /// book or calculator. One transaction re-folds `usage_bucket` from the stored
 /// usage facts and stamps the version. Returns whether it re-priced.

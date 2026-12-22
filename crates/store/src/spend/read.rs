@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rosetta_core::fold::HOUR_MS;
 use rosetta_core::rows::{Ms, SessionRow};
-use rosetta_pricing::{pico_to_micro, quote};
+use rosetta_pricing::{Book, pico_to_micro};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Row, params};
 
@@ -68,7 +68,7 @@ pub fn session_spend(
     ask: &SpendAsk,
 ) -> Result<SpendSession, StoreError> {
     let mut parts = members(conn, &session.id)?;
-    let mut read = Read::new(ask, &parts);
+    let mut read = Read::new(ask, pricing::stored_book(conn)?, &parts);
     read.hours(conn, &session.id)?;
     read.records(conn, &session.id)?;
     if ask.worked {
@@ -162,6 +162,8 @@ fn write_members(ask: &SpendAsk, parts: Vec<Part>, models: &[String]) -> Vec<Spe
 /// Reads a session's usage into cells.
 struct Read<'a> {
     ask: &'a SpendAsk,
+    /// The one the hour rows were priced by.
+    book: &'static Book,
     /// A member's place among the parts, by its session id.
     members: HashMap<String, usize>,
     total: Sum,
@@ -172,10 +174,11 @@ struct Read<'a> {
 }
 
 impl<'a> Read<'a> {
-    fn new(ask: &'a SpendAsk, parts: &[Part]) -> Self {
+    fn new(ask: &'a SpendAsk, book: &'static Book, parts: &[Part]) -> Self {
         let place = |(at, part): (usize, &Part)| (part.id.clone(), at);
         Self {
             ask,
+            book,
             members: parts.iter().enumerate().map(place).collect(),
             total: Sum::default(),
             models: Vec::new(),
@@ -220,7 +223,7 @@ impl<'a> Read<'a> {
         let mut records =
             records.query(params![root, ask.kinds, ask.since, ask.until, ask.step])?;
         while let Some(row) = records.next()? {
-            let sum = Sum::of_record(row)?;
+            let sum = Sum::of_record(self.book, row)?;
             if sum.is_nothing() {
                 continue;
             }
@@ -347,10 +350,10 @@ fn known(cost: Option<i64>, tokens: i64) -> Option<i64> {
 
 impl Sum {
     /// A row of [`usage_sql::TREE_RECORDS`].
-    fn of_record(row: &Row<'_>) -> rusqlite::Result<Self> {
+    fn of_record(book: &'static Book, row: &Row<'_>) -> rusqlite::Result<Self> {
         let tokens = tokens(row, 5)?;
         let request = pricing::request(|at| row.get_ref(at + 2).unwrap_or(ValueRef::Null));
-        let quote = request.and_then(|request| quote(&request).ok());
+        let quote = request.and_then(|request| book.quote(&request).ok());
         Ok(Self {
             tokens,
             costs: quote.map_or([None; 5], |quote| quote.by_kind.map(Some)),

@@ -16,7 +16,7 @@ mod catalog;
 #[rustfmt::skip]
 mod generated;
 
-pub use book::{Book, adopt, current};
+pub use book::{Book, adopt, current, used};
 pub use catalog::{
     Constraint, Model, Period, PicoUsd, Prices, Rate, RouteRule, Source, TierRule, TierStep,
 };
