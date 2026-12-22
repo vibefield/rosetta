@@ -2904,6 +2904,13 @@ window by model and, when asked, in steps, by member, by kind and with its worki
   left out and `truncated` says so, also when a named session was not found and may be in it;
   with none built the answer is 503 `not_ready`. The route spans sessions, so a grant never
   opens it.
+- *What it costs:* one statement reads the hour rows of a whole tree and one the records of its
+  cut hours, however many subagents it has. On 30 days of sessions (a 1.3 GB store for Claude
+  Code) a usual session's totals take 0.2 ms, and those of the largest tree, 3,446 members and
+  49,665 records, 20 ms; its last day in 5-minute steps 28 ms. The split by kind reads every
+  record of a session's whole life, about 3 µs each, and working time every message row, about
+  1 µs each: together 4 ms for a usual session and 0.2 s for one with 50,000 records. A reader
+  that asks for them after each `usage_moved` should wait longer as its session grows.
 
 **`usage_moved` on `/ws/meta` (protocol 31).** It names a root session whose usage, or the cost
 of it, is another figure now, its subagents' included. It carries no figure: a reader asks
