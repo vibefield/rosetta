@@ -13,7 +13,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rosetta_adapter_support::AgentAdapter;
 use rosetta_adapter_support::adapter::{InputCandidate, InputEncoding, InputSource};
@@ -42,6 +42,11 @@ const DATABASE_BOUNDS: Bounds = Bounds {
     stalls: 1,
     pause: Duration::from_millis(50),
 };
+
+/// A compressed transcript is decoded before any of it can be read, and one
+/// that takes longer than this is given up on. An agent compresses only those
+/// it no longer writes to.
+const DECODING: Duration = Duration::from_secs(2);
 
 /// Agent kind, the identity string of its root, and its own id for the
 /// session.
@@ -97,7 +102,7 @@ impl SessionContexts {
                 };
                 let slot = self.slot((kind.to_owned(), data_root.to_owned(), session.to_owned()));
                 let mut kept = slot.lock().expect("session context poisoned");
-                transcript(&root, &input, context, &mut kept)
+                transcript(&root, &input, context, DECODING, &mut kept)
             }
         }
     }
@@ -178,6 +183,7 @@ fn transcript(
     root: &Path,
     input: &InputSource,
     context: &TranscriptContext,
+    decoding: Duration,
     kept: &mut Option<Kept>,
 ) -> ContextAnswer {
     // Opening a compressed transcript decodes all of it.
@@ -186,8 +192,9 @@ fn transcript(
     {
         return kept.fold.answer();
     }
+    let began = Instant::now();
     let opened = input
-        .open(root, || false)
+        .open(root, || began.elapsed() >= decoding)
         .map_err(unreadable)?
         .ok_or(ContextUnavailable::Missing)?;
     let mut file = opened.file;
@@ -289,6 +296,7 @@ fn last_fill(
 mod tests {
     use std::io::Write;
 
+    use rosetta_capture::FrameCompressor;
     use rosetta_core::context::{ContextPart, ContextReading};
     use tempfile::TempDir;
 
@@ -362,7 +370,8 @@ mod tests {
 
         /// The sum, and how many lines this record's fold was shown.
         fn ask(&mut self) -> (u64, u64) {
-            let answer = transcript(self.root.path(), &self.input, &SUMS, &mut self.kept).unwrap();
+            let root = self.root.path();
+            let answer = transcript(root, &self.input, &SUMS, DECODING, &mut self.kept).unwrap();
             (answer.used_tokens, answer.window_tokens)
         }
     }
@@ -441,10 +450,25 @@ mod tests {
         std::fs::rename(&other, record.path()).unwrap();
         assert_eq!(record.ask(), (32, 4));
         std::fs::rename(record.path(), &other).unwrap();
+        let root = record.root.path();
         assert_eq!(
-            transcript(record.root.path(), &record.input, &SUMS, &mut record.kept),
+            transcript(root, &record.input, &SUMS, DECODING, &mut record.kept),
             Err(ContextUnavailable::Missing)
         );
+    }
+
+    #[test]
+    fn a_compressed_transcript_is_read_and_not_waited_for_long() {
+        let mut record = Record::new("");
+        let frame = FrameCompressor::new(1).unwrap().frame(b"1\nfill\n2\n3\n");
+        std::fs::write(record.path(), frame.unwrap()).unwrap();
+        record.input.segments[0].candidates[0].encoding = InputEncoding::Zstd;
+        let ask = |decoding| {
+            let root = record.root.path();
+            transcript(root, &record.input, &SUMS, decoding, &mut None)
+        };
+        assert_eq!(ask(DECODING), Ok(reading(5, 3)));
+        assert_eq!(ask(Duration::ZERO), Err(ContextUnavailable::Unreadable));
     }
 
     #[test]

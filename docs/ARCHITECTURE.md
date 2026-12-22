@@ -5873,7 +5873,9 @@ The adapter says where the record is and what it means (`AgentAdapter::context_s
   compaction): nothing before such a line is in the window. The daemon looks for the last one from
   the file's end and begins there. It keeps the fold and where it had read to, in memory, for the 32
   sessions asked last, so the next ask reads what is new. A file that was replaced, or is shorter
-  than what was read of it, begins again. A last line that is not whole waits for the next ask.
+  than what was read of it, begins again. A last line that is not whole waits for the next ask. A
+  compressed transcript, which an agent no longer writes to, is decoded into a temporary file first,
+  and is `unreadable` when that takes longer than two seconds.
 - **A database** of the session's own, which is asked one statement each time, in place, by the
   bounded read-only door every live SQLite read goes through. An agent that holds it locked for more
   than about two seconds makes it `unreadable`, and the caller may ask again.
