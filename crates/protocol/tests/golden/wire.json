@@ -1703,7 +1703,8 @@
             {
               "holds": [
                 {
-                  "name": "draw"
+                  "name": "draw",
+                  "path": "/srv/agent/plugins/figures/skills/draw/SKILL.md"
                 }
               ],
               "kind": "skills",
@@ -1714,7 +1715,8 @@
             {
               "holds": [
                 {
-                  "name": "find-a-word"
+                  "name": "find-a-word",
+                  "path": "/srv/agent/skills/find-a-word/SKILL.md"
                 }
               ],
               "kind": "skills",
@@ -1725,7 +1727,8 @@
             {
               "holds": [
                 {
-                  "name": "release"
+                  "name": "release",
+                  "path": "/srv/work/app/.agents/skills/release/SKILL.md"
                 }
               ],
               "kind": "skills",

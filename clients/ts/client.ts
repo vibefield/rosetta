@@ -465,8 +465,8 @@ export class RosettaClient {
   }
 
   /** What the session's context window held at its model's last request, part
-   * by part, in names and numbers. The daemon reads it from the agent's own
-   * record when it is asked. `unavailable` says why in one word, and
+   * by part, in names, paths and numbers. The daemon reads it from the agent's
+   * own record when it is asked. `unavailable` says why in one word, and
    * `retryable` whether a later call may be answered. */
   sessionContext(sessionId: string, signal?: AbortSignal): Promise<SessionContextResponse> {
     return this.request(`/api/sessions/${encodeURIComponent(sessionId)}/context`, withSignal(signal));

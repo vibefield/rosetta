@@ -830,7 +830,7 @@ fn session_context() -> SessionContextResponse {
         state: Some(state),
         ..context_entry(Server, name, None)
     };
-    let skills = |name: &str, scope, tokens, held: &[&str]| ContextEntry {
+    let skills = |name: &str, scope, tokens, folder: Option<&str>, held: &[&str]| ContextEntry {
         scope: Some(scope),
         holds: Some(
             held.iter()
@@ -838,6 +838,7 @@ fn session_context() -> SessionContextResponse {
                     name: (*name).into(),
                     tokens: None,
                     about: None,
+                    path: folder.map(|folder| format!("{folder}/{name}/SKILL.md")),
                 })
                 .collect(),
         ),
@@ -874,11 +875,13 @@ fn session_context() -> SessionContextResponse {
                                     name: "list_boards".into(),
                                     tokens: Some(240),
                                     about: Some("Every board, with who made it".into()),
+                                    path: None,
                                 },
                                 ContextItem {
                                     name: "read_board".into(),
                                     tokens: Some(400),
                                     about: None,
+                                    path: None,
                                 },
                             ]),
                             ..context_entry(Server, "boards", Some(640))
@@ -893,11 +896,36 @@ fn session_context() -> SessionContextResponse {
                     ContextPartId::Skills,
                     900,
                     vec![
-                        skills("agent", ContextScope::Agent, Some(420), &["review", "loop"]),
-                        skills("figures", ContextScope::Plugin, Some(280), &["draw"]),
-                        skills("user", ContextScope::User, Some(200), &["find-a-word"]),
-                        // Held back until it is asked for: a name, and no figure.
-                        skills("project", ContextScope::Project, None, &["release"]),
+                        // Built in: there is no file to name.
+                        skills(
+                            "agent",
+                            ContextScope::Agent,
+                            Some(420),
+                            None,
+                            &["review", "loop"],
+                        ),
+                        skills(
+                            "figures",
+                            ContextScope::Plugin,
+                            Some(280),
+                            Some("/srv/agent/plugins/figures/skills"),
+                            &["draw"],
+                        ),
+                        skills(
+                            "user",
+                            ContextScope::User,
+                            Some(200),
+                            Some("/srv/agent/skills"),
+                            &["find-a-word"],
+                        ),
+                        // Held back until it is asked for: no figure.
+                        skills(
+                            "project",
+                            ContextScope::Project,
+                            None,
+                            Some("/srv/work/app/.agents/skills"),
+                            &["release"],
+                        ),
                     ],
                 ),
                 part(

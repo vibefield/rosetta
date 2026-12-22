@@ -11,4 +11,10 @@ tokens?: number,
 /**
  * What it does, in its author's own line.
  */
-about?: string, };
+about?: string, 
+/**
+ * A skill's own file, by its absolute path. Absent: it is a tool, or
+ * nobody says where the skill lies. Nobody looked whether a file stands
+ * there.
+ */
+path?: string, };

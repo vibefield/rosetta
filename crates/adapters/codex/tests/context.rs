@@ -4,6 +4,8 @@
 //! Every reading a test takes is checked to close: its parts add up to the
 //! count, and no row holds more than its own figure.
 
+use std::path::Path;
+
 use rosetta_adapter_codex::CodexAdapter;
 use rosetta_adapter_support::adapter::AgentAdapter;
 use rosetta_adapter_support::context::{ContextFold, ContextRecord, LINE_HEAD, TranscriptContext};
@@ -11,6 +13,8 @@ use rosetta_core::context::{ContextPart, ContextPartId, ContextReading, ContextU
 use serde_json::{Value, json};
 
 const WINDOW: u64 = 258_400;
+/// The folder the agent keeps its data in.
+const ROOT: &str = "/home/someone/.codex";
 
 fn source() -> &'static TranscriptContext {
     match &CodexAdapter.context_source().unwrap().record {
@@ -84,7 +88,7 @@ struct Thread {
 impl Thread {
     fn new() -> Self {
         Self {
-            fold: (source().fold)(),
+            fold: (source().fold)(Path::new(ROOT)),
             running: 0,
         }
     }
@@ -188,6 +192,15 @@ fn outline(reading: &ContextReading, id: ContextPartId) -> Vec<String> {
                 items.collect::<Vec<_>>().join(", ")
             )
         })
+        .collect()
+}
+
+/// What a part's entries hold by name, each with its file.
+fn files(reading: &ContextReading, id: ContextPartId) -> Vec<(&str, Option<&str>)> {
+    let entries = part(reading, id).entries.iter();
+    entries
+        .flat_map(|entry| entry.holds.iter().flatten())
+        .map(|item| (&*item.name, item.path.as_deref()))
         .collect()
 }
 
@@ -574,30 +587,78 @@ fn a_window_that_holds_less_loses_its_reasoning_first() {
 
 #[test]
 fn instruction_files_are_told_by_where_they_are() {
+    // After a compaction too.
     let file = |head: &str, text: &str| {
         let whole = format!("{head}\n\n<INSTRUCTIONS>\n{text}\n</INSTRUCTIONS>");
-        let mut thread = Thread::opened();
+        let mut thread = Thread::new();
         thread
+            .add(&compacted("r9"))
+            .count(2_000, 0, 0)
             .add(&said("user", &[("agents_md.instructions", &whole)]))
-            .count(2_400, 0, 0);
+            .count(3_000, 0, 0);
         let reading = thread.read();
         let entries = &part(&reading, ContextPartId::Instructions).entries;
         let tokens = entries.iter().map(|entry| entry.tokens.unwrap());
         assert_eq!(tokens.sum::<u64>(), 1_000);
         outline(&reading, ContextPartId::Instructions)
     };
+    let yours = format!("User {}: ", Path::new(ROOT).join("AGENTS.md").display());
     let project = "# AGENTS.md instructions for /work/app for one";
     let own = "Be brief.";
     let both = "Be brief.\n\n--- project-doc ---\n\nBuild with make.";
     assert_eq!(
         file(project, both),
-        ["User AGENTS.md: ", "Project /work/app for one/AGENTS.md: "]
+        [&*yours, "Project /work/app for one/AGENTS.md: "]
     );
     assert_eq!(
         file(project, own),
         ["Project /work/app for one/AGENTS.md: "]
     );
-    assert_eq!(file("# AGENTS.md instructions", own), ["User AGENTS.md: "]);
+    assert_eq!(file("# AGENTS.md instructions", own), [yours]);
+}
+
+#[test]
+fn a_skill_names_its_own_file_and_a_tool_has_none() {
+    let list = "### Skill roots
+- `r0` = `/home/me/.agents/skills`
+- `r1` = `C:/work/app/.agents/skills`
+### Available skills
+- draft [new]: Drafts it (file: /etc/codex/skills/draft/SKILL.md)
+- sort: Sorts (file: r0/older/sort/SKILL.md)
+- sort: Sorts better (file: r0/sort/SKILL.md)
+- sort [r0]: Sorts better
+- figures:draw [r1]: Draws a figure
+- print: (file: D:\\skills\\print\\SKILL.md)
+- find [r9]: In a folder nobody named
+- keep: In one too (file: r9/keep/SKILL.md)
+- plain: No file is told
+";
+    let mut thread = Thread::opened();
+    thread
+        .add(&said("developer", &[("skills.catalog", list)]))
+        .add(&said(
+            "developer",
+            &[("tools.deferred_namespaces", NAMESPACES)],
+        ))
+        .count(3_000, 0, 0);
+    let reading = thread.read();
+    assert_eq!(
+        files(&reading, ContextPartId::Skills),
+        [
+            ("draft", Some("/etc/codex/skills/draft/SKILL.md")),
+            ("sort", Some("/home/me/.agents/skills/older/sort/SKILL.md")),
+            ("sort", Some("/home/me/.agents/skills/sort/SKILL.md")),
+            ("draw", Some("C:/work/app/.agents/skills/draw/SKILL.md")),
+            ("print", Some("D:\\skills\\print\\SKILL.md")),
+            ("find", None),
+            ("keep", None),
+            ("plain", None),
+        ]
+    );
+    assert_eq!(
+        files(&reading, ContextPartId::Mcp),
+        [("files", None), ("mail", None)]
+    );
 }
 
 #[test]

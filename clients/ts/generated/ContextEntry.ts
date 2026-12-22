@@ -10,8 +10,8 @@ import type { ContextServerState } from "./ContextServerState";
 export type ContextEntry = { kind: ContextEntryKind, 
 /**
  * A section's id (`builtin-tools`, `system-prompt`, `tool-results`, …), a
- * server's or a plugin's own name, a file's path. Skills of no plugin are
- * named by their `scope`.
+ * server's or a plugin's own name, a file's absolute path. Skills of no
+ * plugin are named by their `scope`.
  */
 name: string, 
 /**

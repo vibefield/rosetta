@@ -10,14 +10,15 @@
 //! A compaction's record holds all of the history that goes on from it, so
 //! nothing before it is in the window.
 //!
-//! What is kept of a line is lengths, and names from the lists of tools,
-//! skills and instruction files. The labels and the tool definitions are in
-//! the rollouts of 0.164 and later
+//! What is kept of a line is lengths, and names and paths from the lists of
+//! tools, skills and instruction files. The labels and the tool definitions
+//! are in the rollouts of 0.164 and later
 //! (`groundtruth/codex/sources/0.179.0.writer.json`).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::iter;
+use std::path::{Path, PathBuf};
 
 use rosetta_adapter_support::context::{
     ContextAnswer, ContextFold, ContextRecord, ContextSource, LINE_HEAD, TranscriptContext,
@@ -26,6 +27,7 @@ use rosetta_core::context::{
     ContextEntry, ContextEntryKind, ContextItem, ContextPart, ContextPartId, ContextReading,
     ContextScope, ContextUnavailable,
 };
+use rosetta_core::ids::has_drive_root;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -34,7 +36,7 @@ pub static SOURCE: ContextSource = ContextSource {
     session_of: |path| crate::storage::named_path(path)?.session,
     record: ContextRecord::Transcript(TranscriptContext {
         fills: |head| types(&String::from_utf8_lossy(head)).next() == Some("compacted"),
-        fold: || Box::new(Window::default()),
+        fold: |home| Box::new(Window::new(home)),
     }),
 };
 
@@ -100,8 +102,8 @@ struct Row {
     part: ContextPartId,
     /// `None`: words of the part that belong to none of its entries.
     entry: Option<Entry>,
-    /// One thing the entry holds, and its author's line on it.
-    item: Option<(String, Option<String>)>,
+    /// One thing the entry holds.
+    item: Option<ContextItem>,
     tokens: u64,
 }
 
@@ -117,6 +119,8 @@ struct Piece {
 
 #[derive(Clone)]
 struct Window {
+    /// The folder the agent keeps its data in.
+    home: PathBuf,
     rows: Vec<Row>,
     /// Recorded since the last count, oldest first.
     pending: Vec<Piece>,
@@ -135,8 +139,8 @@ struct Window {
     roots: BTreeMap<String, String>,
 }
 
-impl Default for Window {
-    fn default() -> Self {
+impl Window {
+    fn new(home: &Path) -> Self {
         let section = |(part, name): (ContextPartId, &str)| Row {
             part,
             entry: Some((ContextEntryKind::Section, name.to_owned(), None)),
@@ -144,6 +148,7 @@ impl Default for Window {
             tokens: 0,
         };
         Self {
+            home: home.to_owned(),
             rows: SECTIONS.map(section).into(),
             pending: Vec::new(),
             size: 0,
@@ -204,7 +209,7 @@ impl Window {
         *self = Self {
             size: self.size,
             counted: self.counted,
-            ..Self::default()
+            ..Self::new(&self.home)
         };
         for item in compacted.replacement_history.iter().flatten() {
             self.item(item);
@@ -300,14 +305,14 @@ impl Window {
             return self.push(Section::BuiltinTools, Some(size(tool)), false);
         };
         let mut rest = size(tool);
-        for held in tool["tools"].as_array().into_iter().flatten() {
-            let (name, about) = (word(held, "name"), word(held, "description"));
-            let row = self.server(server, Some((&*name, &*about)));
-            self.push(row, Some(size(held)), false);
-            rest -= size(held);
+        for one in tool["tools"].as_array().into_iter().flatten() {
+            let (name, about) = (word(one, "name"), word(one, "description"));
+            let row = self.server(server, Some(held(&name, &about)));
+            self.push(row, Some(size(one)), false);
+            rest -= size(one);
         }
         let about = word(tool, "description");
-        let row = self.server(server, own.map(|name| (name, &*about)));
+        let row = self.server(server, own.map(|name| held(name, &about)));
         self.push(row, Some(rest), false);
     }
 
@@ -320,7 +325,7 @@ impl Window {
             };
             let (name, about) = entry.split_once(": ").unwrap_or((entry, ""));
             let row = match server_of(name) {
-                Some((server, own)) => self.server(server, own.map(|name| (name, about))),
+                Some((server, own)) => self.server(server, own.map(|name| held(name, about))),
                 None => Section::BuiltinTools.into(),
             };
             let tokens = line.len() as f64 / bytes_per_token::TEXT;
@@ -363,32 +368,48 @@ impl Window {
         self.push(row, Some(around), false);
     }
 
-    /// `plugin:name: what it does (file: r0/name/SKILL.md)`, or
-    /// `name [r0]: what it does`, where `r0` is a folder's short name. Answers
-    /// the skill's row, and the length of what it says it does.
+    /// `plugin:name: what it does (file: r0/name/SKILL.md)`, or that same
+    /// file as `plugin:name [r0]: what it does`, where `r0` is a folder's
+    /// short name. Answers the skill's row, and the length of what it says it
+    /// does.
     fn skill(&mut self, line: &str) -> (usize, usize) {
         let (head, said) = line.split_once(": ").unwrap_or((line, ""));
         let (head, short) = head.split_once(" [").unwrap_or((head, ""));
-        let (about, file) = said.rsplit_once("(file: ").unwrap_or((said, short));
-        let (short, rest) = file
-            .split_once('/')
-            .unwrap_or((file.trim_end_matches(']'), ""));
-        let path = match self.roots.get(short) {
-            Some(folder) => format!("{folder}/{rest}"),
-            None => file.to_owned(),
+        let (about, file) = said.rsplit_once("(file: ").unwrap_or((said, ""));
+        let (plugin, name) = match head.split_once(':') {
+            Some((plugin, name)) => (Some(plugin), name),
+            None => (None, head),
         };
-        let (name, entry) = match head.split_once(':') {
-            Some((plugin, name)) => (name, (plugin, Some(ContextScope::Plugin))),
-            None => (head, scope_of(&path)),
+        let path = short
+            .strip_suffix(']')
+            .and_then(|short| self.whole(&format!("{short}/{name}/SKILL.md")))
+            .or_else(|| self.whole(file.trim_end_matches(')')));
+        let (source, scope) = match plugin {
+            Some(plugin) => (plugin, Some(ContextScope::Plugin)),
+            None => scope_of(path.as_deref().unwrap_or_default()),
         };
-        let (source, scope) = entry;
         let entry = (ContextEntryKind::Skills, source.to_owned(), scope);
-        let row = self.row(ContextPartId::Skills, Some(entry), Some((name, about)));
+        let skill = ContextItem {
+            path,
+            ..held(name, about)
+        };
+        let row = self.row(ContextPartId::Skills, Some(entry), Some(skill));
         (row, about.len())
     }
 
+    /// The absolute path of one that may begin with a folder's short name.
+    /// `None`: no folder goes by that name.
+    fn whole(&self, path: &str) -> Option<String> {
+        let below = path
+            .split_once('/')
+            .and_then(|(short, rest)| Some(format!("{}/{rest}", self.roots.get(short)?)));
+        let path = below.unwrap_or_else(|| path.to_owned());
+        (path.starts_with('/') || has_drive_root(&path)).then_some(path)
+    }
+
     /// The instruction files, which the agent joins into one text: the
-    /// person's own, then the project's below a line that says so.
+    /// person's own, then the project's below a line that says so. Of where
+    /// they were read from it names only the folder the session works in.
     fn files(&mut self, text: &str) {
         let head = text.lines().next().unwrap_or_default();
         let folder = head.strip_prefix("# AGENTS.md instructions for ");
@@ -397,26 +418,23 @@ impl Window {
             (None, Some(_)) => ("", text),
             (None, None) => (text, ""),
         };
-        let path = folder.map_or_else(String::new, |folder| format!("{folder}/"));
+        let own_path = self.home.join("AGENTS.md").display().to_string();
+        let folder = folder.map_or_else(String::new, |folder| format!("{folder}/"));
         for (text, path, scope) in [
-            (own, "", ContextScope::User),
-            (project, &*path, ContextScope::Project),
+            (own, own_path, ContextScope::User),
+            (project, format!("{folder}AGENTS.md"), ContextScope::Project),
         ] {
             if text.is_empty() {
                 continue;
             }
-            let entry = (
-                ContextEntryKind::File,
-                format!("{path}AGENTS.md"),
-                Some(scope),
-            );
+            let entry = (ContextEntryKind::File, path, Some(scope));
             let row = self.row(ContextPartId::Instructions, Some(entry), None);
             let tokens = text.len() as f64 / bytes_per_token::TEXT;
             self.push(row, Some(tokens), false);
         }
     }
 
-    fn server(&mut self, name: &str, item: Option<(&str, &str)>) -> usize {
+    fn server(&mut self, name: &str, item: Option<ContextItem>) -> usize {
         let entry = (ContextEntryKind::Server, name.to_owned(), None);
         self.row(ContextPartId::Mcp, Some(entry), item)
     }
@@ -425,24 +443,20 @@ impl Window {
         &mut self,
         part: ContextPartId,
         entry: Option<Entry>,
-        item: Option<(&str, &str)>,
+        item: Option<ContextItem>,
     ) -> usize {
         let same = |row: &Row| {
             row.part == part
                 && row.entry == entry
-                && row.item.as_ref().map(|(name, _)| &**name) == item.map(|(name, _)| name)
+                && row.item.as_ref().map(which) == item.as_ref().map(which)
         };
         if let Some(at) = self.rows.iter().position(same) {
             return at;
         }
-        let line = |about: &str| {
-            let line = about.trim_start().lines().next()?.trim_end();
-            Some(line.to_owned())
-        };
         self.rows.push(Row {
             part,
             entry,
-            item: item.map(|(name, about)| (name.to_owned(), line(about))),
+            item,
             tokens: 0,
         });
         self.rows.len() - 1
@@ -593,11 +607,10 @@ impl Window {
             });
             let entry = &mut entries[at];
             entry.tokens = entry.tokens.map(|sum| sum + row.tokens);
-            if let Some((name, about)) = &row.item {
+            if let Some(item) = &row.item {
                 entry.holds.get_or_insert_default().push(ContextItem {
-                    name: name.clone(),
                     tokens: Some(row.tokens),
-                    about: about.clone(),
+                    ..item.clone()
                 });
             }
         }
@@ -617,6 +630,23 @@ fn server_of(name: &str) -> Option<(&str, Option<&str>)> {
         Some((server, tool)) => (server, Some(tool)),
         None => (name, None),
     })
+}
+
+/// A tool or a skill, with the first line of what its author says of it.
+fn held(name: &str, about: &str) -> ContextItem {
+    let line = about.trim_start().lines().next();
+    ContextItem {
+        name: name.to_owned(),
+        tokens: None,
+        about: line.map(|line| line.trim_end().to_owned()),
+        path: None,
+    }
+}
+
+/// What tells it from the entry's others: two folders may each have a skill
+/// of one name.
+fn which(item: &ContextItem) -> (&str, Option<&str>) {
+    (&item.name, item.path.as_deref())
 }
 
 /// `` `r0` = `/folder` ``

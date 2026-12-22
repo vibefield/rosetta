@@ -212,9 +212,9 @@ fn transcript(
     let from = before.as_ref().map_or(0, |kept| kept.next);
     let filled = last_fill(&mut file, from..length, context.fills).map_err(unreadable)?;
     let (mut fold, next) = match (filled, before) {
-        (Some(at), _) => ((context.fold)(), at),
+        (Some(at), _) => ((context.fold)(root), at),
         (None, Some(kept)) => (kept.fold, kept.next),
-        (None, None) => ((context.fold)(), 0),
+        (None, None) => ((context.fold)(root), 0),
     };
     let next = whole_lines(file, next, MAX_RAW_RECORD_BYTES, fold.as_mut())?;
     let kept = kept.insert(Kept {
@@ -341,7 +341,7 @@ mod tests {
 
     const SUMS: TranscriptContext = TranscriptContext {
         fills: |head| head == b"fill",
-        fold: || Box::new(Sum::default()),
+        fold: |_| Box::new(Sum::default()),
     };
 
     struct Record {

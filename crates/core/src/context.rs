@@ -3,9 +3,9 @@
 //! into the five parts below, keeps the agent's own names, and closes on the
 //! model's own count.
 //!
-//! Names and numbers alone: no text of a prompt, a reply, a tool's result or
-//! a file. A program the agent started could have written any of them, so
-//! they are shown and nothing acts on them.
+//! Names, paths and numbers alone: no text of a prompt, a reply, a tool's
+//! result or a file. A program the agent started could have written any of
+//! them, so they are shown and nothing acts on them.
 
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +71,12 @@ pub struct ContextItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub about: Option<String>,
+    /// A skill's own file, by its absolute path. Absent: it is a tool, or
+    /// nobody says where the skill lies. Nobody looked whether a file stands
+    /// there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub path: Option<String>,
 }
 
 /// One thing in a part.
@@ -79,8 +85,8 @@ pub struct ContextItem {
 pub struct ContextEntry {
     pub kind: ContextEntryKind,
     /// A section's id (`builtin-tools`, `system-prompt`, `tool-results`, …), a
-    /// server's or a plugin's own name, a file's path. Skills of no plugin are
-    /// named by their `scope`.
+    /// server's or a plugin's own name, a file's absolute path. Skills of no
+    /// plugin are named by their `scope`.
     pub name: String,
     /// Absent: the agent does not say, or it is a section or a server.
     #[serde(default, skip_serializing_if = "Option::is_none")]

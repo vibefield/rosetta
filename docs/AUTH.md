@@ -226,10 +226,10 @@ is how a client tells an older daemon from a missing turn.
 `"read"`: what the session's context window holds, by part. The daemon answers
 it from the agent's own record of that session as it is now, and yet it needs
 no `"files"`: the answer is numbers, the names of what the conversation's own
-request was made of (tools, MCP servers, skills, the paths of instruction
-files) and the line a tool or a skill has from its author, and no text of the
-conversation or of any file. A daemon without it answers a grant with 401
-`wrong-route` and the bearer with an empty 404.
+request was made of (tools, MCP servers, skills), the paths of its skills' and
+its instruction files, and the line a tool or a skill has from its author, and
+no text of the conversation or of any file. A daemon without it answers a grant
+with 401 `wrong-route` and the bearer with an empty 404.
 
 It also opens `/api/assets/{name}`, the content-addressed transcript images.
 An asset URL is learned from a timeline, and its digest names bytes, not a

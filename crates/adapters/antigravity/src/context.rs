@@ -172,6 +172,7 @@ fn servers(call: &Call, fixed: &mut Shares) -> Vec<ContextEntry> {
                 name: tool.name.clone(),
                 tokens: Some(fixed.next(tool.tokens)),
                 about: None,
+                path: None,
             });
             let holds: Vec<_> = tools.collect();
             ContextEntry {

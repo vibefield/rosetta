@@ -84,10 +84,15 @@ fn a_window_is_read_from_the_agents_own_record_when_somebody_asks() {
             { "type": "function", "name": "find", "description": "Finds a note" },
         ] },
     ] });
+    let skills = "### Skill roots\n- `r0` = `/fixture/.agents/skills`\n\
+        ### Available skills\n- release: Ships it (file: r0/release/SKILL.md)\n";
+    let yours = "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>";
     let opening = [
         record("session_meta", &meta.to_string()),
         item("additional_tools", &tools),
         message("developer", "model.base_instructions", "Be of help."),
+        message("developer", "host_skills.instructions", skills),
+        message("user", "agents_md.instructions", yours),
         message("user", "user.text", "Where is it?"),
         message("assistant", "unknown", "I will look."),
         count(1_000, 20),
@@ -130,6 +135,15 @@ fn a_window_is_read_from_the_agents_own_record_when_somebody_asks() {
     );
     assert_eq!(
         parts[1]["entries"][0]["holds"][0]["name"], "find",
+        "{first}"
+    );
+    assert_eq!(
+        parts[2]["entries"][0]["holds"][0]["path"], "/fixture/.agents/skills/release/SKILL.md",
+        "{first}"
+    );
+    assert_eq!(
+        parts[3]["entries"][0]["name"],
+        codex.join("AGENTS.md").to_str().unwrap(),
         "{first}"
     );
     assert_eq!(tokens(&first, "replies"), 20);

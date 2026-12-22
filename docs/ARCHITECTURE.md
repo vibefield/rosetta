@@ -5861,9 +5861,11 @@ parts in one order: `system`, `mcp`, `skills`, `instructions`, `conversation`.
   An agent's own division is an estimate; its reader sizes it to the count.
 - **A figure nobody gives is left out**, never 0. A part with no tokens, no count and no entries
   holds nothing.
-- **Names and numbers alone**, and the line a tool or a skill has from its author. No text of a
-  prompt, a reply, a tool's result or a file is in an answer, an error or a log. The names were
-  written by the agent and by programs it started, so they are shown and nothing acts on them.
+- **Names, paths and numbers alone**, and the line a tool or a skill has from its author. No text of
+  a prompt, a reply, a tool's result or a file is in an answer, an error or a log. The names were
+  written by the agent and by programs it started, so they are shown and nothing acts on them. A
+  skill's file and a file of instructions are named by their absolute path, the best one the record
+  gives: nothing here opens it, or looks whether a file stands there.
 - **A read grant for the session opens it**, as it opens the session's text (docs/AUTH.md §5.4).
 
 The adapter says where the record is and what it means (`AgentAdapter::context_source`,
@@ -5905,11 +5907,15 @@ next request the total is the agent's own estimate, which is told as the total a
 count. The window is the one the agent reports, 95% of the model's own; it makes room at 90% of the
 model's own, so at 18/19 of the window. A lower limit in the person's config is not in the rollout.
 
-Tools that are loaded when they are needed stand under their MCP server, with the tokens of the line that
-names them. Skills are listed by where each comes from, a plugin's by the plugin's name; one whose place
-says neither has no scope. A thread from before 0.164 is `unsupported`. One that goes on from another
-rollout (`history_base`) is `unreadable` until its own first compaction, since what it began with is not
-in its file.
+Tools that are loaded when they are needed stand under their MCP server, with the tokens of the line
+that names them. Skills are listed by where each comes from, a plugin's by the plugin's name; one whose
+place says neither has no scope. A skill has the path of its file, unless the list writes the folder by
+a short name it never explains. The record does not say which file an instruction came from. The
+person's own are named as the `AGENTS.md` of the agent's data folder; a project's, which the agent joins
+from the project's root down, as that of the folder the session works in. The file may stand higher up,
+or be an `AGENTS.override.md`, which the agent reads before the other. A thread from before 0.164 is
+`unsupported`. One that goes on from another rollout (`history_base`) is `unreadable` until its own
+first compaction, since what it began with is not in its file.
 
 **Antigravity** (`crates/adapters/antigravity/src/context.rs`). The agent says the division itself, in the
 newest `gen_metadata` row of the conversation's own store: each message, tool and section of its prompt,

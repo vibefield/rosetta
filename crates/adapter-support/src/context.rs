@@ -2,6 +2,8 @@
 //! and what their bytes mean. The adapter names the record and folds it;
 //! whoever asks opens the file, read-only, when somebody asks.
 
+use std::path::Path;
+
 use rosetta_core::context::{ContextReading, ContextUnavailable};
 
 /// What a fold answers: the window by part, or why there is none to show.
@@ -29,7 +31,8 @@ pub struct TranscriptContext {
     /// fills the window anew, so that nothing before it is in there. A long
     /// file is searched for the last one from its end.
     pub fills: fn(&[u8]) -> bool,
-    pub fold: fn() -> Box<dyn ContextFold>,
+    /// An empty window, of an agent that keeps its data in this folder.
+    pub fold: fn(&Path) -> Box<dyn ContextFold>,
 }
 
 /// How much of a line [`TranscriptContext::fills`] is shown.
