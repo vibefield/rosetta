@@ -1292,7 +1292,9 @@ timing.
 > generation published yet, activates it, 2026-09-28), and a raw-incomplete source
 > (one holding a record past the capture limit, §3.5) still abandons. A finite `rebuild` publishes
 > past a record no reader understands, as a first build does (2026-12-22): the ledger holds it for
-> good, so refusing it kept a projection on another schema closed at every start. An idle daemon
+> good, so refusing it kept a projection on another schema closed at every start. That holds too
+> where another normalizer version sealed the generation: a rebuild is a private build, so an
+> unclean one activates. An idle daemon
 > appends NOTHING to the raw ledger
 > (fixed 2026-08-31, found by visual QA): the rotating audit re-reads a quiet file against the
 > tail checkpoint's committed content chain (checkpoint v2 — a resumable byte fold over

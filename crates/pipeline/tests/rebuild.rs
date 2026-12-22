@@ -602,8 +602,11 @@ fn rebuild_from_ledger_alone_reproduces_the_projection() {
     assert_eq!(snapshot(&rebuilt_store), world.original);
 }
 
+/// A store that shows rows keeps them from a generation that normalizes with
+/// hard errors. A private rebuild shows nothing yet, so it publishes the rows
+/// it could read, and one such generation does not refuse the others.
 #[test]
-fn rebuild_never_activates_a_generation_that_normalizes_with_hard_errors() {
+fn a_replay_activates_a_generation_with_hard_errors_only_in_a_private_rebuild() {
     let adapter = &ClaudeCodeAdapter;
     let world = ingest_then_lose_the_sources();
     let (source, generation) = latest_clean_source(&world.ledger_dir);
@@ -613,7 +616,7 @@ fn rebuild_never_activates_a_generation_that_normalizes_with_hard_errors() {
         .append_raw(&source, broken_generation, [(0, b"{".as_slice())])
         .unwrap();
     // Even if an old writer incorrectly claimed cleanliness, replay trusts
-    // the current normalizer outcome before it exposes the generation.
+    // the current normalizer outcome.
     ledger
         .complete_generation(
             &source,
@@ -625,41 +628,54 @@ fn rebuild_never_activates_a_generation_that_normalizes_with_hard_errors() {
     ledger.flush().unwrap();
     drop(ledger);
 
-    let mut rebuilt = Store::open_in_memory().unwrap();
-    let report = rebuild_runtime(
-        adapter,
-        &world.runtime,
-        &world.ledger_dir,
-        &mut rebuilt,
-        &Instrument::new(),
-    )
-    .unwrap();
-    assert!(report.hard_errors > 0);
-    let cursor = queries::cursor_state(rebuilt.conn(), &world.runtime.id, &source.relative_path)
-        .unwrap()
-        .unwrap();
-    assert_eq!(cursor.active_generation, 0);
-    let state: String = rebuilt
-        .conn()
-        .query_row(
-            "SELECT stream_state FROM session WHERE id = ?1",
-            [&source.session_id],
-            |row| row.get(0),
+    for private in [false, true] {
+        let mut rebuilt = if private {
+            Store::open_in_memory_for_rebuild().unwrap()
+        } else {
+            Store::open_in_memory().unwrap()
+        };
+        let report = rebuild_runtime(
+            adapter,
+            &world.runtime,
+            &world.ledger_dir,
+            &mut rebuilt,
+            &Instrument::new(),
         )
         .unwrap();
-    assert_eq!(state, "streaming");
-    let private_objects: i64 = rebuilt
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_schema
-             WHERE name IN (
-               'source_op', 'pending_merge', 'tool_update_fact', 'session_title_fact'
-             )",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(private_objects, 0, "rebuild staging must be RAM-only");
+        assert!(report.hard_errors > 0);
+        let cursor =
+            queries::cursor_state(rebuilt.conn(), &world.runtime.id, &source.relative_path)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            cursor.active_generation,
+            if private { broken_generation } else { 0 }
+        );
+        let state: String = rebuilt
+            .conn()
+            .query_row(
+                "SELECT stream_state FROM session WHERE id = ?1",
+                [&source.session_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "streaming");
+        let private_objects: i64 = rebuilt
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema
+                 WHERE name IN (
+                   'source_op', 'pending_merge', 'tool_update_fact', 'session_title_fact'
+                 )",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(private_objects, 0, "rebuild staging must be RAM-only");
+        if private {
+            rebuilt.finish_bulk_load().unwrap();
+        }
+    }
 }
 
 #[test]

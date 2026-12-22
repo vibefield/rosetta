@@ -5,6 +5,8 @@
 //! withheld) and the live runner takes it from there. What no later read can
 //! repair still refuses (`record_fresh_failures`' own tests).
 
+mod support;
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -22,6 +24,7 @@ use rosetta_pipeline::{
     meta_ingest_inventory_into, stream_closed_sources_into, streamed_setup,
 };
 use rosetta_store::Store;
+use support::ledger::sealed_by_the_reader_before;
 use tempfile::TempDir;
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -74,6 +77,14 @@ fn run_serve(home: &Path, db: &Path, agent: &str) -> std::process::Output {
             "0",
             "--json",
         ])
+        .output()
+        .unwrap()
+}
+
+fn run_rebuild(home: &Path, db: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_rosettad"))
+        .args(["rebuild", "--db", db.to_str().unwrap()])
+        .args(["--home", home.to_str().unwrap()])
         .output()
         .unwrap()
 }
@@ -376,21 +387,24 @@ fn a_rebuild_publishes_past_a_malformed_record() {
     let before = column(&db, timelines);
     assert!(!before.is_empty());
 
-    let rebuilt = Command::new(env!("CARGO_BIN_EXE_rosettad"))
-        .args(["rebuild", "--db", db.to_str().unwrap()])
-        .args(["--home", home.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let said = assert_success(&rebuilt);
-    assert!(
-        said.contains("tolerated ledger normalization errors (hard_errors=1)"),
-        "{said}"
-    );
-    assert_eq!(column(&db, timelines), before);
-    assert_eq!(
-        stream_state(&db, &native_id(&transcript)).as_deref(),
-        Some("streaming")
-    );
+    // As the same version sealed it, and as the one before did: a version
+    // with another schema often has a newer reader too.
+    let ledger = db.with_extension("ledger").join("claude-code");
+    for sealed_before in [false, true] {
+        if sealed_before {
+            sealed_by_the_reader_before(&ledger);
+        }
+        let said = assert_success(&run_rebuild(&home, &db));
+        assert!(
+            said.contains("tolerated ledger normalization errors (hard_errors=1)"),
+            "{said}"
+        );
+        assert_eq!(column(&db, timelines), before);
+        assert_eq!(
+            stream_state(&db, &native_id(&transcript)).as_deref(),
+            Some("streaming")
+        );
+    }
 }
 
 #[test]

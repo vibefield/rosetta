@@ -1034,16 +1034,21 @@ pub fn rebuild_runtime_with_options(
                     // Clean at the seal activates — dirt found only in the
                     // post-seal appends is the live-growth shape, and those
                     // appends keep applying below. Dirt INSIDE the sealed
-                    // range means the seal lied; trust the replay and abandon
-                    // it, unless this path never had clean content to protect
-                    // (the dirty-first-generation case, which the runtime
-                    // activated too). Cleanliness still owns readiness.
-                    let mode =
-                        if file.generation_clean || only_dirty.contains(&source.relative_path) {
-                            SourceMode::Activate
-                        } else {
-                            SourceMode::Abandon
-                        };
+                    // range (the seal lied, or another version's reader wrote
+                    // it) abandons the generation, unless there is no clean
+                    // content to protect: the path never had any (the
+                    // dirty-first-generation case, which the runtime
+                    // activated too), or this build is private, with nothing
+                    // published yet, and one abandoned generation would
+                    // refuse it whole. Cleanliness still owns readiness.
+                    let mode = if file.generation_clean
+                        || only_dirty.contains(&source.relative_path)
+                        || store.is_bulk_rebuild()
+                    {
+                        SourceMode::Activate
+                    } else {
+                        SourceMode::Abandon
+                    };
                     flush_chunk(
                         adapter,
                         runtime,
