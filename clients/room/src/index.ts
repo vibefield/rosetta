@@ -54,6 +54,10 @@ export type {
 export { TranscriptReader } from "./TranscriptReader";
 export type { ReaderAddress, TranscriptReaderProps } from "./TranscriptReader";
 
+/** The file viewer, for a host with a file to show and no room around it. */
+export { FileViewerDialog } from "./components/file-viewer";
+export type { FileHandle, FileSource, FileViewerDialogProps } from "./components/file-viewer";
+
 export type {
   AssetSource,
   AssetUrl,

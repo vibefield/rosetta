@@ -27,6 +27,8 @@ export interface DialogShellProps {
    * it. */
   readonly onExitFullscreen?: () => void;
   readonly onKeyDown?: KeyboardEventHandler<HTMLDivElement> | undefined;
+  /** Where it lands, for a host that mounts it with no room around it. */
+  readonly portalContainer?: HTMLElement | null | undefined;
   readonly children: ReactNode;
 }
 
@@ -37,6 +39,7 @@ export function DialogShell({
   fullscreen = false,
   onExitFullscreen,
   onKeyDown,
+  portalContainer,
   children,
 }: DialogShellProps) {
   // These controlled dialogs have no Radix Trigger. Remember the actual
@@ -45,10 +48,10 @@ export function DialogShell({
   // The room's root recedes while this is open; the dialog lands where the
   // host asked the room's layers to go.
   useRoomOverlay(true);
-  const container = useRoomPortal();
+  const roomPortal = useRoomPortal();
   return (
     <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
-      <Dialog.Portal container={container}>
+      <Dialog.Portal container={portalContainer ?? roomPortal}>
         {/* `data-ah-fileview` names an open file dialog to the host's keys. */}
         <Dialog.Overlay className="ah-layer ah-fileview__backdrop" data-ah-fileview />
         <Dialog.Content
