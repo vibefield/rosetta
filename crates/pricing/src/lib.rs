@@ -160,6 +160,10 @@ impl Unpriced {
 #[derive(Debug, Clone, Copy)]
 pub struct Quote {
     pub pico_usd: PicoUsd,
+    /// The parts of `pico_usd`, which they add up to: input, cache write, cache
+    /// read, output with thinking, and what no token carries (web searches and
+    /// per-request fees).
+    pub by_kind: [PicoUsd; 5],
     pub model: &'static Model,
     /// Index of the price period in force at the record's timestamp.
     pub period: usize,
@@ -218,20 +222,20 @@ pub fn quote(request: &Request<'_>) -> Result<Quote, Unpriced> {
     let output = prices.output;
     let reasoning = prices.output_reasoning.or(output);
 
-    let mut tokens: i128 = 0;
-    for (count, rate, unit) in [
-        (request.input, input, Unit::Input),
-        (request.cache_read, cache_read, Unit::Input),
-        (request.cache_write, cache_write, Unit::Input),
-        (request.cache_write_1h, cache_write_1h, Unit::Input),
-        (request.output, output, Unit::Output),
-        (request.thinking, reasoning, Unit::Output),
+    let mut kinds = [0_i128; 5];
+    for (count, rate, unit, kind) in [
+        (request.input, input, Unit::Input, 0),
+        (request.cache_write, cache_write, Unit::Input, 1),
+        (request.cache_write_1h, cache_write_1h, Unit::Input, 1),
+        (request.cache_read, cache_read, Unit::Input, 2),
+        (request.output, output, Unit::Output, 3),
+        (request.thinking, reasoning, Unit::Output, 3),
     ] {
         if count == 0 {
             continue;
         }
         let rate = rate.ok_or(Unpriced::MissingRate(unit))?;
-        tokens += i128::from(count) * i128::from(rate.at_calls(prompt, calls));
+        kinds[kind] += i128::from(count) * i128::from(rate.at_calls(prompt, calls));
     }
 
     // Tier and route rules scale token rates only, as their overlay sources
@@ -253,23 +257,33 @@ pub fn quote(request: &Request<'_>) -> Result<Quote, Unpriced> {
         numerator *= i128::from(rule.numerator);
         denominator *= i128::from(rule.denominator);
     }
-    let mut total = if denominator != 1 || numerator != 1 {
-        (tokens * numerator + denominator / 2) / denominator
-    } else {
-        tokens
-    };
+    if denominator != 1 || numerator != 1 {
+        // The sum is what is rounded: each kind is its step of the running one.
+        let (mut tokens, mut before) = (0_i128, 0_i128);
+        for kind in &mut kinds {
+            tokens += *kind;
+            let after = (tokens * numerator + denominator / 2) / denominator;
+            *kind = after - before;
+            before = after;
+        }
+    }
     if request.web_searches > 0 {
         let per_call = prices
             .web_search_call
             .ok_or(Unpriced::MissingRate(Unit::WebSearch))?;
-        total += i128::from(request.web_searches) * i128::from(per_call);
+        kinds[4] += i128::from(request.web_searches) * i128::from(per_call);
     }
     if let Some(fee) = prices.request {
-        total += i128::from(fee) * i128::from(calls);
+        kinds[4] += i128::from(fee) * i128::from(calls);
     }
-    let pico_usd = PicoUsd::try_from(total).map_err(|_| Unpriced::Overflow)?;
+    let pico = |amount: i128| PicoUsd::try_from(amount).map_err(|_| Unpriced::Overflow);
+    let mut by_kind = [0; 5];
+    for (part, kind) in by_kind.iter_mut().zip(kinds) {
+        *part = pico(kind)?;
+    }
     Ok(Quote {
-        pico_usd,
+        pico_usd: pico(kinds.iter().sum())?,
+        by_kind,
         model,
         period,
         long_context,

@@ -549,3 +549,33 @@ fn the_catalog_is_well_formed() {
     );
     assert!(tier_rules().iter().all(|rule| !rule.source.is_empty()));
 }
+
+#[test]
+fn the_kinds_of_a_quote_add_up_to_it() {
+    let mut usage = request("claude-opus-4-8", "2026-09-01");
+    (usage.input, usage.cache_write, usage.cache_write_1h) = (3, 5, 7);
+    (usage.cache_read, usage.output, usage.thinking) = (11, 13, 17);
+    usage.web_searches = 1;
+    // Input at $5 per MTok, writes at $6.25 and $10, reads at $0.50, output and
+    // thinking at $25, one search at a cent.
+    let kinds = [
+        3 * 5_000_000,
+        5 * 6_250_000 + 7 * 10_000_000,
+        11 * 500_000,
+        30 * 25_000_000,
+        10_000_000_000,
+    ];
+    let plain = quote(&usage).unwrap();
+    assert_eq!(plain.by_kind, kinds);
+    assert_eq!(plain.pico_usd, kinds.iter().sum::<i64>());
+    // Fast mode doubles the tokens and US-only inference adds a tenth; the
+    // search stays as it was.
+    usage.service_tier = Some(ServiceTier::Fast);
+    usage.route = Some("anthropic/us");
+    let premium = quote(&usage).unwrap();
+    for (part, kind) in premium.by_kind.iter().zip(kinds).take(4) {
+        assert_eq!(*part, kind * 22 / 10);
+    }
+    assert_eq!(premium.by_kind[4], kinds[4]);
+    assert_eq!(premium.pico_usd, premium.by_kind.iter().sum::<i64>());
+}
