@@ -660,8 +660,9 @@ async fn every_answer_carries_the_protocol_version_and_parses_as_its_shape() {
     let outline = get(&f.app, "/api/sessions/s2/turns/outline").await;
     let rows = get(&f.app, "/api/sessions/s2/turns/b0/rows").await;
     let missing = get(&f.app, "/api/sessions/nobody/turns").await;
+    let version = rosetta_protocol::PROTOCOL_VERSION.to_string();
     for reply in [&page, &outline, &rows, &missing] {
-        assert_eq!(reply.version.as_deref(), Some("30"));
+        assert_eq!(reply.version.as_deref(), Some(version.as_str()));
     }
     serde_json::from_value::<TurnPage>(page.body).unwrap();
     serde_json::from_value::<TurnOutline>(outline.body).unwrap();
