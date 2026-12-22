@@ -354,8 +354,11 @@ have different native ownership and messaging evidence.
   `agent-<id>.meta.json` files carry optional `agentType`, description, name,
   spawnDepth, worktreePath, parentAgentId, model, taskKind, teamName, color,
   planModeRequired, permissionMode, stoppedByUser, isFork, and toolUseId. The
-  enclosing main-session directory proves the owning session; `toolUseId`, when
-  present, is the exact invocation join. Of 4,268 direct worker files, 2,263 have
+  enclosing main-session directory proves the owning session of a transcript, not
+  of a sidecar: a forked session's directory holds unmarked copies of its origin's
+  (2026-12-22: 103 workers have a sidecar in more than one session's directory, 45
+  of them a transcript in only one), so the transcript's first `sessionId` decides.
+  `toolUseId`, when present, is the exact invocation join. Of 4,268 direct worker files, 2,263 have
   no sidecar, so historical linkage cannot depend on the sidecar alone.
 - An ordinary worker is not a write-only one-call/one-result channel. User records
   contain 258 structured `origin.kind=peer` deliveries: 178 worker-to-main and 73
@@ -592,7 +595,8 @@ to Claude Code only where some source reads the whole folder, on the working
 folder each transcript records. A subagent whose parent's transcript is gone is
 still judged on its root: every source of a child names the root (the sidecar
 in the root's folder, the root's own transcript, the `sessionId` of every
-record).
+record). Where they disagree, over a sidecar copied into a fork's folder, the
+child's own transcript is right (§4.1).
 
 POSIX `/Users/me/app` → `-Users-me-app`; Windows `D:\Projects\app` →
 `D--Projects-app` (older builds `D:-Projects-app`). Detection is

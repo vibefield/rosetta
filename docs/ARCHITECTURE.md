@@ -2499,7 +2499,10 @@ text member rather than presenting the saved preview as the full message.
 
 ### 4.1.3 Usage accounting and list-price USD (2026-09-22)
 
-**Status (2026-09-30): schema 25 / protocol v24 adds reported session totals.** James decided the four
+**Status (2026-12-22): schema 32, Claude Code normalizer 42 and Grok normalizer 14 count a reply
+once, for the session that made it, and hold each cumulative counter against its own span
+(rule 2 and "Reported cumulative totals" below). Schema 25 / protocol v24 added reported session
+totals (2026-09-30).** James decided the four
 product questions on 2026-09-22: exclusive buckets, the five new usage fields, a list-price
 headline, and genai-prices plus an overlay. On 2026-09-23 he set the basis: the figure is an
 estimate at each model's official per-token list price, as the provider publishes it and
@@ -2520,8 +2523,7 @@ The frozen before/after pair is under **Performance budget** below. Per-agent bu
 and their evidence, including rebuilds of the real ledger, are in
 [RESEARCH_PLAN.md §5.13](groundtruth/RESEARCH_PLAN.md#513-usage-accounting-audit-2026-09-22).
 The concrete DDL is in [`canonical-model.html`](canonical-model.html). This section owns the
-usage contract. Claude Code normalizer 32, projection schema 25, protocol v24 and the
-generated TypeScript types change together; the price catalog is unchanged.
+usage contract.
 
 **What a usage record is.** One usage record describes one model request as the agent
 recorded it. It rides on the response's timeline row, on a replacement `Usage` op for that
@@ -4963,7 +4965,11 @@ folder the source does not leave out; an id whose folder the source leaves out i
   each transcript records: the project folder's name is a slug that cannot be read back. The
   pruned-parent case reads as KEPT: every source of a child names its root (the sidecar in the
   root's folder, the root's own transcript, the `sessionId` of every record), so the child is
-  judged on the root its own content names.
+  judged on the root its own content names. Where they disagree the child's transcript is right,
+  the earliest when it has several: a fork's folder holds copies of its origin's sidecars. A
+  sidecar's folder decides only for a child without a transcript, and never against what a
+  transcript said in an earlier pass (`MetaOutput::follow_transcript`). A later pass over the
+  files corrects a root the store holds, and the reported totals of both trees with it.
 - **Codex.** A thread's rollouts are found by their names in every form (active or archived,
   plain or `.zst`): `named_path` answers the same name for a rollout's logical path and each
   physical form. Its row, its children and its folder are read from the state database in

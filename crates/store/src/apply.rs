@@ -1259,7 +1259,16 @@ fn apply_op(
         IngestOp::PresentedMedia(_) => {}
         IngestOp::Runtime(row) => profile_other(stats, || apply_runtime(tx, row))?,
         IngestOp::Project(row) => profile_other(stats, || apply_project(tx, row))?,
-        IngestOp::SessionMeta(row) => profile_other(stats, || apply_session(tx, row))?,
+        IngestOp::SessionMeta(row) => profile_other(stats, || {
+            if let Some(left) = apply_session(tx, row)?
+                && maintenance.buckets
+            {
+                // Its usage is now another tree's: neither total stands.
+                let trees = BTreeMap::from([(left, Ms::MIN), (row.id.clone(), Ms::MIN)]);
+                crate::usage_totals::reconcile_touched(tx, &trees)?;
+            }
+            Ok(())
+        })?,
         IngestOp::SessionTitle(row) => {
             profile_other(stats, || apply_session_title(tx, row, src_cursor))?
         }

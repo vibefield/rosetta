@@ -13,7 +13,7 @@ use rosetta_adapter_support::{
 use rosetta_core::rows::{
     ProjectRow, RuntimeRow, SessionRole, SessionRow, SessionTitleRow, StreamState, TitleKind,
 };
-use rosetta_core::{IngestOp, ids};
+use rosetta_core::{IngestOp, Ms, ids};
 use rosetta_store::{ApplyStats, Batch, Store};
 
 use crate::instrument::{Instrument, Metric};
@@ -242,6 +242,8 @@ struct MetaOutput {
     /// which keeps `session_positions` in step.
     sessions: Vec<SessionRow>,
     session_positions: HashMap<String, usize>,
+    /// When the transcript begins that said whose a subagent is.
+    said_by_transcript: BTreeMap<String, Ms>,
     project_hints: BTreeMap<String, BTreeSet<ProjectHint>>,
     files: Vec<SessionFile>,
     /// Keep skim ops attached to their source session until policy settles.
@@ -604,8 +606,21 @@ pub(crate) fn plan_inventory(
     if !output.sessions.is_empty() {
         let standing = rosetta_store::queries::session_stream_states(store.conn(), &runtime.id)?;
         for session in &mut output.sessions {
-            if let Some(state) = standing.get(&session.id) {
-                session.stream_state = *state;
+            let Some(state) = standing.get(&session.id) else {
+                continue;
+            };
+            session.stream_state = *state;
+            // Nor does a sidecar take back what a transcript said: that can
+            // be gone while a fork still holds a copy of the sidecar.
+            if session.delegation.is_some()
+                && !output.said_by_transcript.contains_key(&session.id)
+                && let Some((parent, root)) =
+                    rosetta_store::queries::session_family(store.conn(), &session.id)?
+            {
+                if !has_subagent_parent(session) {
+                    session.parent_session_id = parent;
+                }
+                session.root_session_id = root;
             }
         }
     }
@@ -720,8 +735,7 @@ impl MetaOutput {
             return;
         };
         let existing = &mut self.sessions[position];
-        let incoming_has_delegation = row.delegation.is_some();
-        let existing_has_delegation = existing.delegation.is_some();
+        let sidecar_names_parent = row.delegation.is_some() && has_subagent_parent(&row);
         let existing_started_at = existing.started_at;
         let newer = row.updated_at >= existing.updated_at;
         existing.started_at = existing.started_at.min(row.started_at);
@@ -742,14 +756,11 @@ impl MetaOutput {
         // Project assignment is derived after every metadata source has
         // contributed its bounded fact.
         existing.project_id = None;
-        existing.parent_session_id = if incoming_has_delegation {
-            row.parent_session_id
-                .or_else(|| existing.parent_session_id.clone())
-        } else if existing_has_delegation {
-            existing.parent_session_id.clone()
-        } else {
-            existing.parent_session_id.clone().or(row.parent_session_id)
-        };
+        if sidecar_names_parent || existing.parent_session_id.is_none() {
+            existing.parent_session_id = row
+                .parent_session_id
+                .or_else(|| existing.parent_session_id.take());
+        }
         existing.delegation = merge_delegation(existing.delegation.take(), row.delegation);
         if existing.root_session_id == existing.id && row.root_session_id != row.id {
             existing.root_session_id = row.root_session_id;
@@ -759,6 +770,35 @@ impl MetaOutput {
         }
         existing.stream_state = stronger_stream_state(existing.stream_state, row.stream_state);
     }
+
+    /// A subagent belongs to the session its own transcript names, the
+    /// earliest one when it has several. A sidecar only stands in some
+    /// session's folder, and a fork's folder holds copies of its origin's
+    /// sidecars, so a folder decides only where no transcript does. Another
+    /// subagent a sidecar names stays the parent either way.
+    fn follow_transcript(&mut self, transcript: &SessionRow) {
+        let (id, begins) = (&transcript.id, transcript.started_at);
+        if self
+            .said_by_transcript
+            .get(id)
+            .is_some_and(|earliest| *earliest <= begins)
+        {
+            return;
+        }
+        self.said_by_transcript.insert(id.clone(), begins);
+        let row = &mut self.sessions[self.session_positions[id]];
+        if !has_subagent_parent(row) {
+            row.parent_session_id = transcript.parent_session_id.clone();
+        }
+        row.root_session_id = transcript.root_session_id.clone();
+    }
+}
+
+/// Whether the parent is a subagent itself, not the session at the root.
+fn has_subagent_parent(row: &SessionRow) -> bool {
+    row.parent_session_id
+        .as_ref()
+        .is_some_and(|parent| *parent != row.root_session_id)
 }
 
 fn merge_delegation(
@@ -1164,7 +1204,10 @@ fn admit_identified(
         activity: None,
         stream_state: StreamState::Pending,
     };
-    output.merge_session(row);
+    output.merge_session(row.clone());
+    if source.driver == StreamDriver::JsonLines && row.root_session_id != row.id {
+        output.follow_transcript(&row);
+    }
 
     output.files.push(SessionFile {
         input: None,

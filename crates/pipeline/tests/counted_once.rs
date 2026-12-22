@@ -7,9 +7,9 @@ use std::path::Path;
 use rosetta_adapter_claude_code::ClaudeCodeAdapter;
 use rosetta_adapter_grok::GrokAdapter;
 use rosetta_adapter_support::{AgentAdapter, rfc3339_ms};
-use rosetta_core::{ids, rows::RuntimeRow};
+use rosetta_core::{IngestOp, ids, rows::RuntimeRow};
 use rosetta_pipeline::{IngestOptions, Instrument, meta_ingest, stream_backfill};
-use rosetta_store::Store;
+use rosetta_store::{Batch, Store, queries};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -220,6 +220,94 @@ fn a_model_named_with_its_window_is_the_same_model() {
         hours(&root),
         [line("10", "recorded", 100), line("10", "reported", 67)]
     );
+}
+
+/// A session with a subagent, and a fork of it. A fork's folder holds copies
+/// of its origin's sidecars, without the transcripts that stood beside them,
+/// and here it is read first.
+fn a_fork_with_its_origins_sidecar() -> TempDir {
+    let root = TempDir::new().unwrap();
+    let mut agent = reply("origin", "10:05", 300);
+    agent["isSidechain"] = json!(true);
+    agent["agentId"] = json!("a1");
+    let origin = [
+        reply("origin", "10:06", 100),
+        counter("origin", "10:00", MODEL, 460),
+    ];
+    let sidecar = [json!({"agentType": "Explore", "description": "look"})];
+    for (path, lines) in [
+        ("origin.jsonl", &origin[..]),
+        ("origin/subagents/agent-a1.jsonl", &[agent]),
+        ("origin/subagents/agent-a1.meta.json", &sidecar),
+        ("fork.jsonl", &[reply("fork", "11:01", 20)]),
+        ("fork/subagents/agent-a1.meta.json", &sidecar),
+    ] {
+        write(root.path(), &format!("projects/-w-app/{path}"), lines);
+    }
+    root
+}
+
+/// (native session id, input tokens) of each session with its subagents.
+fn trees(store: &Store) -> Vec<(String, i64)> {
+    store
+        .conn()
+        .prepare(
+            "SELECT r.native_session_id, SUM(b.in_tokens)
+             FROM usage_bucket b JOIN session s ON s.id = b.session_id
+             JOIN session r ON r.id = s.root_session_id
+             GROUP BY 1 ORDER BY 1",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn a_subagent_counts_for_the_session_that_made_it_not_for_a_fork_with_its_sidecar() {
+    let root = a_fork_with_its_origins_sidecar();
+    let store = read(&ClaudeCodeAdapter, &root);
+    assert_eq!(trees(&store), [("fork".into(), 20), ("origin".into(), 460)]);
+}
+
+#[test]
+fn a_subagent_filed_under_a_fork_goes_back_to_its_session_and_stays_there() {
+    let root = a_fork_with_its_origins_sidecar();
+    let mut store = read(&ClaudeCodeAdapter, &root);
+    let counted = [("fork".into(), 20), ("origin".into(), 460)];
+    // As an earlier version left it.
+    let id = |native: &str| {
+        let found = "SELECT id FROM session WHERE native_session_id = ?1";
+        let conn = store.conn();
+        conn.query_row(found, [native], |row| row.get::<_, String>(0))
+            .unwrap()
+    };
+    let mut agent = queries::session(store.conn(), &id("a1")).unwrap().unwrap();
+    agent.root_session_id = id("fork");
+    agent.parent_session_id = Some(id("fork"));
+    let ops = vec![IngestOp::SessionMeta(agent)];
+    store
+        .apply(&Batch {
+            ops,
+            ..Batch::default()
+        })
+        .unwrap();
+    // Its origin's counter can't see the subagent's requests from there.
+    assert_eq!(
+        trees(&store),
+        [("fork".into(), 320), ("origin".into(), 460)]
+    );
+
+    read_into(&mut store, &ClaudeCodeAdapter, &root);
+    assert_eq!(trees(&store), counted);
+
+    // Only the fork's copy of the sidecar is left to say whose it is.
+    let project = root.path().join("projects/-w-app");
+    fs::remove_dir_all(project.join("origin")).unwrap();
+    fs::remove_file(project.join("origin.jsonl")).unwrap();
+    read_into(&mut store, &ClaudeCodeAdapter, &root);
+    assert_eq!(trees(&store), counted);
 }
 
 const PARENT: &str = "01a03752-db6d-7210-a3d4-672b775ae289";

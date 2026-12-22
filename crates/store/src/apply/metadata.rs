@@ -72,7 +72,15 @@ pub(super) fn apply_project(tx: &Transaction, row: &ProjectRow) -> Result<(), St
     Ok(())
 }
 
-pub(super) fn apply_session(tx: &Transaction, row: &SessionRow) -> Result<(), StoreError> {
+/// Upsert a session. Returns the root it stood under when this moves it.
+pub(super) fn apply_session(
+    tx: &Transaction,
+    row: &SessionRow,
+) -> Result<Option<String>, StoreError> {
+    let root: Option<String> = tx
+        .prepare_cached("SELECT root_session_id FROM session WHERE id = ?1")?
+        .query_row(params![row.id], |standing| standing.get(0))
+        .optional()?;
     tx.prepare_cached(
         "INSERT INTO session
            (id, native_session_id, runtime_id, project_id, cwd, parent_session_id, delegation,
@@ -99,14 +107,10 @@ pub(super) fn apply_session(tx: &Transaction, row: &SessionRow) -> Result<(), St
              ELSE json_patch(session.delegation, excluded.delegation) END,
            -- A main/self row is the placeholder used before stronger native
            -- topology arrives; it must never erase a subagent relationship.
+           -- Between two others the later pass over the files is right.
            root_session_id = CASE
-             WHEN session.root_session_id = session.id
-                  AND excluded.root_session_id != excluded.id
-               THEN excluded.root_session_id
-             WHEN excluded.root_session_id = excluded.id
-                  AND session.root_session_id != session.id
-               THEN session.root_session_id
-             ELSE MIN(session.root_session_id, excluded.root_session_id) END,
+             WHEN excluded.root_session_id = excluded.id THEN session.root_session_id
+             ELSE excluded.root_session_id END,
            role = CASE
              WHEN (CASE session.role
                      WHEN 'team' THEN 2 WHEN 'subagent' THEN 1 ELSE 0 END)
@@ -149,7 +153,7 @@ pub(super) fn apply_session(tx: &Transaction, row: &SessionRow) -> Result<(), St
             None,
         )?;
     }
-    Ok(())
+    Ok(root.filter(|root| row.root_session_id != row.id && row.root_session_id != *root))
 }
 
 pub(super) fn apply_session_title(
