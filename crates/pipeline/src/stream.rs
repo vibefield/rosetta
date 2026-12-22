@@ -482,6 +482,35 @@ pub(crate) fn fresh_cursor(
     }
 }
 
+/// A source that turns out to belong to another session than the one it was
+/// read for: what it gave that session is taken back, and its cursor starts
+/// again for its own, above every generation the ledger may hold of it.
+fn moved_source(
+    adapter: &dyn AgentAdapter,
+    runtime: &RuntimeRow,
+    file: &SessionFile,
+    cursor: &queries::CursorState,
+) -> Option<Batch> {
+    let (from, to) = (cursor.session_id.as_ref()?, file.projected_session_id()?);
+    let read = PipeCheckpoint::decode(&cursor.checkpoint)
+        .map_or(0, |checkpoint| checkpoint.source_generation);
+    (*from != to).then(|| Batch {
+        ops: vec![],
+        checkpoints: vec![CheckpointUpdate {
+            expected: Some(cursor.checkpoint.clone()),
+            ..fresh_cursor(adapter, runtime, file)
+        }],
+        // Activating a generation with nothing in it takes the rows back.
+        source: Some(SourceWrite {
+            cursor_id: cursor.id,
+            session_id: from.clone(),
+            generation: cursor.highest_generation.max(read) + 1,
+            first_sequence: 0,
+            mode: SourceMode::Activate,
+        }),
+    })
+}
+
 /// Load-or-create the cursor row for a file, returning its rowid and the
 /// EXACT stored blob (the CAS expectation, decodable or not).
 pub(crate) fn cursor_row(
@@ -491,17 +520,18 @@ pub(crate) fn cursor_row(
     file: &SessionFile,
     instrument: &Instrument,
 ) -> Result<queries::CursorState, PipelineError> {
-    if let Some(existing) = queries::cursor_state(store.conn(), &runtime.id, &file.relative_path)? {
-        return Ok(existing);
-    }
-    instrument.apply(
-        store,
-        &Batch {
+    let batch = match queries::cursor_state(store.conn(), &runtime.id, &file.relative_path)? {
+        Some(existing) => match moved_source(adapter, runtime, file, &existing) {
+            Some(batch) => batch,
+            None => return Ok(existing),
+        },
+        None => Batch {
             ops: vec![],
             checkpoints: vec![fresh_cursor(adapter, runtime, file)],
             source: None,
         },
-    )?;
+    };
+    instrument.apply(store, &batch)?;
     queries::cursor_state(store.conn(), &runtime.id, &file.relative_path)?
         .ok_or_else(|| PipelineError::Config("cursor row vanished after insert".to_string()))
 }

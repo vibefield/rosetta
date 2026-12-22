@@ -146,9 +146,7 @@ pub(super) fn settle_interrupted_sources(
             missing += 1;
             continue;
         };
-        if file.stream_id != source.stream_id
-            || file.session_id != source.session_id
-            || file.native_session_id != source.native_session_id
+        if file.stream_id != source.stream_id || file.native_session_id != source.native_session_id
         {
             return Err(format!(
                 "cannot finish {name}: interrupted source {path} changed identity"

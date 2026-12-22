@@ -129,6 +129,7 @@ impl AgentAdapter for GrokAdapter {
                 ops: Vec::new(),
                 session_id: Some(summary.info.id),
                 root_session_id: None,
+                own_part: false,
                 role: parent_session_id.as_ref().map(|_| SessionRole::Subagent),
                 parent_session_id,
                 delegation: None,
@@ -162,6 +163,7 @@ impl AgentAdapter for GrokAdapter {
             parent_session_id: None,
             delegation: None,
             root_session_id: None,
+            own_part: false,
             role: None,
             cwd: None,
             project: None,
@@ -278,6 +280,7 @@ fn skim_subagent(stat: &FileStat, document: &[u8]) -> SkimResult {
         parent_session_id: Some(parent.clone()),
         delegation: None,
         root_session_id: Some(parent.clone()),
+        own_part: false,
         role: Some(SessionRole::Subagent),
         cwd: nonempty(meta.child_cwd),
         project: Some(ProjectHint::SameAsSession {

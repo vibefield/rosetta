@@ -4970,6 +4970,17 @@ folder the source does not leave out; an id whose folder the source leaves out i
   sidecar's folder decides only for a child without a transcript, and never against what a
   transcript said in an earlier pass (`MetaOutput::follow_transcript`). A later pass over the
   files corrects a root the store holds, and the reported totals of both trees with it.
+  Both sides of a fork can go on with one subagent. The fork's part of it is then a session of
+  its own under the same native id, its canonical id made from its root and the agent's
+  (`SkimResult::own_part`, `meta::session_of`); the origin's part keeps the plain id, which every
+  copied tool call opens. The first record of the fork's file says so: it names another session
+  than the folder's (`sessionId`, or a `fork-context-ref`'s `parentSessionId`), or, from 2.1.69,
+  it is a prompt that follows a record the file doesn't hold. The sidecar beside that file goes
+  with it. A source that belongs to another session than the one it was read for is moved by the
+  next pass that reads it (`stream::moved_source`): in one transaction its rows leave the old
+  session and its cursor starts again for the new one, so the ledger gets the file once more
+  under the right session and later rebuilds take that. Files of 2.1.2 to 2.1.5 (62 on the
+  measured Mac) don't say it and stay in the origin's part.
 - **Codex.** A thread's rollouts are found by their names in every form (active or archived,
   plain or `.zst`): `named_path` answers the same name for a rollout's logical path and each
   physical form. Its row, its children and its folder are read from the state database in

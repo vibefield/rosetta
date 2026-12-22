@@ -118,7 +118,7 @@ pub(crate) fn streams_placeholder_output(version: &str) -> bool {
     parse_version(version).is_none_or(|version| version >= PLACEHOLDER_OUTPUT_WRITER)
 }
 
-fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.trim().split('.');
     let mut component = || -> Option<u64> {
         let digits: String = parts

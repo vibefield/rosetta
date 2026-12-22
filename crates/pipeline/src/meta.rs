@@ -1013,6 +1013,27 @@ struct AdmitSource {
     cut: Option<crate::skim::Cut>,
 }
 
+/// The session a source belongs to. A fork that goes on with its origin's
+/// subagent has a part of its own under the same native id, told apart by its
+/// root; that subagent's sidecar goes with the transcript beside it.
+fn session_of(
+    runtime: &RuntimeRow,
+    output: &MetaOutput,
+    driver: StreamDriver,
+    skim: &SkimResult,
+    native: &str,
+) -> String {
+    skim.root_session_id
+        .as_deref()
+        .map(|root| ids::session_id(&runtime.id, &format!("{root}/{native}")))
+        .filter(|own| {
+            skim.own_part
+                || (driver == StreamDriver::DocumentSnapshot
+                    && output.session_positions.contains_key(own))
+        })
+        .unwrap_or_else(|| ids::session_id(&runtime.id, native))
+}
+
 /// Mint canonical ids from native facts and stage the session, project, and
 /// source-file rows. Identical semantics for a skimmed transcript and a
 /// database-enumerated session.
@@ -1025,7 +1046,7 @@ fn admit_identified(
     instrument: &Instrument,
 ) {
     let sessions_before = output.sessions.len();
-    let session_id = ids::session_id(&runtime.id, &native_session_id);
+    let session_id = session_of(runtime, output, source.driver, &skim, &native_session_id);
     // A transcript picked by a name that gives its session must hold that
     // session. One that holds another (a copy, a file renamed) is refused
     // alone, before anything of it is kept: no row, no op, no project, no
