@@ -1153,7 +1153,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
     }
     if let Some((usage, (mut tokens, _))) = recorded.filter(|(_, (tokens, _))| !tokens.is_empty()) {
         let rank = UsageRank {
-            final_record: line.message.stop_reason.is_some() || usage.speed.is_some(),
+            final_record: line.message.stop_reason.is_some(),
             output: tokens.output.unwrap_or(0) + tokens.thinking.unwrap_or(0),
         };
         // A streaming writer's non-final records carry the `message_start`

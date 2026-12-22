@@ -92,7 +92,8 @@ impl AgentAdapter for ClaudeCodeAdapter {
         // every projection from its ledger, so the bump re-streams nothing
         // more than that rebuild does.
         // 42: a copy of another session's reply carries no usage; the line
-        // names the session that made it.
+        // names the session that made it. Only a stop reason marks a
+        // response's last record, no longer the `speed` key.
         42
     }
 

@@ -78,8 +78,9 @@ pub(crate) fn fingerprint(tokens: &TokenSnapshot) -> u64 {
 /// How final a streamed usage snapshot is. Claude Code writes one record per
 /// content block, each repeating the response's usage; early records carry a
 /// placeholder output (1–99 tokens) and only the final record — non-null
-/// `stop_reason`, the `speed` key — the response's real usage. A later
-/// placeholder never replaces a more final snapshot (RESEARCH_PLAN §5.13).
+/// `stop_reason` — the response's real usage. The `speed` key says nothing:
+/// writers from 2.1.299 put it on every record. A later placeholder never
+/// replaces a more final snapshot (RESEARCH_PLAN §5.13).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct UsageRank {
     pub(crate) final_record: bool,
