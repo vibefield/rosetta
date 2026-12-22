@@ -536,8 +536,8 @@ timing.
 > - `milestone: memory-peak`: peak footprint (including the kernel's lifetime high-water mark),
 >   peak resident and swap, and the host's swap-outs and pageouts since serve start, or `na` where
 >   the platform cannot tell;
-> - `usage-copies: dropped=… displaced=… owned=… unclaimed_usage=… displaced_visible=…
->   owner_bytes=…` (§4.1.3, counting rule 2). The streamed-writer stage profile carries the same
+> - `usage-copies: dropped=… displaced=… owned=… displaced_visible=… owner_bytes=…`
+>   (§4.1.3, counting rule 2). The streamed-writer stage profile carries the same
 >   counters, `usageDisplacedVisible` and `usageOwnerBytes` included.
 >
 > The footprint also counts freed memory the allocator still holds. On macOS the system allocator
@@ -2616,13 +2616,11 @@ its request count, when the agent reports one: Grok's `modelCalls`, Copilot's in
    had already left `Pending`; a displaced owner whose records never matched anything is left out.
    A fresh build resyncs such a session when it is readable (decision U-1; status checkpoint,
    "Newest trees first"). `usage_owner_bytes` gauges the owner index's resident bytes (merging
-   keeps the larger). It also counts
-   `usage_identities_unclaimed`: identity-bearing usage records the cold fold merges straight
-   onto their dated tool row (`FoldState::finish`), so they never reach the owner index. A cold
-   build neither registers nor drops such a copy, while live ingest claims it. The count is of
-   records, not rows: each of a row's successive snapshots counts. It only sizes that known
-   cold/live gap and changes nothing. All four, plus `usage_displaced_visible` and
-   `usage_owner_bytes`, reach the profiler and the `usage-copies:` line at canonical readiness.
+   keeps the larger). A cold build claims as live ingest does: usage with an identity is never
+   folded into its dated tool row (`FoldState::finish`) but applied behind it on the ordinary
+   path. Until 2026-12-22 it was folded in unclaimed, so a cold build neither registered nor
+   dropped a copy that stood on a tool row. All these counters reach the profiler and the
+   `usage-copies:` line at canonical readiness.
 3. *Extra attempts are separate records.* A fallback, compaction or advisor call inside one
    response (Claude `usage.iterations`) becomes its own `session_usage` sample with its own
    model.

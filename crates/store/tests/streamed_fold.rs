@@ -300,7 +300,7 @@ fn totals(applied: &ApplyStats, admitted: &ApplyStats) -> Totals {
         applied.tool_results_unmatched + admitted.tool_results_unmatched,
         applied.usage_applied + admitted.usage_applied,
         applied.profile.bulk_tool_rows_reconciled + admitted.profile.bulk_tool_rows_reconciled,
-        applied.usage_identities_unclaimed + admitted.usage_identities_unclaimed,
+        applied.usage_identities_owned + admitted.usage_identities_owned,
     )
 }
 
@@ -331,9 +331,8 @@ fn withheld(store: &Store) -> Vec<(Batch, WithheldFacts)> {
 #[test]
 fn a_session_resolved_before_admission_writes_what_the_admission_fold_writes() {
     let (folded, folded_totals) = folded();
-    // Only the dated tool row's usage folds past the owner index; the agent
-    // row's identity is claimed on the ordinary tail path.
-    assert_eq!(folded_totals.5, 1);
+    // The tool row's usage is claimed like the agent row's.
+    assert_eq!(folded_totals.5, 2);
 
     let mut early = cold_store();
     let mut state = ColdReconciliation::default();

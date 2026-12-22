@@ -366,7 +366,6 @@ fn fresh_serve_reports_readiness_milestones_in_order_and_a_structure_only_census
     for field in [
         " displaced=",
         " owned=",
-        " unclaimed_usage=",
         " displaced_visible=",
         " owner_bytes=",
     ] {

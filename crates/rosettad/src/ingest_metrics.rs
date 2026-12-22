@@ -727,8 +727,6 @@ pub(crate) struct UsageCopies {
     pub(crate) dropped: u64,
     /// Records that displaced the owner, whose usage was retracted.
     pub(crate) displaced: u64,
-    /// Cold-folded tool-row usage records whose identity was never claimed.
-    pub(crate) unclaimed: u64,
     /// Displacements of an already-readable session (decision U-1).
     pub(crate) displaced_visible: u64,
     /// Peak approximate resident bytes of the usage owner index.
@@ -742,7 +740,6 @@ impl UsageCopies {
             owned: snapshot.get(Metric::UsageIdentitiesOwned),
             dropped: snapshot.get(Metric::UsageCopiesDropped),
             displaced: snapshot.get(Metric::UsageCopiesDisplaced),
-            unclaimed: snapshot.get(Metric::UsageIdentitiesUnclaimed),
             displaced_visible: snapshot.get(Metric::UsageVisibleDisplaced),
             owner_bytes: snapshot.get(Metric::UsageOwnerBytes),
         }
@@ -756,14 +753,8 @@ pub(crate) fn after_canonical_ready(started: Instant, instrument: &Instrument) {
     memory::canonical_ready(started);
     let usage = UsageCopies::of(instrument);
     println!(
-        "usage-copies: dropped={} displaced={} owned={} unclaimed_usage={} \
-         displaced_visible={} owner_bytes={}",
-        usage.dropped,
-        usage.displaced,
-        usage.owned,
-        usage.unclaimed,
-        usage.displaced_visible,
-        usage.owner_bytes
+        "usage-copies: dropped={} displaced={} owned={} displaced_visible={} owner_bytes={}",
+        usage.dropped, usage.displaced, usage.owned, usage.displaced_visible, usage.owner_bytes
     );
 }
 

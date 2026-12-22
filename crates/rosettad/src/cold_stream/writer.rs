@@ -237,7 +237,6 @@ pub(super) fn write(
             "usageIdentitiesOwned": usage.owned,
             "usageCopiesDropped": usage.dropped,
             "usageCopiesDisplaced": usage.displaced,
-            "usageIdentitiesUnclaimed": usage.unclaimed,
             "usageDisplacedVisible": usage.displaced_visible,
             "usageOwnerBytes": usage.owner_bytes,
             // W1 waits and reader prologue waits so far (the streaming

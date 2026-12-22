@@ -490,8 +490,8 @@ impl<'a> FoldState<'a> {
         // A response-level usage correction targeting a tool row in this same
         // cold plan is part of the row's final value, not a reason to insert
         // and immediately update it. Preserve normal last-writer semantics in
-        // the deterministic source order; unrelated response usage stays in
-        // the tail and uses the ordinary canonical path.
+        // the deterministic source order; everything else stays in the tail
+        // and uses the ordinary canonical path.
         let message_indexes = messages
             .iter()
             .enumerate()
@@ -507,10 +507,6 @@ impl<'a> FoldState<'a> {
             .collect::<BTreeMap<_, _>>();
         let mut remaining_tail = Vec::with_capacity(tail.len());
         let mut folded_usage = 0_u64;
-        // Folded usage records whose response identity no owner index ever
-        // sees (each snapshot of a row counts): measured only, so the
-        // cold/live ownership gap has a size.
-        let mut unclaimed_usage = 0_u64;
         let mut usage_seen = BTreeSet::new();
         for buffered in tail {
             let IngestOp::Usage {
@@ -534,11 +530,13 @@ impl<'a> FoldState<'a> {
                 continue;
             };
             let message = &mut messages[*index].row;
-            if message.at.is_none() {
-                // Usage may supply the accounting bucket's missing timestamp,
-                // but that is not a timestamped conversation record. Use the
-                // ordinary usage path after inserting the undated opener so
-                // live ingest and cold replay preserve the same activity.
+            // Usage with a response identity may be a copy of another
+            // session's: only the ordinary path asks who owns it. And usage
+            // may supply the accounting bucket's missing timestamp, but that
+            // is not a timestamped conversation record: after inserting the
+            // undated opener, the ordinary path preserves the same activity
+            // as live ingest.
+            if identity.is_some() || message.at.is_none() {
                 remaining_tail.push(buffered);
                 continue;
             }
@@ -548,9 +546,6 @@ impl<'a> FoldState<'a> {
             }
             note_session_touch(&mut session_touches, session_id, Some(*ts));
             folded_usage = folded_usage.saturating_add(1);
-            if identity.is_some() {
-                unclaimed_usage = unclaimed_usage.saturating_add(1);
-            }
         }
         let tail = remaining_tail;
 
@@ -566,7 +561,6 @@ impl<'a> FoldState<'a> {
                 session_touches,
                 tool_activity,
                 folded_usage,
-                unclaimed_usage,
                 usage_seen,
                 unmatched_usage: BTreeMap::new(),
             },

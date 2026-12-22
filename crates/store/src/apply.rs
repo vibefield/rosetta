@@ -104,12 +104,6 @@ pub struct ApplyStats {
     /// Approximate resident bytes of the usage owner index after this apply:
     /// a gauge, so merging keeps the larger value.
     pub usage_owner_bytes: u64,
-    /// Usage records carrying a response identity that the cold fold merged
-    /// straight onto their dated tool row, so they never reached
-    /// `UsageOwners`: neither registered nor checked for a copy. Records, not
-    /// rows: each of a row's successive snapshots counts. Counted only; live
-    /// ingest claims the same records (ARCHITECTURE §4.1.3, counting rule 2).
-    pub usage_identities_unclaimed: u64,
     pub drift_recorded: u64,
     /// Distinct session/hour/model keys rebuilt after the batch. This remains
     /// bounded by changed buckets, not changed messages.
@@ -210,7 +204,6 @@ impl ApplyStats {
         self.usage_displaced_sessions
             .extend(batch.usage_displaced_sessions.iter().cloned());
         self.usage_owner_bytes = self.usage_owner_bytes.max(batch.usage_owner_bytes);
-        self.usage_identities_unclaimed += batch.usage_identities_unclaimed;
         self.drift_recorded += batch.drift_recorded;
         self.bucket_rebuilds += batch.bucket_rebuilds;
         self.source_sweeps += batch.source_sweeps;
