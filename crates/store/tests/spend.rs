@@ -503,9 +503,11 @@ impl World {
                 }
             }
             if mix.one_in(4) {
+                let (one, other) = (mix.moment(start), mix.moment(start));
                 ops.push(IngestOp::SessionUsageTotals(SessionUsageTotals {
                     session_id: id.clone(),
-                    ts: mix.moment(start),
+                    since: one.min(other),
+                    ts: one.max(other),
                     models: vec![ModelUsageTotal {
                         model: mix.pick(&[HAIKU, NO_PRICE]).into(),
                         input: mix.below(900_000),
@@ -515,6 +517,8 @@ impl World {
                         cache_write: mix.below(900_000),
                         web_searches: 0,
                         estimated_pico_usd: mix.one_in(2).then(|| mix.below(9_000_000_000_000)),
+                        billed_pico_usd: None,
+                        own_requests: None,
                     }],
                 }));
             }
@@ -866,6 +870,7 @@ fn a_saved_total_stands_at_its_reading_and_in_its_model() {
     ops.extend(reply("root", 0, Some(AT), Some(HAIKU), io(1_000, 0)));
     ops.push(IngestOp::SessionUsageTotals(SessionUsageTotals {
         session_id: "root".into(),
+        since: AT,
         ts: AT + 5 * HOUR + 1_234_567,
         models: vec![ModelUsageTotal {
             model: HAIKU.into(),
@@ -876,6 +881,8 @@ fn a_saved_total_stands_at_its_reading_and_in_its_model() {
             cache_write: 0,
             web_searches: 0,
             estimated_pico_usd: Some(4_000_000_000),
+            billed_pico_usd: None,
+            own_requests: None,
         }],
     }));
     let got = ask(

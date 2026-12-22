@@ -669,6 +669,7 @@ fn a_saved_total_says_that_usage_moved() {
     let total = |input| {
         vec![IngestOp::SessionUsageTotals(SessionUsageTotals {
             session_id: "s1".into(),
+            since: SPENT_AT,
             ts: SPENT_AT,
             models: vec![ModelUsageTotal {
                 model: HAIKU.into(),
@@ -679,6 +680,8 @@ fn a_saved_total_says_that_usage_moved() {
                 cache_write: 0,
                 web_searches: 0,
                 estimated_pico_usd: None,
+                billed_pico_usd: None,
+                own_requests: None,
             }],
         })]
     };
