@@ -4,10 +4,11 @@
 
 use std::time::Duration;
 
-use rosetta_core::IngestOp;
 use rosetta_core::rows::{
-    MessageKind, MessageRow, ProjectRow, RuntimeRow, SessionRole, SessionRow, StreamState,
+    MessageKind, MessageRow, ProjectRow, RuntimeRow, SessionRole, SessionRow, SessionUsageRow,
+    StreamState, TokenSnapshot,
 };
+use rosetta_core::{IngestOp, ModelUsageTotal, SessionUsageTotals};
 use rosetta_server::{Hub, HubConfig, HubItem};
 use rosetta_store::hot::{MetaEffects, Mutation};
 use rosetta_store::{Batch, CheckpointUpdate, SourceMode, SourceWrite, Store, queries};
@@ -587,4 +588,207 @@ fn a_cold_build_announces_its_growing_library_on_the_meta_topic() {
         pump(&mut store, &hub);
         assert_eq!(announced(&drain(&meta)), [step as u64 + 1], "{name}");
     }
+}
+
+/// The roots a meta reader was told of, in order; `None` stands for all.
+fn usage_moves(seen: &[Mutation]) -> Vec<Option<&str>> {
+    seen.iter()
+        .filter_map(|mutation| match mutation {
+            Mutation::UsageMoved { root_session_id } => Some(root_session_id.as_deref()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn apply(store: &mut Store, ops: Vec<IngestOp>) {
+    store
+        .apply(&Batch {
+            ops,
+            ..Batch::default()
+        })
+        .unwrap();
+}
+
+const HAIKU: &str = "claude-haiku-4-5";
+/// Every reply below is of one moment, so none moves a session's activity.
+const SPENT_AT: i64 = 3_600_000;
+
+fn used(input: i64, output: i64) -> TokenSnapshot {
+    TokenSnapshot {
+        input: Some(input),
+        output: Some(output),
+        ..TokenSnapshot::default()
+    }
+}
+
+/// A row that no source owns, as operations.
+fn row(row: MessageRow) -> Vec<IngestOp> {
+    IngestOp::project_message(MessageRow {
+        src_cursor: None,
+        src_offset: None,
+        ..row
+    })
+}
+
+/// A reply whose usage is `tokens`.
+fn reply(session: &str, timeline_id: &str, tokens: TokenSnapshot) -> Vec<IngestOp> {
+    row(MessageRow {
+        session_id: session.into(),
+        kind: MessageKind::Agent,
+        ts: Some(SPENT_AT),
+        model: Some(HAIKU.into()),
+        usage: Some(tokens),
+        ..message(timeline_id, 0)
+    })
+}
+
+/// `s1` with its subagent `c1`, each with a reply, and a reader of the meta
+/// topic that has heard everything so far.
+fn spending() -> (Store, Hub, rosetta_server::Subscription) {
+    let mut store = store_with_meta();
+    let mut subagent = session("c1", None);
+    subagent.parent_session_id = Some("s1".into());
+    subagent.root_session_id = "s1".into();
+    subagent.role = SessionRole::Subagent;
+    let mut ops = vec![IngestOp::SessionMeta(subagent)];
+    ops.extend(reply("s1", "r1", used(1_000, 1)));
+    ops.extend(reply("c1", "r2", used(1_000, 1)));
+    apply(&mut store, ops);
+    let hub = Hub::new(HubConfig::default(), 1);
+    hub.warm(store.conn()).unwrap();
+    store.drain_meta_effects();
+    let meta = hub.subscribe_meta();
+    (store, hub, meta)
+}
+
+/// Claude Code's `cost-state`: a total beside the transcript's messages. It
+/// changes no row of the mirror, so nothing else tells a reader.
+#[test]
+fn a_saved_total_says_that_usage_moved() {
+    let (mut store, hub, meta) = spending();
+    let total = |input| {
+        vec![IngestOp::SessionUsageTotals(SessionUsageTotals {
+            session_id: "s1".into(),
+            ts: SPENT_AT,
+            models: vec![ModelUsageTotal {
+                model: HAIKU.into(),
+                input,
+                output: 2,
+                thinking: None,
+                cache_read: 0,
+                cache_write: 0,
+                web_searches: 0,
+                estimated_pico_usd: None,
+            }],
+        })]
+    };
+    apply(&mut store, total(9_000));
+    pump(&mut store, &hub);
+    let seen = drain(&meta);
+    assert_eq!(usage_moves(&seen), [Some("s1")], "{seen:?}");
+
+    // The same total read again adds what it added before.
+    apply(&mut store, total(9_000));
+    pump(&mut store, &hub);
+    assert!(usage_moves(&drain(&meta)).is_empty());
+
+    // A total that everything recorded already reaches adds nothing now.
+    apply(&mut store, total(10));
+    pump(&mut store, &hub);
+    assert_eq!(usage_moves(&drain(&meta)), [Some("s1")]);
+}
+
+/// The last record of a streamed reply gives its whole usage at the moment its
+/// first record had, so no session's activity moves with it.
+#[test]
+fn a_replys_final_record_says_that_usage_moved() {
+    let (mut store, hub, meta) = spending();
+    let last = |output| {
+        vec![IngestOp::Usage {
+            identity: None,
+            session_id: "c1".into(),
+            response: "r2".into(),
+            ts: SPENT_AT,
+            model: Some(HAIKU.into()),
+            tokens: used(1_000, output),
+        }]
+    };
+    apply(&mut store, last(700));
+    pump(&mut store, &hub);
+    let seen = drain(&meta);
+    assert_eq!(
+        usage_moves(&seen),
+        [Some("s1")],
+        "a subagent's usage is its root's: {seen:?}"
+    );
+
+    apply(&mut store, last(700));
+    pump(&mut store, &hub);
+    assert!(
+        usage_moves(&drain(&meta)).is_empty(),
+        "the same record again changes no figure"
+    );
+}
+
+/// Antigravity keeps its usage beside its messages, one sample for a step.
+#[test]
+fn a_usage_sample_says_that_usage_moved() {
+    let (mut store, hub, meta) = spending();
+    let sample = |input| {
+        vec![IngestOp::SessionUsage(SessionUsageRow {
+            session_id: "s2".into(),
+            key: "step-4".into(),
+            ts: SPENT_AT,
+            model: Some("gemini-3-pro-preview".into()),
+            tokens: used(input, 30),
+            identity: None,
+        })]
+    };
+    apply(&mut store, sample(500));
+    pump(&mut store, &hub);
+    let seen = drain(&meta);
+    assert_eq!(usage_moves(&seen), [Some("s2")], "{seen:?}");
+
+    apply(&mut store, sample(500));
+    pump(&mut store, &hub);
+    assert!(usage_moves(&drain(&meta)).is_empty());
+}
+
+#[test]
+fn what_uses_no_tokens_says_nothing_of_usage() {
+    let (mut store, hub, meta) = spending();
+    let mut ops = row(MessageRow {
+        ordinal: 1,
+        ts: Some(SPENT_AT + 5),
+        ..message("prompt", 0)
+    });
+    ops.push(IngestOp::SessionMeta(session("s2", Some("Named"))));
+    apply(&mut store, ops);
+    pump(&mut store, &hub);
+    let seen = drain(&meta);
+    assert!(!seen.is_empty(), "both sessions' rows moved");
+    assert!(usage_moves(&seen).is_empty(), "{seen:?}");
+}
+
+/// A subagent's parent can be read after it. Its usage then counts for another
+/// root, and no hour row changes to say so.
+#[test]
+fn a_session_that_comes_under_another_root_moves_the_usage_of_both() {
+    let (mut store, hub, meta) = spending();
+    let mut ops = reply("s2", "r3", used(400, 4));
+    ops.push(IngestOp::SessionMeta(session("s2", None)));
+    apply(&mut store, ops);
+    pump(&mut store, &hub);
+    drain(&meta);
+
+    let mut adopted = session("s2", None);
+    adopted.parent_session_id = Some("s1".into());
+    adopted.root_session_id = "s1".into();
+    adopted.role = SessionRole::Subagent;
+    apply(&mut store, vec![IngestOp::SessionMeta(adopted)]);
+    pump(&mut store, &hub);
+    let seen = drain(&meta);
+    let mut moved = usage_moves(&seen);
+    moved.sort_unstable();
+    assert_eq!(moved, [Some("s1"), Some("s2")], "{seen:?}");
 }

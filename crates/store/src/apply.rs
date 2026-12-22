@@ -318,8 +318,8 @@ use metadata::{apply_project, apply_runtime, apply_session, apply_session_title}
 pub(crate) use ram_reconcile::RamReconciliationBuffer;
 pub(crate) use rows::{BULK_MAINTENANCE, LIVE_MAINTENANCE, Maintenance};
 use rows::{
-    BucketKey, apply_message, apply_tool_updates, finalize_source_tools, flush_session_touches,
-    mark_bucket, rebuild_bucket,
+    BucketKey, apply_message, apply_tool_updates, bucket_usage, finalize_source_tools,
+    flush_session_touches, mark_bucket, rebuild_bucket,
 };
 use usage_claims::{apply_row_usage, apply_sample_usage};
 pub(crate) use usage_owners::UsageOwners;
@@ -1557,7 +1557,7 @@ fn apply_batch_ops(
                     apply_checkpoint(tx, checkpoint, drift)?;
                 }
                 flush_session_touches(tx, &mut stats)?;
-                fold_dirty_buckets(tx, batch, dirty_buckets, &mut stats)?;
+                fold_dirty_buckets(tx, batch, dirty_buckets, &mut stats, meta_effects)?;
                 return Ok(stats);
             }
 
@@ -1576,7 +1576,7 @@ fn apply_batch_ops(
             // session's title and activity time. Unlike the row mutations
             // below, these are collected on the cold paths too — that is the
             // whole point of the cheaper granularity.
-            if let Some(fx) = meta_effects
+            if let Some(fx) = meta_effects.as_deref_mut()
                 && (direct_cold_generation
                     || matches!(source.mode, SourceMode::Append | SourceMode::Activate))
             {
@@ -1771,16 +1771,18 @@ fn apply_batch_ops(
         apply_checkpoint(tx, checkpoint, drift)?;
     }
     flush_session_touches(tx, &mut stats)?;
-    fold_dirty_buckets(tx, batch, dirty_buckets, &mut stats)?;
+    fold_dirty_buckets(tx, batch, dirty_buckets, &mut stats, meta_effects)?;
     Ok(stats)
 }
 
-/// Recompute every hourly bucket a batch touched.
+/// Recompute every hourly bucket a batch touched, and name the sessions whose
+/// usage that changed: a prompt or a tool result moves only a bucket's counts.
 fn fold_dirty_buckets(
     tx: &Transaction,
     batch: &Batch,
     dirty_buckets: BTreeSet<BucketKey>,
     stats: &mut ApplyStats,
+    meta: Option<&mut MetaEffects>,
 ) -> Result<(), StoreError> {
     let started = Instant::now();
     let mut hours = BTreeSet::new();
@@ -1806,11 +1808,19 @@ fn fold_dirty_buckets(
         }
         _ => None,
     };
-    for (session_id, hour_ts, model) in &hours {
-        rebuild_bucket(tx, session_id, *hour_ts, model, inserted)?;
+    let mut moved = BTreeSet::new();
+    for (session_id, hour_ts, model) in hours {
+        let before = bucket_usage(tx, &session_id, hour_ts, &model)?;
+        rebuild_bucket(tx, &session_id, hour_ts, &model, inserted)?;
         stats.bucket_rebuilds += 1;
+        if bucket_usage(tx, &session_id, hour_ts, &model)? != before {
+            moved.insert(session_id);
+        }
     }
-    crate::usage_totals::reconcile_touched(tx, &touched)?;
+    moved.extend(crate::usage_totals::reconcile_touched(tx, &touched)?);
+    if let Some(meta) = meta {
+        meta.usage.extend(moved);
+    }
     stats.canonical_apply_nanos += elapsed_nanos(started);
     Ok(())
 }

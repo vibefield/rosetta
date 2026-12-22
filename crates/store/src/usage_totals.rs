@@ -69,11 +69,12 @@ pub(crate) fn reconcile_all(conn: &Connection) -> Result<(), StoreError> {
 }
 
 /// Rebuild the additions of every tree a batch touched: each session with the
-/// earliest time at which something of it moved.
+/// earliest time at which something of it moved. Returns the roots whose
+/// readings now add something else than they did.
 pub(crate) fn reconcile_touched(
     conn: &Connection,
     touched: &BTreeMap<String, Ms>,
-) -> Result<(), StoreError> {
+) -> Result<BTreeSet<String>, StoreError> {
     let mut roots = BTreeMap::<String, Ms>::new();
     let mut root = conn.prepare_cached("SELECT root_session_id FROM session WHERE id = ?1")?;
     for (session, at) in touched {
@@ -82,10 +83,27 @@ pub(crate) fn reconcile_touched(
             *from = (*from).min(*at);
         }
     }
+    let mut moved = BTreeSet::new();
     for (root, from) in roots {
-        reconcile_tree(conn, &root, from)?;
+        if reconcile_tree(conn, &root, from)? {
+            moved.insert(root);
+        }
     }
-    Ok(())
+    Ok(moved)
+}
+
+/// A row of what readings added: its session, hour, model and values.
+type Added = (String, Ms, String, [Option<i64>; 9]);
+
+const ADDED: &str = "session_id, hour_ts, model, in_tokens, out_tokens, cache_r_tokens,
+    cache_w_tokens, think_tokens, web_searches, cost_pusd, billed_pusd, unpriced_tokens";
+
+fn added_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Added> {
+    let mut values = [None; 9];
+    for (at, value) in values.iter_mut().enumerate() {
+        *value = row.get(at + 3)?;
+    }
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, values))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -175,19 +193,22 @@ fn model_key(model: &str) -> &str {
     resolve(model).map_or_else(|| strip_context_tag(model), |model| model.id)
 }
 
-fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<(), StoreError> {
+/// Whether the tree's readings now add something else than they did.
+fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<bool, StoreError> {
     let readings = readings(conn, root)?;
     let last = readings.iter().map(|reading| reading.ts).max();
     if last.is_some_and(|last| from > last) {
-        return Ok(());
+        return Ok(false);
     }
-    conn.prepare_cached(
-        "DELETE FROM usage_bucket WHERE source = 'reported' AND session_id IN
-         (SELECT id FROM session WHERE root_session_id = ?1)",
-    )?
-    .execute([root])?;
+    let before = conn
+        .prepare_cached(&format!(
+            "DELETE FROM usage_bucket WHERE source = 'reported' AND session_id IN
+             (SELECT id FROM session WHERE root_session_id = ?1) RETURNING {ADDED}"
+        ))?
+        .query_map([root], added_row)?
+        .collect::<Result<BTreeSet<_>, _>>()?;
     if readings.is_empty() {
-        return Ok(());
+        return Ok(!before.is_empty());
     }
 
     let parents = conn
@@ -281,30 +302,56 @@ fn reconcile_tree(conn: &Connection, root: &str, from: Ms) -> Result<(), StoreEr
         }
         spent.extend(more);
     }
-    let mut insert = conn.prepare_cached(
-        "INSERT INTO usage_bucket (session_id, hour_ts, model, source, in_tokens, out_tokens,
-         cache_r_tokens, cache_w_tokens, think_tokens, web_searches, cost_pusd, billed_pusd,
-         unpriced_tokens)
-         VALUES (?1, ?2, ?3, 'reported', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-    )?;
-    for ((session, hour, model), usage) in added {
-        let [input, output, cache_read, cache_write, thinking, searches] = usage.counts;
+    let now: BTreeSet<Added> = added
+        .into_iter()
+        .map(|((session, hour, model), usage)| {
+            let [input, output, cache_read, cache_write, thinking, searches] = usage.counts;
+            let values = [
+                Some(input),
+                Some(output - thinking),
+                Some(cache_read),
+                Some(cache_write),
+                Some(thinking),
+                Some(searches),
+                usage.cost,
+                usage.billed,
+                Some(usage.unpriced),
+            ];
+            (session, hour, model, values)
+        })
+        .collect();
+    let mut insert = conn.prepare_cached(&format!(
+        "INSERT INTO usage_bucket ({ADDED}, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'reported')"
+    ))?;
+    for (session, hour, model, values) in &now {
+        let [
+            input,
+            output,
+            cache_read,
+            cache_write,
+            thinking,
+            searches,
+            cost,
+            billed,
+            unpriced,
+        ] = values;
         insert.execute(params![
             session,
             hour,
             model,
             input,
-            output - thinking,
+            output,
             cache_read,
             cache_write,
             thinking,
             searches,
-            usage.cost,
-            usage.billed,
-            usage.unpriced
+            cost,
+            billed,
+            unpriced
         ])?;
     }
-    Ok(())
+    Ok(now != before)
 }
 
 /// The list price of tokens the agent gave no estimate for, from the function

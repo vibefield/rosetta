@@ -777,7 +777,7 @@ async fn a_removed_store_resyncs_the_meta_stream_with_the_librarys_new_revision(
     });
     wait_for_frames(&frames, 2).await;
     hub.remove_store("beta", now_ms());
-    wait_for_frames(&frames, 4).await;
+    wait_for_frames(&frames, 5).await;
     {
         let seen = frames.lock().unwrap();
         let revision = |frame: &ServerFrame| match frame {
@@ -789,8 +789,108 @@ async fn a_removed_store_resyncs_the_meta_stream_with_the_librarys_new_revision(
         assert_eq!(revision(&seen[1]), Some(3));
         assert!(matches!(seen[2], ServerFrame::Resync), "{:?}", seen[2]);
         assert_eq!(revision(&seen[3]), Some(0), "alpha's own revision");
-        assert_eq!(seen.len(), 4, "no frame beyond the snapshot");
+        // A snapshot carries no usage, and moves queued before the barrier
+        // are gone: any session's may be another now.
+        assert_eq!(
+            seen[4],
+            ServerFrame::Mutation {
+                stamp: None,
+                mutation: moved(None)
+            }
+        );
+        assert_eq!(seen.len(), 5, "no other frame beyond the snapshot");
     }
+    task.abort();
+}
+
+fn moved(root: Option<&str>) -> Mutation {
+    Mutation::UsageMoved {
+        root_session_id: root.map(str::to_owned),
+    }
+}
+
+/// The first move is said at once, the next ones together half a second later,
+/// and the last one always.
+#[test]
+fn usage_moves_are_said_at_most_twice_a_second() {
+    let mut usage = UsageMoves::default();
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    assert!(usage.due(start).is_empty());
+
+    usage.waiting.insert(Some("s1".into()));
+    assert_eq!(usage.due(start), [moved(Some("s1"))]);
+    assert!(usage.due(after(1)).is_empty(), "said once");
+
+    for ms in 1..500 {
+        usage.waiting.insert(Some("s1".into()));
+        assert!(usage.due(after(ms)).is_empty());
+    }
+    usage.waiting.insert(Some("s2".into()));
+    assert_eq!(
+        usage.due(after(500)),
+        [moved(Some("s1")), moved(Some("s2"))]
+    );
+    assert!(usage.due(after(9_000)).is_empty());
+
+    // After a quiet time a move is said at once again. All is every root.
+    usage.waiting.insert(Some("s1".into()));
+    usage.waiting.insert(None);
+    assert_eq!(usage.due(after(9_000)), [moved(None)]);
+}
+
+/// A burst of moves waits its turn without holding back any other frame.
+#[tokio::test]
+async fn the_meta_stream_paces_usage_moves() {
+    let mut h = harness();
+    let sink = RecordingSink::default();
+    let frames = sink.frames.clone();
+    let hub = h.state.hub.clone();
+    let enrolled = h.state.enrolled.clone();
+    let task = tokio::spawn(async move {
+        let mut sink = sink;
+        run_meta_stream(hub, enrolled, &mut sink).await;
+    });
+    wait_for_frames(&frames, 2).await;
+    let usage = |frames: &Arc<Mutex<Vec<ServerFrame>>>| {
+        let seen = frames.lock().unwrap();
+        let said = seen.iter().filter_map(|frame| match frame {
+            ServerFrame::Mutation {
+                stamp: None,
+                mutation: mutation @ Mutation::UsageMoved { .. },
+            } => Some(mutation.clone()),
+            _ => None,
+        });
+        said.collect::<Vec<_>>()
+    };
+
+    let started = std::time::Instant::now();
+    for _ in 0..50 {
+        h.state.hub.usage_moved_all();
+    }
+    let mut titled = h.state.hub.session("s1").unwrap();
+    titled.title = Some("Named".into());
+    h.store
+        .apply(&Batch {
+            ops: vec![IngestOp::SessionMeta(titled)],
+            ..Batch::default()
+        })
+        .unwrap();
+    h.absorb();
+    wait_for_frames(&frames, 4).await;
+    if started.elapsed() < USAGE_PACE {
+        assert_eq!(usage(&frames), [moved(None)], "the burst waits");
+        assert!(matches!(
+            &frames.lock().unwrap()[3],
+            ServerFrame::Mutation {
+                mutation: Mutation::Session(_),
+                ..
+            }
+        ));
+    }
+    wait_for_frames(&frames, 5).await;
+    assert!(started.elapsed() >= USAGE_PACE);
+    assert_eq!(usage(&frames), [moved(None), moved(None)]);
     task.abort();
 }
 

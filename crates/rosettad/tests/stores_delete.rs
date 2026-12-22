@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use support::stores::{
-    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, post_with_late_body, request,
-    status_of, store_members, succeeded, transcript,
+    BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, meta_frames_until,
+    post_with_late_body, request, status_of, store_members, succeeded, transcript,
 };
 
 fn row<'a>(stores: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
@@ -73,49 +73,6 @@ fn two_stores(home: &Home) -> (serde_json::Value, serde_json::Value) {
     (alpha, beta)
 }
 
-/// The frames a meta socket reads from its snapshot on, while `act` runs once
-/// the first snapshot is in: up to and including the next snapshot after a
-/// resync.
-async fn meta_frames_across(
-    origin: &str,
-    act: impl FnOnce() + Send + 'static,
-) -> Vec<serde_json::Value> {
-    use futures_util::StreamExt;
-    use tokio_tungstenite::tungstenite::Message;
-    let address = origin.strip_prefix("http://").unwrap();
-    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws/meta"))
-        .await
-        .unwrap();
-    let mut seen: Vec<serde_json::Value> = Vec::new();
-    let mut act = Some(act);
-    let mut acting = None;
-    let deadline = tokio::time::Instant::now() + support::stores::CEILING;
-    loop {
-        let message = tokio::time::timeout_at(deadline, socket.next())
-            .await
-            .unwrap_or_else(|_| panic!("no snapshot after a resync; frames: {seen:?}"));
-        let Some(Ok(Message::Text(text))) = message else {
-            if matches!(message, Some(Ok(Message::Ping(_) | Message::Pong(_)))) {
-                continue;
-            }
-            panic!("the socket ended; frames: {seen:?}");
-        };
-        let frame: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
-        let snapshot = frame["frame"] == "meta_snapshot";
-        seen.push(frame);
-        let resynced = seen.iter().any(|frame| frame["frame"] == "resync");
-        if snapshot && resynced {
-            if let Some(acting) = acting.take() {
-                let _ = acting.await;
-            }
-            return seen;
-        }
-        if snapshot && let Some(act) = act.take() {
-            acting = Some(tokio::task::spawn_blocking(act));
-        }
-    }
-}
-
 /// A store deleted while the daemon serves: the answer
 /// comes at once, its folder is gone with nothing left beside it, its sessions
 /// and its own address answer 404, the other store reads on, a meta reader
@@ -142,17 +99,21 @@ fn a_store_deleted_while_running_leaves_nothing_and_the_other_store_reads_on() {
     let origin = daemon.origin.clone();
     let answer = std::sync::Arc::new(std::sync::Mutex::new(None));
     let took = std::sync::Arc::new(std::sync::Mutex::new(Duration::ZERO));
-    let frames = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(meta_frames_across(&daemon.origin, {
-            let (answer, took) = (answer.clone(), took.clone());
-            move || {
-                let started = Instant::now();
-                let reply = request(&origin, "POST", "/api/stores/beta/delete", Some(&json!({})));
-                *took.lock().unwrap() = started.elapsed();
-                *answer.lock().unwrap() = Some(reply);
-            }
-        }));
+    let act = {
+        let (answer, took) = (answer.clone(), took.clone());
+        move || {
+            let started = Instant::now();
+            let reply = request(&origin, "POST", "/api/stores/beta/delete", Some(&json!({})));
+            *took.lock().unwrap() = started.elapsed();
+            *answer.lock().unwrap() = Some(reply);
+        }
+    };
+    // Up to and including the next snapshot after a resync.
+    let frames = meta_frames_until(&daemon.origin, act, |seen| {
+        seen.last()
+            .is_some_and(|frame| frame["frame"] == "meta_snapshot")
+            && seen.iter().any(|frame| frame["frame"] == "resync")
+    });
     let (status, answer) = answer.lock().unwrap().take().unwrap();
     let took = *took.lock().unwrap();
     assert_eq!(status, 200, "{answer}");

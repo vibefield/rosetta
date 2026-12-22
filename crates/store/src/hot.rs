@@ -349,11 +349,17 @@ pub struct MetaEffects {
     pub runtimes: BTreeSet<String>,
     pub projects: BTreeSet<String>,
     pub sessions: BTreeSet<String>,
+    /// The sessions whose hour rows say another usage, or another cost of it.
+    /// No row of the mirror changes with them.
+    pub usage: BTreeSet<String>,
 }
 
 impl MetaEffects {
     pub fn is_empty(&self) -> bool {
-        self.runtimes.is_empty() && self.projects.is_empty() && self.sessions.is_empty()
+        self.runtimes.is_empty()
+            && self.projects.is_empty()
+            && self.sessions.is_empty()
+            && self.usage.is_empty()
     }
 
     /// Record which mirror-backed row this op may change. Idempotent set
@@ -383,6 +389,7 @@ impl MetaEffects {
         self.runtimes.extend(other.runtimes);
         self.projects.extend(other.projects);
         self.sessions.extend(other.sessions);
+        self.usage.extend(other.usage);
     }
 }
 

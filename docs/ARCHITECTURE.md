@@ -2905,6 +2905,22 @@ window by model and, when asked, in steps, by member, by kind and with its worki
   with none built the answer is 503 `not_ready`. The route spans sessions, so a grant never
   opens it.
 
+**`usage_moved` on `/ws/meta` (protocol 31).** It names a root session whose usage, or the cost
+of it, is another figure now, its subagents' included. It carries no figure: a reader asks
+`/api/spend` again.
+
+- *Raised where the hour rows are written:* `MetaEffects::usage` holds the sessions whose
+  `recorded` rows or saved totals hold other values than before the batch. A prompt or a record
+  read twice says nothing. Claude Code's `cost-state`, a reply's final record and Antigravity's
+  samples change no row of the metadata mirror, so before this no reader heard of them.
+- *Named by root:* the hub maps each session through its merged view. A session that comes under
+  another root, or that another store now owns, names every root whose sum it changes.
+- *`root_session_id: null` stands for every session:* after a build is published or a store
+  joins, after stored usage is priced again, and after each `resync`, because the moves queued
+  before it are gone and its snapshot carries no usage.
+- *At most twice a second:* each socket says a first move at once and holds the next ones for
+  half a second, so a root is named once for all of them and the last move is always said.
+
 **Protocol v21, then v22, then v23.** `TokenSnapshot` gains the new fields, v22 adds
 `requests`, and v23 adds `unrecorded_output` beside every spend figure and the coverage report
 on `/api/pricing`.
