@@ -440,10 +440,10 @@ fn a_forks_part_filed_under_the_origin_moves_to_the_fork_and_stays_there() {
 }
 
 /// The archive an earlier version left of the files under `root`: one session
-/// for both sides' parts of the subagent, filed under the fork, whose folder it
-/// read first. It was running when the subagent came, so that has a batch after
-/// its parents'.
-fn archived_before(root: &TempDir) -> TempDir {
+/// for both sides' parts of the subagent, under the session whose folder it
+/// read first, with that of the last one as its parent. It was running when the
+/// subagent came, so that has a batch after its parents'.
+fn archived_before(root: &TempDir, read: [&str; 2]) -> TempDir {
     let (now, before) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let mut ledger = Ledger::open(now.path()).unwrap();
     let mut store = Store::open_in_memory().unwrap();
@@ -452,6 +452,7 @@ fn archived_before(root: &TempDir) -> TempDir {
     let runtime = runtime(&ClaudeCodeAdapter, root).id;
     let plain = |native: &str| ids::session_id(&runtime, native);
     let known = ["origin", "fork", "a1"].map(plain);
+    let [first_read, last_read] = read.map(plain);
     let mut ledger = Ledger::open(before.path()).unwrap();
     for entry in scan_ledger(now.path()).unwrap().entries {
         match entry {
@@ -468,8 +469,8 @@ fn archived_before(root: &TempDir) -> TempDir {
                     if let IngestOp::SessionMeta(row) = op
                         && row.id == known[2]
                     {
-                        row.parent_session_id = Some(known[1].clone());
-                        row.root_session_id.clone_from(&known[1]);
+                        row.root_session_id.clone_from(&first_read);
+                        row.parent_session_id = Some(last_read.clone());
                     }
                 }
                 let (later, first): (Vec<_>, Vec<_>) = ops
@@ -530,19 +531,21 @@ fn rebuilt_from(root: &TempDir, archive: &TempDir) -> Store {
 #[test]
 fn a_rebuild_puts_a_subagent_back_under_the_session_that_made_it() {
     let root = a_fork_with_its_origins_sidecar();
-    let rebuilt = rebuilt_from(&root, &archived_before(&root));
-    // Under the fork, it would be out of sight of its origin's counter.
-    assert_eq!(
-        trees(&rebuilt),
-        [("fork".into(), 20), ("origin".into(), 460)]
-    );
+    for read in [["fork", "origin"], ["origin", "fork"]] {
+        let rebuilt = rebuilt_from(&root, &archived_before(&root, read));
+        // Under the fork, it would be out of sight of its origin's counter.
+        let counted = [("fork".into(), 20), ("origin".into(), 460)];
+        assert_eq!(trees(&rebuilt), counted, "{read:?}");
+        let made = [("origin".into(), "Explore".into(), 300)];
+        assert_eq!(parts(&rebuilt), made, "{read:?}");
+    }
 }
 
 #[test]
 fn a_rebuild_tells_the_two_parts_apart_in_an_archive_that_has_them_as_one() {
     let root = a_fork_with_its_origins_sidecar();
     both_go_on(&root);
-    let archive = archived_before(&root);
+    let archive = archived_before(&root, ["fork", "origin"]);
     let mut rebuilt = rebuilt_from(&root, &archive);
     assert_each_side_has_its_part(&rebuilt);
     // And where they still stand, the next pass over them takes nothing back.

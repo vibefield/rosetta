@@ -184,18 +184,17 @@ impl ReplayAdmission {
         for op in ops.iter_mut() {
             if let IngestOp::SessionMeta(row) = op
                 && let Some(root) = self.roots.get(&row.id)
-                && *root != row.root_session_id
                 && known.contains(root)
             {
-                // Another subagent stays the parent.
+                row.root_session_id.clone_from(root);
+                // Another child stays the parent, another root does not.
                 if row
                     .parent_session_id
                     .as_ref()
-                    .is_none_or(|parent| *parent == row.root_session_id)
+                    .is_none_or(|parent| !self.roots.contains_key(parent))
                 {
                     row.parent_session_id = Some(root.clone());
                 }
-                row.root_session_id.clone_from(root);
             }
         }
         for part in self.own_parts.values() {
