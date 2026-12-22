@@ -81,9 +81,10 @@ impl RestoredPrefixes {
     /// where the file at `root` still holds exactly the records the ledger
     /// replayed, so the next start resumes it where the ledger ends and reads
     /// none of it again. A cursor is changed only when that holds: a source
-    /// whose file is gone, shorter, changed, or not a file at its path
-    /// keeps the tailless cursor the replay wrote (its next pass re-frames it
-    /// from byte zero, as before), and is never reset to a fresh one. A file
+    /// whose file is gone, unreadable, shorter, changed, or not a file at its
+    /// path keeps the tailless cursor the replay wrote (its next pass
+    /// re-frames it from byte zero, as before), and is never reset to a fresh
+    /// one. A file
     /// an adapter locates (`transcript_location`) is read through the input
     /// it names, wherever the file of the logical path sits.
     ///
@@ -124,9 +125,9 @@ impl RestoredPrefixes {
                 .transcript_location(path)
                 .filter(|location| location.logical_path == *path)
                 .map(|location| location.source);
-            let Some((tail, stamp)) =
-                prefix.verify(root, path, input.as_ref(), &tailer, opts, instrument)?
-            else {
+            let verified = prefix.verify(root, path, input.as_ref(), &tailer, opts, instrument);
+            opts.check_cancelled()?;
+            let Some((tail, stamp)) = verified.unwrap_or_default() else {
                 reattached.kept += 1;
                 continue;
             };

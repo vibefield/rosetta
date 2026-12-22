@@ -65,7 +65,7 @@ fn snapshot(store: &Store) -> Snapshot {
 }
 
 #[test]
-fn resume_replay_ignores_a_never_sealed_source_but_ordinary_rebuild_fails_closed() {
+fn a_replay_leaves_out_a_never_sealed_source_and_names_it() {
     let temp = TempDir::new().unwrap();
     let ledger_dir = temp.path().join("ledger");
     let source = SourceDef {
@@ -96,31 +96,13 @@ fn resume_replay_ignores_a_never_sealed_source_but_ordinary_rebuild_fails_closed
         provenance: Default::default(),
     };
 
-    let mut strict = Store::open_in_memory().unwrap();
-    let error = rebuild_runtime(
+    let mut store = Store::open_in_memory().unwrap();
+    let report = rebuild_runtime(
         &ClaudeCodeAdapter,
         &runtime,
         &ledger_dir,
-        &mut strict,
+        &mut store,
         &Instrument::new(),
-    )
-    .unwrap_err();
-    assert!(
-        error.to_string().contains("no complete-generation marker"),
-        "{error}"
-    );
-
-    let mut resumed = Store::open_in_memory().unwrap();
-    let report = rebuild_runtime_with_options(
-        &ClaudeCodeAdapter,
-        &runtime,
-        &ledger_dir,
-        &mut resumed,
-        &Instrument::new(),
-        RebuildOptions {
-            allow_unsealed_sources: true,
-            ..RebuildOptions::default()
-        },
     )
     .unwrap();
     assert_eq!(report.raw_records, 0);
@@ -133,7 +115,7 @@ fn resume_replay_ignores_a_never_sealed_source_but_ordinary_rebuild_fails_closed
         1
     );
     assert!(
-        queries::cursor_state(resumed.conn(), &runtime.id, &source.relative_path)
+        queries::cursor_state(store.conn(), &runtime.id, &source.relative_path)
             .unwrap()
             .is_none(),
         "the source pass, not ledger replay, must restart this path"
@@ -192,7 +174,6 @@ fn interrupted_generation_is_reserved_before_source_retry() {
         &Instrument::new(),
         RebuildOptions {
             flush_reconciliation: false,
-            allow_unsealed_sources: true,
             ..RebuildOptions::default()
         },
     )

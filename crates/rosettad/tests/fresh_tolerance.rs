@@ -24,7 +24,8 @@ use rosetta_pipeline::{
     meta_ingest_inventory_into, stream_closed_sources_into, streamed_setup,
 };
 use rosetta_store::Store;
-use support::ledger::sealed_by_the_reader_before;
+use support::ledger::{half_read, sealed_by_the_reader_before, segments, torn};
+use support::stores::{BASIC_SESSION, TOOL_SESSION, projection_messages, transcript};
 use tempfile::TempDir;
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -405,6 +406,107 @@ fn a_rebuild_publishes_past_a_malformed_record() {
             Some("streaming")
         );
     }
+}
+
+/// A home with two sessions, `BASIC_SESSION` and `TOOL_SESSION`, and its
+/// index, built whole.
+fn two_sessions(temp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+    let home = temp.path().join("home");
+    let claude = claude_home(&home);
+    copy_tree(
+        &fixture("claude-code", "2.1.241", "tool-use", "claude-config"),
+        &claude,
+    );
+    let db = temp.path().join("archive/rosetta.db");
+    assert_success(&run_serve(&home, &db, "claude-code"));
+    (home, claude, db)
+}
+
+/// A daemon that quit while it read a file for the first time leaves records
+/// with no seal. A rebuild cannot read the rest, so it leaves that source out
+/// and says so, and the next start reads the file from its first byte.
+#[test]
+fn a_rebuild_leaves_out_a_source_still_being_read_and_the_next_start_reads_it() {
+    let temp = TempDir::new().unwrap();
+    let (home, _, db) = two_sessions(&temp);
+    let whole = projection_messages(&db);
+    half_read(
+        &db.with_extension("ledger").join("claude-code"),
+        TOOL_SESSION,
+    );
+
+    let said = assert_success(&run_rebuild(&home, &db));
+    assert!(
+        said.contains("tolerated interrupted first reads (unsealed_sources=1)"),
+        "{said}"
+    );
+    let mut read = whole.clone();
+    read.retain(|(session, _)| session == BASIC_SESSION);
+    assert!(!read.is_empty() && read.len() < whole.len());
+    assert_eq!(projection_messages(&db), read);
+
+    assert_success(&run_serve(&home, &db, "claude-code"));
+    assert_eq!(projection_messages(&db), whole);
+    assert_eq!(stream_state(&db, TOOL_SESSION).as_deref(), Some("indexed"));
+}
+
+/// A kill can cut the ledger's last record. A rebuild replays every record
+/// before it, and the next start reads the rest from the file. The cut piece
+/// stays in the ledger, so a later rebuild meets it again.
+#[test]
+fn a_rebuild_replays_what_a_torn_ledger_holds_and_the_next_start_reads_the_rest() {
+    let temp = TempDir::new().unwrap();
+    let (home, claude, db) = two_sessions(&temp);
+    let mut whole = projection_messages(&db);
+    torn(
+        &db.with_extension("ledger").join("claude-code"),
+        &transcript(&claude, TOOL_SESSION),
+    );
+
+    let said = assert_success(&run_rebuild(&home, &db));
+    assert!(
+        said.contains("tolerated torn ledger segments (torn_segments=1)"),
+        "{said}"
+    );
+    let mut wrote = |text: &str| {
+        whole.push((TOOL_SESSION.into(), Some(text.into())));
+        whole.sort_by(|left, right| left.0.cmp(&right.0));
+        whole.clone()
+    };
+    assert_eq!(projection_messages(&db), wrote("written whole"));
+
+    assert_success(&run_serve(&home, &db, "claude-code"));
+    let read = wrote("cut short");
+    assert_eq!(projection_messages(&db), read);
+    assert_success(&run_rebuild(&home, &db));
+    assert_eq!(projection_messages(&db), read);
+}
+
+/// An agent whose ledger was killed at its first write holds nothing, and
+/// neither does the index of it: the rebuild goes on. Where the index holds a
+/// session of that agent, an empty ledger is no copy of it, and the rebuild
+/// is still refused.
+#[test]
+fn a_rebuild_goes_on_past_an_empty_ledger_only_where_the_index_holds_nothing_of_it() {
+    let temp = TempDir::new().unwrap();
+    let (home, _, db) = two_sessions(&temp);
+    let whole = projection_messages(&db);
+    let ledgers = db.with_extension("ledger");
+    std::fs::create_dir(ledgers.join("codex")).unwrap();
+    std::fs::write(ledgers.join("codex/00000000.rledger"), b"").unwrap();
+    assert_success(&run_rebuild(&home, &db));
+    assert_eq!(projection_messages(&db), whole);
+
+    for segment in segments(&ledgers.join("claude-code")) {
+        std::fs::write(segment, b"").unwrap();
+    }
+    let refused = run_rebuild(&home, &db);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("ledger is empty"),
+        "{refused:?}"
+    );
+    assert_eq!(projection_messages(&db), whole);
 }
 
 #[test]

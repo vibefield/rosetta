@@ -7,8 +7,8 @@
 //! the published ledger replays the same rows. A resumed build meets the same
 //! loss as a raw-only generation in its staged ledger whose file no longer
 //! reads into the roster. [`activate_stopped_source`] closes it exactly so,
-//! from the staged frames, which is what keeps that archive rebuildable:
-//! `rebuild` refuses a raw-only source it cannot prove retired.
+//! from the staged frames, which is what keeps those rows through a
+//! `rebuild`: it leaves a raw-only source out.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;

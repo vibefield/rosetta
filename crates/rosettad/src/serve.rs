@@ -699,9 +699,9 @@ fn run_resumed_fresh_serve(
                 instrument,
                 RebuildOptions {
                     flush_reconciliation: false,
-                    allow_unsealed_sources: true,
                     cancel: Some(cold_cancel.clone()),
                     withhold_session_health: true,
+                    restore_prefixes: true,
                     ..RebuildOptions::default()
                 },
             )

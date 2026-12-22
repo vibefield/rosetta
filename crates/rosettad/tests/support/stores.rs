@@ -487,6 +487,25 @@ pub fn projection_native_sessions(db: &Path) -> Vec<String> {
         .unwrap()
 }
 
+/// The text of every message a projection holds, by session, in its order.
+pub fn projection_messages(db: &Path) -> Vec<(String, Option<String>)> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT s.native_session_id, m.content
+             FROM message m JOIN session s ON s.id = m.session_id
+             ORDER BY s.native_session_id, m.ordinal",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 /// `(id, enabled)` of every runtime a projection holds, by id.
 pub fn projection_runtimes(db: &Path) -> Vec<(String, bool)> {
     let conn =

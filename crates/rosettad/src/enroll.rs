@@ -304,45 +304,6 @@ impl Enrollment {
         }
     }
 
-    /// Rebuild keeps retired history, but an excluded first generation may
-    /// have been interrupted before it ever sealed. Ignore only those proven
-    /// retired sources; every other incomplete archive remains an error.
-    pub fn validate_rebuild_sources(
-        policy: &CwdExclusions,
-        store: &mut rosetta_store::Store,
-        adapter: &dyn AgentAdapter,
-        runtime: &RuntimeRow,
-        report: &rosetta_pipeline::RebuildReport,
-        instrument: &Instrument,
-    ) -> Result<(), String> {
-        for (path, (generation, source)) in &report.unsealed_sources {
-            if policy
-                .excludes_session(store, &source.session_id)
-                .map_err(|error| error.to_string())?
-            {
-                rosetta_pipeline::reserve_retired_generation(
-                    adapter,
-                    runtime,
-                    store,
-                    source,
-                    *generation,
-                    instrument,
-                )
-                .map_err(|error| error.to_string())?;
-                continue;
-            }
-            let cursor = rosetta_store::queries::cursor_state(store.conn(), &runtime.id, path)
-                .map_err(|error| format!("reading rebuilt cursor: {error}"))?;
-            if cursor.is_some_and(|cursor| cursor.active_generation > 0) {
-                continue;
-            }
-            return Err(format!(
-                "ledger has raw records but no complete-generation marker for: {path}"
-            ));
-        }
-        Ok(())
-    }
-
     /// The transport's decoration map: enrolled runtime id → label.
     pub fn presentation(&self) -> impl Iterator<Item = (String, Option<String>)> + '_ {
         self.runtimes

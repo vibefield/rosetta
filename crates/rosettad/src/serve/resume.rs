@@ -69,17 +69,18 @@ impl WithheldReadiness {
 
 /// Fence each source replay left unsealed against the current roster, before
 /// the catch-up rereads it. An excluded session's capture is retired: its raw
-/// prefix stays unsealed, which `rebuild` accepts only with the same
-/// exclusion. A source no longer in the roster that this pass did not read
+/// prefix stays unsealed, and a `rebuild` leaves it out too. A source no
+/// longer in the roster that this pass did not read
 /// (`MetaReport::considered`: a pass that opens only chosen sessions did not
 /// pick it, or picked it and refused it) is retired the same way, and its
 /// session keeps what replay left. Any other source no longer in the roster
 /// (its file vanished, or its first record no longer identifies a session)
 /// is tolerated as a source missing at capture, and closed the way a fresh
 /// build closes a file it loses mid-read: its staged prefix activates at its
-/// generation and is sealed in the staged ledger, so the published archive
-/// stays rebuildable, and its session publishes Streaming. A source whose
-/// identity changed still refuses. Returns how many sources were missing.
+/// generation and is sealed in the staged ledger, so a `rebuild` of the
+/// published archive shows it too, and its session publishes Streaming. A
+/// source whose identity changed still refuses. Returns how many sources were
+/// missing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn settle_interrupted_sources(
     name: &str,
@@ -610,7 +611,6 @@ mod tests {
                 &instrument,
                 rosetta_pipeline::RebuildOptions {
                     flush_reconciliation: false,
-                    allow_unsealed_sources: true,
                     withhold_session_health: true,
                     ..rosetta_pipeline::RebuildOptions::default()
                 },
@@ -816,9 +816,8 @@ mod tests {
     }
 
     /// Case 3. The archive case 2 leaves (the chosen session sealed, the
-    /// copy's capture raw-only and never sealed) rebuilds as a store under
-    /// the record that takes the two sessions in. Under a record whose source
-    /// takes in everything (a plain pass), the same archive still refuses.
+    /// copy's capture raw-only and never sealed) rebuilds as a store, whether
+    /// its record takes the two sessions in or everything (a plain pass).
     #[test]
     fn a_store_rebuilds_an_archive_whose_retired_capture_was_never_sealed() {
         let run = Interrupted::new();
@@ -845,55 +844,48 @@ mod tests {
             )
             .unwrap()
         };
-        let plain = record(serde_json::json!({ "kind": "claude-code" }));
-        let refused = crate::stores::rebuild::rebuild_locked(
-            &run.db,
-            &plain,
-            STORE,
-            None,
-            &Instrument::new(),
-        )
-        .expect_err("a plain pass's rebuild refuses a raw-only source");
-        assert!(
-            refused.contains("no complete-generation marker"),
-            "{refused}"
-        );
-
-        let chosen_record = record(serde_json::json!({
-            "kind": "claude-code",
-            "include": { "sessions": [CHOSEN, OTHER] },
-        }));
-        crate::stores::rebuild::rebuild_locked(
-            &run.db,
-            &chosen_record,
-            STORE,
-            None,
-            &Instrument::new(),
-        )
-        .unwrap();
-        let rebuilt =
-            Store::open(&crate::stores::paths::StorePaths::of(&run.db, STORE).db).unwrap();
-        let mut statement = rebuilt
-            .conn()
-            .prepare("SELECT timeline_id FROM message WHERE session_id = ?1 ORDER BY timeline_id")
+        for source in [
+            serde_json::json!({ "kind": "claude-code" }),
+            serde_json::json!({
+                "kind": "claude-code",
+                "include": { "sessions": [CHOSEN, OTHER] },
+            }),
+        ] {
+            crate::stores::rebuild::rebuild_locked(
+                &run.db,
+                &record(source),
+                STORE,
+                None,
+                &Instrument::new(),
+            )
             .unwrap();
-        let rebuilt_messages = statement
-            .query_map([&session], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<Vec<String>, _>>()
-            .unwrap();
-        assert_eq!(rebuilt_messages, messages);
-        let cursor = rosetta_store::queries::cursor_state(rebuilt.conn(), &run.runtime.id, &copy)
-            .unwrap()
-            .expect("the rebuild reserves the retired generation again");
-        assert_eq!(cursor.active_generation, 0);
-        assert_eq!(
-            rosetta_pipeline::PipeCheckpoint::decode(&cursor.checkpoint)
+            let rebuilt =
+                Store::open(&crate::stores::paths::StorePaths::of(&run.db, STORE).db).unwrap();
+            let mut statement = rebuilt
+                .conn()
+                .prepare(
+                    "SELECT timeline_id FROM message WHERE session_id = ?1 ORDER BY timeline_id",
+                )
+                .unwrap();
+            let rebuilt_messages = statement
+                .query_map([&session], |row| row.get(0))
                 .unwrap()
-                .source_generation,
-            1
-        );
-        assert!(!run.sealed(&copy));
+                .collect::<Result<Vec<String>, _>>()
+                .unwrap();
+            assert_eq!(rebuilt_messages, messages);
+            let cursor =
+                rosetta_store::queries::cursor_state(rebuilt.conn(), &run.runtime.id, &copy)
+                    .unwrap()
+                    .expect("the rebuild reserves the retired generation again");
+            assert_eq!(cursor.active_generation, 0);
+            assert_eq!(
+                rosetta_pipeline::PipeCheckpoint::decode(&cursor.checkpoint)
+                    .unwrap()
+                    .source_generation,
+                1
+            );
+            assert!(!run.sealed(&copy));
+        }
     }
 
     #[test]

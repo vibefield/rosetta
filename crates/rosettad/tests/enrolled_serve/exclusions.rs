@@ -223,13 +223,16 @@ fn retiring_an_interrupted_first_generation_preserves_its_fence_through_rebuild_
     exclude(&bench, &[PRIVATE_CWD]);
     assert_success(&bench.serve_once(&[]));
     assert_eq!(raw_records(&bench.native_ledger_dir(), native).len(), 1);
-    assert_success(
-        &bench
-            .command("rebuild", &["--enroll", bench.enroll.to_str().unwrap()])
-            .output()
-            .unwrap(),
-    );
-    {
+    // The exclusion that retired it and any other: a rebuild leaves the
+    // interrupted source out, and keeps its fence.
+    for excluded in [PRIVATE_CWD, "/unrelated"] {
+        exclude(&bench, &[excluded]);
+        assert_success(
+            &bench
+                .command("rebuild", &["--enroll", bench.enroll.to_str().unwrap()])
+                .output()
+                .unwrap(),
+        );
         let store = Store::open(&bench.db).unwrap();
         let cursor = queries::cursor_state(store.conn(), &bench.native_id(), &relative)
             .unwrap()
@@ -246,14 +249,6 @@ fn retiring_an_interrupted_first_generation_preserves_its_fence_through_rebuild_
             7
         );
     }
-    // A different exclusion does not excuse this incomplete archive.
-    exclude(&bench, &["/unrelated"]);
-    let refused = bench
-        .command("rebuild", &["--enroll", bench.enroll.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("no complete-generation marker"));
     exclude(&bench, &[]);
     assert_success(&bench.serve_once(&[]));
     let captured = raw_records(&bench.native_ledger_dir(), native);

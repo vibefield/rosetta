@@ -125,7 +125,6 @@ fn replay_and_catch_up_withhold_exactly_the_states_they_would_commit() {
             &Instrument::new(),
             RebuildOptions {
                 flush_reconciliation: false,
-                allow_unsealed_sources: true,
                 withhold_session_health,
                 ..RebuildOptions::default()
             },
@@ -284,7 +283,6 @@ fn journaled_readiness_is_withheld_like_replays_own() {
             &Instrument::new(),
             RebuildOptions {
                 flush_reconciliation: false,
-                allow_unsealed_sources: true,
                 withhold_session_health,
                 ..RebuildOptions::default()
             },

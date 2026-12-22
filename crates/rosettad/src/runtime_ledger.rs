@@ -18,7 +18,8 @@ use rosetta_adapter_support::AgentAdapter;
 use rosetta_capture::Ledger;
 use rosetta_core::ids;
 use rosetta_core::rows::RuntimeRow;
-use rosetta_pipeline::RebuildReport;
+use rosetta_pipeline::{Instrument, RebuildReport, reserve_retired_generation};
+use rosetta_store::Store;
 use serde::{Deserialize, Serialize};
 
 use crate::enroll::Enrollment;
@@ -66,6 +67,47 @@ pub(crate) fn note_unread(name: &str, report: &RebuildReport) {
             report.hard_errors
         );
     }
+}
+
+/// Settle what a rebuild could not replay of a runtime's ledger, and say how
+/// much of each kind. None of it refuses the rebuild: the ledger keeps it as
+/// it is, so it would refuse every later one too. A source with no seal (its
+/// first read was interrupted, or a policy or a selection retired it) shows
+/// nothing, and its generation is reserved: a start that reads its file reads
+/// it from the first byte. What a kill cut off the end of a segment is still
+/// in the source's file, where the next start reads it.
+pub(crate) fn settle_unreplayed(
+    name: &str,
+    store: &mut Store,
+    adapter: &dyn AgentAdapter,
+    runtime: &RuntimeRow,
+    report: &RebuildReport,
+    instrument: &Instrument,
+) -> Result<(), String> {
+    note_unread(name, report);
+    if report.torn_segments > 0 {
+        println!(
+            "{name}: tolerated torn ledger segments (torn_segments={}); every record before the tear is replayed",
+            report.torn_segments
+        );
+    }
+    let mut left_out = 0;
+    for (path, (generation, source)) in &report.unsealed_sources {
+        let cursor = rosetta_store::queries::cursor_state(store.conn(), &runtime.id, path)
+            .map_err(|error| format!("reading rebuilt cursor: {error}"))?;
+        if cursor.is_some_and(|cursor| cursor.active_generation > 0) {
+            continue;
+        }
+        reserve_retired_generation(adapter, runtime, store, source, *generation, instrument)
+            .map_err(|error| format!("reserving {path} generation: {error}"))?;
+        left_out += 1;
+    }
+    if left_out > 0 {
+        println!(
+            "{name}: tolerated interrupted first reads (unsealed_sources={left_out}); raw records retained, and the next read of each file starts at its first byte"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn ledger_dir_for(root: &Path, kind: &str, data_root: &str) -> PathBuf {

@@ -234,8 +234,8 @@ timing.
 > scoped), appends its seal to the staged ledger (clean or not, as it normalized), and activates it
 > at the generation it was captured under; it counts as `missing=` in that runtime's tolerated
 > line and in the profile, and its session publishes `Streaming` with the rows that were read. The
-> seal is what keeps the published archive rebuildable — `rebuild` refuses a raw-only source it
-> cannot prove retired — and a rebuild projects the same rows, reading that session `Indexed` when
+> seal is what keeps those rows through a rebuild, which leaves a source without one out: with it
+> a rebuild projects the same rows, reading that session `Indexed` when
 > the prefix was clean, exactly as after a fresh build's cut-short source. The live runner admits
 > the file if it returns. One whose identity changed still refuses.
 > A start still refuses what no later read can repair: a truncated discovery or metadata walk
@@ -1290,12 +1290,27 @@ timing.
 > unsliced, or rebuilt, with rebuild electing latest seals for only-dirty paths — while a dirty
 > REPLACEMENT still abandons to protect the active clean generation (a private build, with no
 > generation published yet, activates it, 2026-09-28), and a raw-incomplete source
-> (one holding a record past the capture limit, §3.5) still abandons. A finite `rebuild` publishes
-> past a record no reader understands, as a first build does (2026-12-22): the ledger holds it for
-> good, so refusing it kept a projection on another schema closed at every start. That holds too
-> where another normalizer version sealed the generation: a rebuild is a private build, so an
-> unclean one activates. An idle daemon
-> appends NOTHING to the raw ledger
+> (one holding a record past the capture limit, §3.5) still abandons.
+>
+> A part of a ledger that can't be replayed does not refuse a finite `rebuild` (2026-12-22): the
+> ledger keeps the part for good, so refusing it kept a projection on another schema closed at every
+> start, with every session in it. The part is left out, and the log says how much of each kind:
+>
+> - a record no reader understands: the readable rows publish and the session holds Streaming, as
+>   after a first build. That holds too where another normalizer version sealed the generation: a
+>   rebuild is a private build, so an unclean one activates;
+> - a source with raw records and no seal (its first read was interrupted, or it holds a record past
+>   the capture limit): nothing of it shows, its generation is reserved, and the next start reads
+>   its file from the first byte. If the file is gone, the ledger still keeps those records;
+> - the torn end of a segment: every record before it is replayed, and the next start reads the rest
+>   from the file. A torn segment is never written to again, so every later rebuild meets it.
+>
+> A rebuild still refuses where it would replace the only copy with nothing (no ledger, no runtime
+> ledger, or an empty one of a runtime the old projection holds a session of), where it can't tell
+> what it reads (a ledger directory it can't name, a metadata batch of a version it doesn't know),
+> and where a read fails.
+>
+> An idle daemon appends NOTHING to the raw ledger
 > (fixed 2026-08-31, found by visual QA): the rotating audit re-reads a quiet file against the
 > tail checkpoint's committed content chain (checkpoint v2 — a resumable byte fold over
 > `0..committed`; v1 blobs still decode and the first audit establishes their chain in place) and
@@ -3262,13 +3277,11 @@ now does too, through a start-time **enrollment file**:
   New sources and changed source identities still use full metadata admission. A caller
   handing over only an admitted roster bootstraps the missing dependency index once.
 
-  Rebuild retains retired history. Pass the same `--enroll` file when rebuilding an
-  archive whose excluded first capture was interrupted: only those proven excluded
-  unsealed sources may remain unfinished. Their raw prefix is never sealed as complete;
+  Rebuild retains retired history. The raw prefix of an excluded first capture that was
+  interrupted is never sealed as complete;
   a payload-free checkpoint reserves its generation so re-admission allocates a newer
-  one, including after a rebuild. Other incomplete sources still refuse publication (a resumed
-  build seals the staged prefix of an interrupted source whose file is gone, so its archive never
-  carries one).
+  one, including after a rebuild, whatever its `--enroll` file excludes (until 2026-12-22 a
+  rebuild refused every unsealed source its own file did not exclude).
   A legacy disk cold load may already have a staged cursor when the rule is added.
   Its rows and generation watermark remain intact; a process-local set of explicitly
   retired cursor ids removes only that work from the publication gate. Capturing the
@@ -5088,8 +5101,8 @@ At a resumed cold build, a source left unsealed that this start's pass did not c
 store that takes in chosen sessions did not pick it, or picked it and refused it as a mismatch)
 is retired, not closed as vanished: its file is still there, its staged prefix stays unsealed,
 its generation is reserved, its session keeps what the replay gave it and is not held streaming
-for it. A store's rebuild accepts such a raw-only source when the store reads that runtime under
-a selection; under no selection a raw-only source still refuses the rebuild.
+for it. A store's rebuild leaves such a raw-only source out too, and reserves its generation again
+(until 2026-12-22 only under a selection; under none it refused the rebuild).
 
 ### Where a store lives, and one engine per store
 
@@ -5246,7 +5259,8 @@ never returns. The rebuild gives each cursor its file's native tail wherever the
 exactly what the ledger replayed (where the store's source walks the files, the kind's own root
 over the home included; a transcript its adapter locates, such as an archived Codex rollout, is
 read through the input the adapter names), so the warm start after it reads no source again; a
-file that changed is read again, and one that is gone keeps its session from the ledger.
+file that changed, or that it could not open, is read again, and one that is gone keeps its
+session from the ledger.
 `rosettad rebuild` in format 1 does not yet reattach tails.
 
 Every projection member kind is collected now, not images alone. After a reload's purge of a

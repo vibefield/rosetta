@@ -59,11 +59,6 @@ pub struct RebuildOptions {
     /// Read/checksum ledger frames on a bounded producer thread while the
     /// caller normalizes and applies previously framed records.
     pub prefetch_ledger: bool,
-    /// Resume-only: ignore a path that has raw frames but no seal yet. The
-    /// source phase will restart that path with a higher generation after the
-    /// sealed ledger prefix has been reconstructed. Ordinary rebuild remains
-    /// fail-closed because it has no source tree to finish the evidence.
-    pub allow_unsealed_sources: bool,
     /// Process-local cooperative cancellation for a restartable serve. A
     /// cancelled replay has touched only a disposable RAM projection; the
     /// named staged ledger remains the next boot's source.
@@ -74,11 +69,11 @@ pub struct RebuildOptions {
     /// target, before its cross-file reconciliation and finalization; each
     /// session it touches must stay Pending until those rows are final.
     pub withhold_session_health: bool,
-    /// A finite rebuild over a ledger whose sources may still be on disk:
-    /// keep each replayed JSONL source's ledger prefix in
-    /// [`RebuildReport::restored_prefixes`] (as a resume does), so the caller
-    /// can give the rebuilt cursors their native tails
-    /// ([`RestoredPrefixes::reattach`]) and the next start reads no source
+    /// Keep each replayed JSONL source's ledger prefix in
+    /// [`RebuildReport::restored_prefixes`], for a caller whose sources may
+    /// still be on disk: a resume catches up from them, and a finite rebuild
+    /// gives the rebuilt cursors their native tails
+    /// ([`RestoredPrefixes::reattach`]), so the next start reads no source
     /// it already holds again.
     pub restore_prefixes: bool,
 }
@@ -91,7 +86,6 @@ impl Default for RebuildOptions {
             election_only: false,
             election_cache: None,
             prefetch_ledger: false,
-            allow_unsealed_sources: false,
             cancel: None,
             withhold_session_health: false,
             restore_prefixes: false,
@@ -413,8 +407,8 @@ pub struct RebuildReport {
     /// drift fact each, exactly as capture projected them.
     pub quarantined: u64,
     /// Highest raw generation per source that has no matching complete marker.
-    /// Resume callers use this only as an in-memory generation fence before
-    /// rereading the source; it is never canonical application data.
+    /// Nothing of it is replayed. The caller reserves it, so that a later read
+    /// of the source starts above it; it is never canonical application data.
     pub unsealed_sources: BTreeMap<String, (u64, SourceDef)>,
     /// The readiness each replayed session would have been given, filled only
     /// under [`RebuildOptions::withhold_session_health`]; its caller commits it.
@@ -650,9 +644,9 @@ pub fn rebuild_runtime_with_options(
     let election = if let Some(cached) = cached {
         cached
     } else {
-        // Only a raw-complete marker can elect a replacement generation.
-        // Raw-only paths are legacy/unsafe rather than guesses: fail closed
-        // instead of silently promoting a crash-truncated generation.
+        // Only a raw-complete marker can elect a generation. A path with
+        // none was interrupted in its first read: it is reported, never
+        // silently promoted, and refuses nothing else.
         let mut surviving: BTreeMap<String, (u64, SourceDef)> = BTreeMap::new();
         let mut latest_seals: BTreeMap<String, (u64, SourceDef, bool)> = BTreeMap::new();
         let mut raw_generations: BTreeMap<(String, u64), SourceDef> = BTreeMap::new();
@@ -752,17 +746,6 @@ pub fn rebuild_runtime_with_options(
             if generation >= entry.0 {
                 *entry = (generation, source);
             }
-        }
-        let never_sealed = unsealed
-            .keys()
-            .filter(|path| !latest_seals.contains_key(*path))
-            .cloned()
-            .collect::<Vec<_>>();
-        if !never_sealed.is_empty() && !options.allow_unsealed_sources {
-            return Err(PipelineError::Config(format!(
-                "ledger has raw records but no complete-generation marker for: {}",
-                never_sealed.join(", ")
-            )));
         }
         let admission = admission.finish(&surviving);
         let state = ElectionState {
@@ -933,9 +916,7 @@ pub fn rebuild_runtime_with_options(
                 ) {
                     return Ok(());
                 }
-                if (options.allow_unsealed_sources || options.restore_prefixes)
-                    && file.snapshot.is_none()
-                {
+                if options.restore_prefixes && file.snapshot.is_none() {
                     report.restored_prefixes.record(
                         &source.relative_path,
                         file.generation,
