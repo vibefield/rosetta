@@ -40,6 +40,7 @@ use crate::hub::Hub;
 mod activity;
 mod aggregates;
 mod artifacts;
+mod context;
 pub(crate) mod images;
 mod ingestions;
 mod library;
@@ -51,6 +52,7 @@ pub(crate) mod stores;
 mod turns;
 
 pub use artifacts::ExportRoot;
+pub use context::SessionContextProbe;
 pub use sources::{MAX_SESSION_SOURCES, SessionSourceProbe};
 
 const DEFAULT_LIST_LIMIT: i64 = 100;
@@ -96,6 +98,10 @@ pub struct AppState {
     /// What the agents' own roots hold (`/api/session-sources`). Absent, the
     /// route answers that it cannot say.
     pub session_sources: Option<Arc<dyn SessionSourceProbe>>,
+    /// What the agents' own records say of a session's context window
+    /// (`/api/sessions/{id}/context`). Absent, the route answers that it is
+    /// unsupported.
+    pub session_context: Option<Arc<dyn SessionContextProbe>>,
     /// Every store this daemon serves, in record order. A daemon whose
     /// record names no store serves one, `_home`, over the fields above.
     pub stores: Arc<crate::stores::StoreSet>,
@@ -135,6 +141,7 @@ impl AppState {
             auth: Arc::default(),
             export_root: None,
             session_sources: None,
+            session_context: None,
             stores: Arc::default(),
             control: None,
             home: true,
@@ -160,6 +167,7 @@ impl AppState {
             auth: Arc::default(),
             export_root: None,
             session_sources: None,
+            session_context: None,
             stores: Arc::default(),
             control: None,
             home: true,
@@ -210,6 +218,7 @@ impl AppState {
             auth: Arc::default(),
             export_root: None,
             session_sources: None,
+            session_context: None,
             stores,
             control,
             home: false,
@@ -324,6 +333,13 @@ impl AppState {
     /// adapters, whose names say which session a file is).
     pub fn with_session_sources(mut self, probe: Arc<dyn SessionSourceProbe>) -> Self {
         self.session_sources = Some(probe);
+        self
+    }
+
+    /// Attach the daemon's reader of the agents' own records (it holds the
+    /// adapters, whose names say what their bytes mean).
+    pub fn with_session_context(mut self, probe: Arc<dyn SessionContextProbe>) -> Self {
+        self.session_context = Some(probe);
         self
     }
 
@@ -541,6 +557,7 @@ pub fn router(state: AppState) -> Router {
             "/api/sessions/{id}/collaboration",
             get(collaboration_timeline),
         )
+        .route("/api/sessions/{id}/context", get(context::read))
         .route("/api/sessions/{id}/timeline", get(timeline))
         .route("/api/sessions/{id}/turns", get(turns::page))
         .route("/api/sessions/{id}/turns/outline", get(turns::outline))

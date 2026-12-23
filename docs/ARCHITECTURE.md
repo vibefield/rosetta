@@ -5844,3 +5844,94 @@ The clients. TypeScript: `sessionSources(sessionIds, { fresh })` and `MAX_SESSIO
 (`clients/ts/client.ts`); no id asks nothing, and more than a call takes is refused before any
 request. A daemon before 0.1.16 answers the route with a bare 404, which a host reads as "cannot
 say" for every session. The Swift client has no call for it.
+
+## What a context window holds (2026-12-22)
+
+A session's figures say how full its context window is. What fills it is in no projection: an agent
+that tells it at all tells it in its own record, each in its own way, and only the newest request
+matters. So the daemon reads that record when somebody asks, and stores nothing of it.
+
+`GET /api/sessions/{id}/context` (`crates/protocol/src/context.rs`, the types in
+`crates/core/src/context.rs`) answers `{ "status": "read", "reading" }` or
+`{ "status": "unavailable", "reason", "retryable" }`. A reading has the model's own count of its
+last request (`used_tokens`), the window, where the agent makes room by itself if it says, and five
+parts in one order: `system`, `mcp`, `skills`, `instructions`, `conversation`.
+
+- **It closes on the model's count.** Where every part has a figure, they add up to `used_tokens`.
+  An agent's own division is an estimate; its reader sizes it to the count.
+- **A figure nobody gives is left out**, never 0. A part with no tokens, no count and no entries
+  holds nothing.
+- **Names, paths and numbers alone**, and the line a tool or a skill has from its author. No text of
+  a prompt, a reply, a tool's result or a file is in an answer, an error or a log. The names were
+  written by the agent and by programs it started, so they are shown and nothing acts on them. A
+  skill's file and a file of instructions are named by their absolute path, the best one the record
+  gives: nothing here opens it, or looks whether a file stands there.
+- **A read grant for the session opens it**, as it opens the session's text (docs/AUTH.md §5.4).
+
+The adapter says where the record is and what it means (`AgentAdapter::context_source`,
+`crates/adapter-support/src/context.rs`), and opens nothing. A record is one of two kinds:
+
+- **A transcript**, whose adapter folds its lines and names the ones that fill the window anew (a
+  compaction): nothing before such a line is in the window. The daemon looks for the last one from
+  the file's end and begins there. It keeps the fold and where it had read to, in memory, for the 32
+  sessions asked last, so the next ask reads what is new. A file that was replaced, or is shorter
+  than what was read of it, begins again. A last line that is not whole waits for the next ask. A
+  compressed transcript, which an agent no longer writes to, is decoded into a temporary file first,
+  and is `unreadable` when that takes longer than two seconds.
+- **A database** of the session's own, which is asked one statement each time, in place, by the
+  bounded read-only door every live SQLite read goes through. An agent that holds it locked for more
+  than about two seconds makes it `unreadable`, and the caller may ask again. A file the agent has
+  made and not written to yet is `uncounted`, and is not opened: a lock in that moment can make the
+  agent's own first write fail.
+
+The record is found by name: the agent's root is walked by its layout and each file is asked for its
+session, as for session sources above. Of several records of one session the newest is read.
+
+When there is no reading. `unsupported` (not retryable): the daemon reads no window from this
+agent's records, or this session's are from before they told its parts. `missing`: the root holds no
+record of the session. `uncounted`: the model has not counted a request yet. `unreadable`: the
+record is there and could not be read. A session the daemon does not hold is 404.
+
+**Codex** (`crates/adapters/codex/src/context.rs`). A rollout never says the division, but it lets it
+be told: since 0.164 it holds the tool definitions sent with a request and a label for every text
+(`content_item_kinds`), and after each answer the model's own count of the request. What was recorded
+between two counts is what the window grew by, so no tokenizer is needed. Only pieces that came between
+the same two counts share what they grew it by, after their length; a picture takes what the texts
+beside it leave, reasoning is the count the model gives of it, and growth that nothing was recorded for
+is a row of its own, `overhead`. When a window holds less with no compaction, the reasoning goes first,
+since the model drops that once it has answered.
+
+A compaction's record holds all of the history that goes on from it, the tool definitions included, so
+a thread is read from its last one, and its summary has the size its own usage record gives. Until the
+next request the total is the agent's own estimate, which is told as the total and never taken for a
+count. The window is the one the agent reports, 95% of the model's own; it makes room at 90% of the
+model's own, so at 18/19 of the window. A lower limit in the person's config is not in the rollout.
+
+Tools that are loaded when they are needed stand under their MCP server, with the tokens of the line
+that names them. Skills are listed by where each comes from, a plugin's by the plugin's name; one whose
+place says neither has no scope. A skill has the path of its file, unless the list writes the folder by
+a short name it never explains. The record does not say which file an instruction came from. The
+person's own are named as the `AGENTS.md` of the agent's data folder; a project's, which the agent joins
+from the project's root down, as that of the folder the session works in. The file may stand higher up,
+or be an `AGENTS.override.md`, which the agent reads before the other. A thread from before 0.164 is
+`unsupported`. One that goes on from another rollout (`history_base`) is `unreadable` until its own
+first compaction, since what it began with is not in its file.
+
+**Antigravity** (`crates/adapters/antigravity/src/context.rs`). The agent says the division itself, in the
+newest `gen_metadata` row of the conversation's own store: each message, tool and section of its prompt,
+at its own estimate of bytes over three. The statement takes that row and the first one, each by its key.
+What stands around the messages is the same text in every call, so it keeps the rate the first call
+measured; the messages take the rest of the model's count, with the newest answer. A first call whose
+estimate leaves that text out (1.1.20) gives no rate, and then every part is sized alike. Of a call that
+was tried again the last try counts, where the row's own total is the sum of them all.
+
+The window is the row's `max_context_tokens`. The agent makes room there, so there is no
+`compacts_at_tokens`. Skills, rules and the prompt's section on MCP servers have a figure and no names;
+servers whose tools are loaded up front have both. The same row holds the whole prompt as text: its
+numbers and names are decoded, and the rest is stepped over by its length. A division that does not add
+up, or has a kind this reader does not know, is `unreadable`: it is another version's. So is a
+conversation of one call from 1.1.20, which divides the message alone. A last call that the model did not
+count is `uncounted`.
+
+Nothing is persisted: no schema, cursor or ledger frame changes, and the protocol stays 30. The
+TypeScript client has `sessionContext(sessionId)`; the Swift client has no call for it.

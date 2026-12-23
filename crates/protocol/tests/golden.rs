@@ -41,6 +41,10 @@ use rosetta_protocol::{
     ArtifactPage, ExportEnvironment, ExportMethod, ExportShell, ExportedObject, ExportedShell,
 };
 use rosetta_protocol::{
+    ContextEntry, ContextEntryKind, ContextItem, ContextPart, ContextPartId, ContextReading,
+    ContextScope, ContextServerState, ContextUnavailable, SessionContextResponse,
+};
+use rosetta_protocol::{
     ConversationTurn, DeleteStoreResponse, KindCount, LegacyState, LegacyStore, McpCalls,
     ReloadResponse, ReloadedStore, SelectedSession, SelectionState, SessionSource,
     SessionSourcesResponse, SplitState, StoreChange, StoreRow, StoreSession, StoreSessionsResponse,
@@ -806,6 +810,188 @@ fn session_sources() -> SessionSourcesResponse {
         })
         .collect(),
     }
+}
+
+fn context_entry(kind: ContextEntryKind, name: &str, tokens: Option<u64>) -> ContextEntry {
+    ContextEntry {
+        kind,
+        name: name.into(),
+        scope: None,
+        tokens,
+        state: None,
+        holds: None,
+    }
+}
+
+/// A window by part, with every word of the closed lists in it.
+fn session_context() -> SessionContextResponse {
+    use ContextEntryKind::{File, Section, Server, Skills};
+    let server = |name: &str, state| ContextEntry {
+        state: Some(state),
+        ..context_entry(Server, name, None)
+    };
+    let skills = |name: &str, scope, tokens, folder: Option<&str>, held: &[&str]| ContextEntry {
+        scope: Some(scope),
+        holds: Some(
+            held.iter()
+                .map(|name| ContextItem {
+                    name: (*name).into(),
+                    tokens: None,
+                    about: None,
+                    path: folder.map(|folder| format!("{folder}/{name}/SKILL.md")),
+                })
+                .collect(),
+        ),
+        ..context_entry(Skills, name, tokens)
+    };
+    let part = |id, tokens: u64, entries| ContextPart {
+        id,
+        tokens: Some(tokens),
+        count: None,
+        entries,
+    };
+    SessionContextResponse::Read {
+        reading: ContextReading {
+            used_tokens: 61_240,
+            window_tokens: 258_400,
+            compacts_at_tokens: Some(244_800),
+            parts: vec![
+                part(
+                    ContextPartId::System,
+                    13_100,
+                    vec![
+                        context_entry(Section, "builtin-tools", Some(7_900)),
+                        context_entry(Section, "system-prompt", Some(3_500)),
+                        context_entry(Section, "other-instructions", Some(1_700)),
+                    ],
+                ),
+                part(
+                    ContextPartId::Mcp,
+                    640,
+                    vec![
+                        ContextEntry {
+                            holds: Some(vec![
+                                ContextItem {
+                                    name: "list_boards".into(),
+                                    tokens: Some(240),
+                                    about: Some("Every board, with who made it".into()),
+                                    path: None,
+                                },
+                                ContextItem {
+                                    name: "read_board".into(),
+                                    tokens: Some(400),
+                                    about: None,
+                                    path: None,
+                                },
+                            ]),
+                            ..context_entry(Server, "boards", Some(640))
+                        },
+                        server("mail", ContextServerState::NeedsAuth),
+                        server("maps", ContextServerState::Pending),
+                        server("paper", ContextServerState::Failed),
+                        server("weather", ContextServerState::Disabled),
+                    ],
+                ),
+                part(
+                    ContextPartId::Skills,
+                    900,
+                    vec![
+                        // Built in: there is no file to name.
+                        skills(
+                            "agent",
+                            ContextScope::Agent,
+                            Some(420),
+                            None,
+                            &["review", "loop"],
+                        ),
+                        skills(
+                            "figures",
+                            ContextScope::Plugin,
+                            Some(280),
+                            Some("/srv/agent/plugins/figures/skills"),
+                            &["draw"],
+                        ),
+                        skills(
+                            "user",
+                            ContextScope::User,
+                            Some(200),
+                            Some("/srv/agent/skills"),
+                            &["find-a-word"],
+                        ),
+                        // Held back until it is asked for: no figure.
+                        skills(
+                            "project",
+                            ContextScope::Project,
+                            None,
+                            Some("/srv/work/app/.agents/skills"),
+                            &["release"],
+                        ),
+                    ],
+                ),
+                part(
+                    ContextPartId::Instructions,
+                    2_600,
+                    vec![
+                        ContextEntry {
+                            scope: Some(ContextScope::Project),
+                            ..context_entry(File, "/srv/work/app/AGENTS.md", Some(2_100))
+                        },
+                        ContextEntry {
+                            scope: Some(ContextScope::Managed),
+                            ..context_entry(File, "/etc/agent/AGENTS.md", Some(500))
+                        },
+                    ],
+                ),
+                part(
+                    ContextPartId::Conversation,
+                    44_000,
+                    vec![
+                        context_entry(Section, "tool-results", Some(38_000)),
+                        context_entry(Section, "tool-calls", Some(4_000)),
+                        context_entry(Section, "reasoning", Some(1_200)),
+                        context_entry(Section, "replies", Some(600)),
+                        context_entry(Section, "your-messages", Some(200)),
+                    ],
+                ),
+            ],
+        },
+    }
+}
+
+/// An agent that counts what a part holds and names none of it, says one
+/// figure for the whole of another, and nothing of where it makes room.
+fn session_context_counted() -> SessionContextResponse {
+    let part = |id, tokens, count| ContextPart {
+        id,
+        tokens,
+        count,
+        entries: Vec::new(),
+    };
+    SessionContextResponse::Read {
+        reading: ContextReading {
+            used_tokens: 9_000,
+            window_tokens: 200_000,
+            compacts_at_tokens: None,
+            parts: vec![
+                part(ContextPartId::System, Some(4_000), None),
+                part(ContextPartId::Mcp, Some(300), Some(2)),
+                part(ContextPartId::Skills, None, Some(14)),
+                part(ContextPartId::Instructions, None, None),
+                part(ContextPartId::Conversation, Some(4_700), None),
+            ],
+        },
+    }
+}
+
+/// Every reason there is no window to show.
+fn session_context_unavailable() -> [SessionContextResponse; 4] {
+    [
+        (ContextUnavailable::Unsupported, false),
+        (ContextUnavailable::Missing, true),
+        (ContextUnavailable::Uncounted, true),
+        (ContextUnavailable::Unreadable, true),
+    ]
+    .map(|(reason, retryable)| SessionContextResponse::Unavailable { reason, retryable })
 }
 
 /// `POST /api/enrollment/reload`, value for value the example hosts mirror.
@@ -1632,6 +1818,15 @@ fn exemplars() -> serde_json::Value {
         ("delete_store_response", to_value(delete_store_response())),
         ("status_stores", to_value(status_with_stores())),
         ("session_sources", to_value(session_sources())),
+        ("session_context", to_value(session_context())),
+        (
+            "session_context_counted",
+            to_value(session_context_counted()),
+        ),
+        (
+            "session_context_unavailable",
+            to_value(session_context_unavailable()),
+        ),
     ];
     let object = wire.as_object_mut().expect("the exemplars are an object");
     for (key, value) in added {
@@ -2009,6 +2204,38 @@ fn the_store_answers_are_their_documented_examples() {
             "{key} differs from its documented example"
         );
     }
+}
+
+/// The window's keys parse back, an absent figure is left out and never null,
+/// and a window's parts add up to what the model counted.
+#[test]
+fn the_context_keys_round_trip_and_the_parts_add_up() {
+    let wire = exemplars();
+    round_trips::<SessionContextResponse>("session_context", &wire["session_context"]);
+    round_trips::<SessionContextResponse>(
+        "session_context_counted",
+        &wire["session_context_counted"],
+    );
+    round_trips::<Vec<SessionContextResponse>>(
+        "session_context_unavailable",
+        &wire["session_context_unavailable"],
+    );
+    let SessionContextResponse::Read { reading } = session_context() else {
+        panic!("the exemplar is a reading");
+    };
+    let parts: u64 = reading.parts.iter().filter_map(|part| part.tokens).sum();
+    assert_eq!(parts, reading.used_tokens);
+    assert!(!wire["session_context"].to_string().contains("null"));
+    assert_eq!(
+        wire["session_context_counted"]["reading"]["parts"][3],
+        serde_json::json!({ "id": "instructions", "entries": [] })
+    );
+    assert_eq!(
+        wire["session_context_unavailable"][0],
+        serde_json::json!({
+            "status": "unavailable", "reason": "unsupported", "retryable": false,
+        })
+    );
 }
 
 /// The session-sources answer is the example a host mirrors: `present` is

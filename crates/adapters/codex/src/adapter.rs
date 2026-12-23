@@ -173,6 +173,10 @@ impl AgentAdapter for CodexAdapter {
         crate::storage::source_id(relative_path)
     }
 
+    fn context_source(&self) -> Option<&'static rosetta_adapter_support::context::ContextSource> {
+        Some(&crate::context::SOURCE)
+    }
+
     /// A thread's working folder is a column of the state database.
     fn project_take_in(&self) -> ProjectTakeIn {
         ProjectTakeIn::Columns

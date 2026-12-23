@@ -96,6 +96,8 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
   // The last scroll written by the window or its virtualizer: a scroll event
   // that lands there is not the reader's.
   const written = useRef<number | null>(null);
+  // Run before each of those writes: see `beforeWrite` below.
+  const beforeWrite = useRef<() => void>(() => {});
   // The same function while the rows are the same: the virtualizer places
   // every row again whenever it changes, so a new one on every render would
   // place every row on every render, not once when the rows change.
@@ -103,6 +105,7 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: rows.length,
     scrollToFn: (offset, options, instance) => {
+      beforeWrite.current();
       written.current = offset + (options.adjustments ?? 0);
       elementScroll(offset, options, instance);
     },
@@ -181,6 +184,28 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
   // where they were.
   const lastTop = useRef<number | null>(null);
   const opened = useRef(false);
+  /** The reader's scroll from `before` to `top`: true when it leaves the foot. */
+  const leaveFoot = useCallback((element: HTMLDivElement, before: number | null, top: number): boolean => {
+    if (!stuck.current || before === null || top >= before - 1) return false;
+    if (element.scrollHeight - top - element.clientHeight <= FOOT_SLACK_PX) return false;
+    stuck.current = false;
+    awayFrom.current = turnsNow.current;
+    return true;
+  }, []);
+  // The virtualizer also reads the scroll by a timer, 150 ms after it last
+  // moved. A scroll of the reader's in that moment is drawn from there: the
+  // rows above are measured and the scroll corrected for their heights, before
+  // the event of the reader's scroll. Where the scroll stands is therefore
+  // read before every write, or the correction would pass for all of the
+  // movement and the commit's check would go back to the foot. The place held
+  // is taken after the write, by that check.
+  beforeWrite.current = () => {
+    const element = scroller.current;
+    if (element === null) return;
+    const top = element.scrollTop;
+    if (written.current !== null && Math.abs(top - written.current) < 1.5) return;
+    if (leaveFoot(element, lastTop.current, top)) anchor.current = null;
+  };
 
   // The rows in view, told when they change. Read from the scroll as it
   // stands, after this commit's own writes (the foot at open, an anchor held),
@@ -241,12 +266,9 @@ export function useConversationWindow(o: ConversationWindowOptions): Conversatio
     const ours = written.current !== null && Math.abs(top - written.current) < 1.5;
     written.current = null;
     if (ours) return;
-    if (!atFoot && before !== null && top < before - 1 && stuck.current) {
-      stuck.current = false;
-      awayFrom.current = turnsNow.current;
-    }
+    leaveFoot(element, before, top);
     if (!jumping.current) capture();
-  }, [scroller, capture]);
+  }, [scroller, capture, leaveFoot]);
   useEffect(() => {
     const element = scroller.current;
     if (element === null) return;

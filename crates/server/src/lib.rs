@@ -45,7 +45,7 @@ pub use health::{
 };
 pub use http::{
     AppState, ExportRoot, MAX_SESSION_SOURCES, ProjectionReader, RawCommandReader,
-    SessionSourceProbe, router,
+    SessionContextProbe, SessionSourceProbe, router,
 };
 pub use hub::{AbsorbReport, Hub, HubConfig, HubItem, RemovedStore, Subscription};
 pub use rosetta_protocol::{

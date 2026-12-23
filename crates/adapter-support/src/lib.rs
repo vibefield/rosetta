@@ -7,6 +7,7 @@
 //! @atlas layer adapter-kit · domain normalize
 
 pub mod adapter;
+pub mod context;
 mod glob;
 pub mod html_artifacts;
 pub mod media;

@@ -1,0 +1,544 @@
+{
+  "format": "rosetta-groundtruth/1",
+  "agent": "antigravity",
+  "agent_version": "1.5.25",
+  "evidence": "writer",
+  "generator": "writer-binary agy 1.5.25 (darwin_arm64 install, executable sha256 da2e790b0ee453a3ad5f2325afacc88d9fc1ff3136e377113ab2edaf15c3edb5) embedded uncompressed FileDescriptorProtos, read from the file 2026-12-21 without executing it: third_party/jetski/cortex_pb/cortex.proto (ChatStartMetadata, ContextWindowMetadata, TokenBreakdown, TopLevelTokenGroup, TokenGroup; descriptor sha256 7197377a2c23d3d9bd41cbd6526106b9ba63e0ee523d96aff505d0fa93fa9227); it has the six messages of sources/1.4.12.writer.json field for field; schema only, no payloads",
+  "data_root": "~/.gemini/antigravity-cli",
+  "writer_version": "1.5.25",
+  "streams": [
+    {
+      "id": "conversation-db",
+      "glob": "conversations/*.db*",
+      "file_format": "sqlite",
+      "discipline": "database",
+      "evidence": "writer",
+      "notes": "What a gen_metadata row says of the prompt's own size, in chat_model#1.chat_start_metadata#9.context_window_metadata#10. The numbers of the enums: TopLevelTokenGroup.type#2 is 1 SYSTEM_PROMPT, 2 TOOLS, 3 RULES, 4 MCP_TOOLS, 5 SKILLS, 6 SUBAGENTS, 7 CHAT_MESSAGES, 8 WORKFLOWS, 9 PLUGINS, 10 FLOWS; source#3 is 1 SYSTEM, 2 USER.",
+      "discriminator": "table",
+      "facets": [
+        {
+          "id": "protobuf",
+          "path": "steps.metadata = exa.cortex_pb.CortexStepMetadata; gen_metadata.data = exa.cortex_pb.CortexStepGeneratorMetadata (protobuf blob columns; field keys are name#number; nested messages the adapter decodes are inlined, the rest are unknown)",
+          "discriminator": "message",
+          "record_types": {
+            "exa.cortex_pb.ChatStartMetadata": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "cache_breakpoints#6": {
+                    "shape": {
+                      "kind": "array",
+                      "items": {
+                        "kind": "unknown"
+                      }
+                    },
+                    "required": false
+                  },
+                  "cache_request#9": {
+                    "shape": {
+                      "kind": "unknown"
+                    },
+                    "required": false
+                  },
+                  "checkpoint_index#2": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  },
+                  "context_window_metadata#10": {
+                    "shape": {
+                      "kind": "object",
+                      "fields": {
+                        "estimated_tokens_used#1": {
+                          "shape": {
+                            "kind": "number"
+                          },
+                          "required": false
+                        },
+                        "max_context_tokens#4": {
+                          "shape": {
+                            "kind": "number"
+                          },
+                          "required": false
+                        },
+                        "token_breakdown#3": {
+                          "shape": {
+                            "kind": "object",
+                            "fields": {
+                              "groups#1": {
+                                "shape": {
+                                  "kind": "array",
+                                  "items": {
+                                    "kind": "object",
+                                    "fields": {
+                                      "children#5": {
+                                        "shape": {
+                                          "kind": "array",
+                                          "items": {
+                                            "kind": "object",
+                                            "fields": {
+                                              "children#2": {
+                                                "shape": {
+                                                  "kind": "array",
+                                                  "items": {
+                                                    "kind": "unknown"
+                                                  }
+                                                },
+                                                "required": false
+                                              },
+                                              "customization_scope#4": {
+                                                "shape": {
+                                                  "kind": "number"
+                                                },
+                                                "required": false
+                                              },
+                                              "name#1": {
+                                                "shape": {
+                                                  "kind": "string"
+                                                },
+                                                "required": false
+                                              },
+                                              "num_tokens#3": {
+                                                "shape": {
+                                                  "kind": "number"
+                                                },
+                                                "required": false
+                                              }
+                                            }
+                                          }
+                                        },
+                                        "required": false
+                                      },
+                                      "name#1": {
+                                        "shape": {
+                                          "kind": "string"
+                                        },
+                                        "required": false
+                                      },
+                                      "num_tokens#4": {
+                                        "shape": {
+                                          "kind": "number"
+                                        },
+                                        "required": false
+                                      },
+                                      "source#3": {
+                                        "shape": {
+                                          "kind": "number"
+                                        },
+                                        "required": false
+                                      },
+                                      "type#2": {
+                                        "shape": {
+                                          "kind": "number"
+                                        },
+                                        "required": false
+                                      }
+                                    }
+                                  }
+                                },
+                                "required": false
+                              },
+                              "total_tokens#2": {
+                                "shape": {
+                                  "kind": "number"
+                                },
+                                "required": false
+                              }
+                            }
+                          },
+                          "required": false
+                        },
+                        "truncation_reason#2": {
+                          "shape": {
+                            "kind": "number"
+                          },
+                          "required": false
+                        }
+                      }
+                    },
+                    "required": false
+                  },
+                  "created_at#4": {
+                    "shape": {
+                      "kind": "unknown"
+                    },
+                    "required": false
+                  },
+                  "latest_stable_message_index#5": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  },
+                  "start_step_index#1": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  },
+                  "steps_covered_by_checkpoint#3": {
+                    "shape": {
+                      "kind": "array",
+                      "items": {
+                        "kind": "number"
+                      }
+                    },
+                    "required": false
+                  },
+                  "system_prompt_cache#7": {
+                    "shape": {
+                      "kind": "unknown"
+                    },
+                    "required": false
+                  },
+                  "time_since_last_invocation#8": {
+                    "shape": {
+                      "kind": "unknown"
+                    },
+                    "required": false
+                  }
+                }
+              }
+            },
+            "exa.cortex_pb.ContextWindowMetadata": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "estimated_tokens_used#1": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  },
+                  "max_context_tokens#4": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  },
+                  "token_breakdown#3": {
+                    "shape": {
+                      "kind": "object",
+                      "fields": {
+                        "groups#1": {
+                          "shape": {
+                            "kind": "array",
+                            "items": {
+                              "kind": "object",
+                              "fields": {
+                                "children#5": {
+                                  "shape": {
+                                    "kind": "array",
+                                    "items": {
+                                      "kind": "object",
+                                      "fields": {
+                                        "children#2": {
+                                          "shape": {
+                                            "kind": "array",
+                                            "items": {
+                                              "kind": "unknown"
+                                            }
+                                          },
+                                          "required": false
+                                        },
+                                        "customization_scope#4": {
+                                          "shape": {
+                                            "kind": "number"
+                                          },
+                                          "required": false
+                                        },
+                                        "name#1": {
+                                          "shape": {
+                                            "kind": "string"
+                                          },
+                                          "required": false
+                                        },
+                                        "num_tokens#3": {
+                                          "shape": {
+                                            "kind": "number"
+                                          },
+                                          "required": false
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "required": false
+                                },
+                                "name#1": {
+                                  "shape": {
+                                    "kind": "string"
+                                  },
+                                  "required": false
+                                },
+                                "num_tokens#4": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": false
+                                },
+                                "source#3": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": false
+                                },
+                                "type#2": {
+                                  "shape": {
+                                    "kind": "number"
+                                  },
+                                  "required": false
+                                }
+                              }
+                            }
+                          },
+                          "required": false
+                        },
+                        "total_tokens#2": {
+                          "shape": {
+                            "kind": "number"
+                          },
+                          "required": false
+                        }
+                      }
+                    },
+                    "required": false
+                  },
+                  "truncation_reason#2": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  }
+                }
+              }
+            },
+            "exa.cortex_pb.TokenBreakdown": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "groups#1": {
+                    "shape": {
+                      "kind": "array",
+                      "items": {
+                        "kind": "object",
+                        "fields": {
+                          "children#5": {
+                            "shape": {
+                              "kind": "array",
+                              "items": {
+                                "kind": "object",
+                                "fields": {
+                                  "children#2": {
+                                    "shape": {
+                                      "kind": "array",
+                                      "items": {
+                                        "kind": "unknown"
+                                      }
+                                    },
+                                    "required": false
+                                  },
+                                  "customization_scope#4": {
+                                    "shape": {
+                                      "kind": "number"
+                                    },
+                                    "required": false
+                                  },
+                                  "name#1": {
+                                    "shape": {
+                                      "kind": "string"
+                                    },
+                                    "required": false
+                                  },
+                                  "num_tokens#3": {
+                                    "shape": {
+                                      "kind": "number"
+                                    },
+                                    "required": false
+                                  }
+                                }
+                              }
+                            },
+                            "required": false
+                          },
+                          "name#1": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": false
+                          },
+                          "num_tokens#4": {
+                            "shape": {
+                              "kind": "number"
+                            },
+                            "required": false
+                          },
+                          "source#3": {
+                            "shape": {
+                              "kind": "number"
+                            },
+                            "required": false
+                          },
+                          "type#2": {
+                            "shape": {
+                              "kind": "number"
+                            },
+                            "required": false
+                          }
+                        }
+                      }
+                    },
+                    "required": false
+                  },
+                  "total_tokens#2": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  }
+                }
+              }
+            },
+            "exa.cortex_pb.TopLevelTokenGroup": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "children#5": {
+                    "shape": {
+                      "kind": "array",
+                      "items": {
+                        "kind": "object",
+                        "fields": {
+                          "children#2": {
+                            "shape": {
+                              "kind": "array",
+                              "items": {
+                                "kind": "unknown"
+                              }
+                            },
+                            "required": false
+                          },
+                          "customization_scope#4": {
+                            "shape": {
+                              "kind": "number"
+                            },
+                            "required": false
+                          },
+                          "name#1": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": false
+                          },
+                          "num_tokens#3": {
+                            "shape": {
+                              "kind": "number"
+                            },
+                            "required": false
+                          }
+                        }
+                      }
+                    },
+                    "required": false
+                  },
+                  "name#1": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": false
+                  },
+                  "num_tokens#4": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  },
+                  "source#3": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  },
+                  "type#2": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  }
+                }
+              }
+            },
+            "exa.cortex_pb.TokenGroup": {
+              "observed": 0,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "children#2": {
+                    "shape": {
+                      "kind": "array",
+                      "items": {
+                        "kind": "object",
+                        "fields": {
+                          "children#2": {
+                            "shape": {
+                              "kind": "array",
+                              "items": {
+                                "kind": "unknown"
+                              }
+                            },
+                            "required": false
+                          },
+                          "customization_scope#4": {
+                            "shape": {
+                              "kind": "number"
+                            },
+                            "required": false
+                          },
+                          "name#1": {
+                            "shape": {
+                              "kind": "string"
+                            },
+                            "required": false
+                          },
+                          "num_tokens#3": {
+                            "shape": {
+                              "kind": "number"
+                            },
+                            "required": false
+                          }
+                        }
+                      }
+                    },
+                    "required": false
+                  },
+                  "customization_scope#4": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  },
+                  "name#1": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": false
+                  },
+                  "num_tokens#3": {
+                    "shape": {
+                      "kind": "number"
+                    },
+                    "required": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

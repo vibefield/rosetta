@@ -834,6 +834,10 @@ fn run_transport(
     .with_session_sources(Arc::new(crate::session_sources::RootRosters::new(
         crate::registry(),
         flags.home.clone(),
+    )))
+    .with_session_context(Arc::new(crate::session_context::SessionContexts::new(
+        crate::registry(),
+        flags.home.clone(),
     )));
     if let Some(root) = export_root {
         state = state.with_export_root(root);
