@@ -1,0 +1,1084 @@
+{
+  "format": 1,
+  "date": "2026-12-23T19:08:43Z",
+  "hash": "30c523c815bac8cfa430c61e0bcae6081ba491c6a94d9354ba47a215d90e0b3d",
+  "sources": [
+    {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
+    {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
+    {"name": "rosetta price book", "url": "crates/pricing/src/prices.json", "revision": "2026-12-22T06:02:35Z", "sha256": "b803781f2b2f922626b07129eb35a597a35bfe1f0cfd5e293e2158179cbef2b9", "license": "rosetta"},
+    {"name": "genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "", "sha256": "", "license": "MIT"},
+    {"name": "models.dev", "url": "https://models.dev/api.json", "revision": "", "sha256": "", "license": "MIT"},
+    {"name": "LiteLLM", "url": "https://github.com/BerriAI/litellm", "revision": "", "sha256": "", "license": "MIT"}
+  ],
+  "models": [
+    {"provider": "anthropic", "id": "claude-2", "name": "Claude 2.0 / 2.1", "names": ["claude-2"], "periods": [
+      {"input": 8000000, "output": 24000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-3-5-haiku-latest", "name": "Claude Haiku 3.5", "names": ["claude-3-5-haiku", "claude-3-5-haiku-latest", "claude-3.5-haiku"], "periods": [
+      {"input": 800000, "output": 4000000, "cache_read": 80000, "cache_write": 1000000, "cache_write_1h": 1600000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-3-5-sonnet", "name": "Claude Sonnet 3.5", "names": ["claude-3-5-sonnet", "claude-3.5-sonnet"], "periods": [
+      {"input": 3000000, "output": 15000000, "cache_read": 300000, "cache_write": 3750000, "cache_write_1h": 6000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-3-7-sonnet-latest", "name": "Claude Sonnet 3.7", "names": ["claude-3-7-sonnet", "claude-3-7-sonnet-latest", "claude-3.7-sonnet", "claude-sonnet-3-7", "claude-sonnet-3.7"], "periods": [
+      {"input": 3000000, "output": 15000000, "cache_read": 300000, "cache_write": 3750000, "cache_write_1h": 6000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-3-haiku", "name": "Claude Haiku 3", "names": ["claude-3-haiku"], "periods": [
+      {"input": 250000, "output": 1250000, "cache_read": 30000, "cache_write": 300000, "cache_write_1h": 500000}
+    ]},
+    {"provider": "anthropic", "id": "claude-3-opus-latest", "name": "Claude Opus 3", "names": ["claude-3-opus", "claude-3-opus-latest"], "periods": [
+      {"input": 15000000, "output": 75000000, "cache_read": 1500000, "cache_write": 18750000, "cache_write_1h": 30000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-3-sonnet", "name": "Claude 3 Sonnet", "names": ["claude-3-sonnet"], "periods": [
+      {"input": 3000000, "output": 15000000, "cache_read": 300000, "cache_write": 3750000, "cache_write_1h": 6000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-fable-5", "name": "Claude Fable 5", "names": ["claude-fable-5", "claude-mythos-5"], "periods": [
+      {"input": 10000000, "output": 50000000, "cache_read": 1000000, "cache_write": 12500000, "cache_write_1h": 20000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-fable-5-1", "name": "Claude Fable 5.1", "names": ["claude-fable-5-1", "claude-fable-5.1", "claude-mythos-5-1", "claude-mythos-5.1"], "periods": [
+      {"input": 10000000, "output": 50000000, "cache_read": 250000, "cache_write": 12500000, "cache_write_1h": 20000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-fable-5-2", "name": "Claude Fable 5.2", "names": ["claude-fable-5-2", "claude-fable-5.2"], "periods": [
+      {"input": 8000000, "output": 40000000, "cache_read": 200000, "cache_write": 10000000, "cache_write_1h": 16000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-haiku-4-5", "name": "Claude Haiku 4.5", "names": ["claude-4-5-haiku", "claude-4.5-haiku", "claude-haiku-4-5", "claude-haiku-4.5"], "periods": [
+      {"input": 1000000, "output": 5000000, "cache_read": 100000, "cache_write": 1250000, "cache_write_1h": 2000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-haiku-5-5", "name": "Claude Haiku 5.5", "names": ["claude-5-5-haiku", "claude-5.5-haiku", "claude-haiku-5-5", "claude-haiku-5.5"], "periods": [
+      {"input": {"base": 100000, "above": [[100000, 500000]]}, "output": {"base": 500000, "above": [[100000, 2500000]]}, "cache_read": {"base": 10000, "above": [[100000, 50000]]}, "cache_write": {"base": 125000, "above": [[100000, 625000]]}, "cache_write_1h": {"base": 200000, "above": [[100000, 1000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-mythos-5-2", "name": "Claude Mythos 5.2", "names": ["claude-mythos-5-2", "claude-mythos-5.2"], "periods": [
+      {"input": 8000000, "output": 40000000, "cache_read": 200000, "cache_write": 10000000, "cache_write_1h": 16000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-4-0", "name": "Claude Opus 4", "names": ["claude-4-opus", "claude-opus-4", "claude-opus-4-0", "claude-opus-4-20250514"], "periods": [
+      {"input": 15000000, "output": 75000000, "cache_read": 1500000, "cache_write": 18750000, "cache_write_1h": 30000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-4-1", "name": "Claude Opus 4.1", "names": ["claude-opus-4-1", "claude-opus-4.1"], "periods": [
+      {"input": 15000000, "output": 75000000, "cache_read": 1500000, "cache_write": 18750000, "cache_write_1h": 30000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-4-5", "name": "Claude Opus 4.5", "names": ["claude-4-5-opus", "claude-4.5-opus", "claude-opus-4-5", "claude-opus-4.5"], "periods": [
+      {"input": 5000000, "output": 25000000, "cache_read": 500000, "cache_write": 6250000, "cache_write_1h": 10000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-4-6", "name": "Claude Opus 4.6", "names": ["claude-4-6-opus", "claude-4.6-opus", "claude-opus-4-6", "claude-opus-4.6"], "periods": [
+      {"input": {"base": 5000000, "above": [[200000, 10000000]]}, "output": {"base": 25000000, "above": [[200000, 37500000]]}, "cache_read": {"base": 500000, "above": [[200000, 1000000]]}, "cache_write": {"base": 6250000, "above": [[200000, 12500000]]}, "cache_write_1h": {"base": 10000000, "above": [[200000, 20000000]]}, "web_search_call": 10000000000},
+      {"from": "2026-03-13", "input": 5000000, "output": 25000000, "cache_read": 500000, "cache_write": 6250000, "cache_write_1h": 10000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-4-7", "name": "Claude Opus 4.7", "names": ["claude-4-7-opus", "claude-4.7-opus", "claude-opus-4-7", "claude-opus-4.7"], "periods": [
+      {"input": 5000000, "output": 25000000, "cache_read": 500000, "cache_write": 6250000, "cache_write_1h": 10000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-4-8", "name": "Claude Opus 4.8", "names": ["claude-4-8-opus", "claude-4.8-opus", "claude-opus-4-8", "claude-opus-4.8"], "periods": [
+      {"input": 5000000, "output": 25000000, "cache_read": 500000, "cache_write": 6250000, "cache_write_1h": 10000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-5", "name": "Claude Opus 5", "names": ["claude-5-opus", "claude-5.0-opus", "claude-opus-5", "claude-opus-5-latest", "claude-opus-5.0"], "periods": [
+      {"input": 5000000, "output": 25000000, "cache_read": 500000, "cache_write": 6250000, "cache_write_1h": 10000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-5-5", "name": "Claude Opus 5.5", "names": ["claude-5-5-opus", "claude-5.5-opus", "claude-opus-5-5", "claude-opus-5.5"], "periods": [
+      {"input": 4000000, "output": 20000000, "cache_read": 200000, "cache_write": 5000000, "cache_write_1h": 8000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-5-6", "name": "Claude Opus 5.6", "names": ["claude-5-6-opus", "claude-5.6-opus", "claude-opus-5-6", "claude-opus-5.6"], "periods": [
+      {"input": 4000000, "output": 20000000, "cache_read": 200000, "cache_write": 5000000, "cache_write_1h": 8000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-sonnet-4-0", "name": "Claude Sonnet 4", "names": ["claude-4-sonnet", "claude-sonnet-4", "claude-sonnet-4-0", "claude-sonnet-4-2025"], "periods": [
+      {"input": 3000000, "output": 15000000, "cache_read": 300000, "cache_write": 3750000, "cache_write_1h": 6000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5", "names": ["claude-sonnet-4-5", "claude-sonnet-4.5"], "periods": [
+      {"input": {"base": 3000000, "above": [[200000, 6000000]]}, "output": {"base": 15000000, "above": [[200000, 22500000]]}, "cache_read": {"base": 300000, "above": [[200000, 600000]]}, "cache_write": {"base": 3750000, "above": [[200000, 7500000]]}, "cache_write_1h": {"base": 6000000, "above": [[200000, 12000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-sonnet-4-6", "name": "Claude Sonnet 4.6", "names": ["claude-sonnet-4-6", "claude-sonnet-4.6"], "periods": [
+      {"input": {"base": 3000000, "above": [[200000, 6000000]]}, "output": {"base": 15000000, "above": [[200000, 22500000]]}, "cache_read": {"base": 300000, "above": [[200000, 600000]]}, "cache_write": {"base": 3750000, "above": [[200000, 7500000]]}, "cache_write_1h": {"base": 6000000, "above": [[200000, 12000000]]}, "web_search_call": 10000000000},
+      {"from": "2026-03-13", "input": 3000000, "output": 15000000, "cache_read": 300000, "cache_write": 3750000, "cache_write_1h": 6000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-sonnet-5", "name": "Claude Sonnet 5", "names": ["claude-5-sonnet", "claude-5.0-sonnet", "claude-sonnet-5", "claude-sonnet-5.0"], "periods": [
+      {"input": 2000000, "output": 10000000, "cache_read": 200000, "cache_write": 2500000, "cache_write_1h": 4000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "names": ["claude-5-5-sonnet", "claude-5.5-sonnet", "claude-sonnet-5-5", "claude-sonnet-5.5"], "periods": [
+      {"input": 2000000, "output": 10000000, "cache_read": 200000, "cache_write": 2500000, "cache_write_1h": 4000000, "web_search_call": 10000000000},
+      {"from": "2026-10-07", "input": 2000000, "output": 10000000, "cache_read": 100000, "cache_write": 2500000, "cache_write_1h": 4000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-sonnet-5-6", "name": "Claude Sonnet 5.6", "names": ["claude-5-6-sonnet", "claude-5.6-sonnet", "claude-sonnet-5-6", "claude-sonnet-5.6"], "periods": [
+      {"input": 2000000, "output": 10000000, "cache_read": 100000, "cache_write": 2500000, "cache_write_1h": 4000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-v1", "name": "claude-v1", "names": ["claude-v1"], "periods": [
+      {"input": 8000000, "output": 24000000}
+    ]},
+    {"provider": "openai", "id": "ada", "name": "ada", "names": ["ada", "text-ada-001"], "periods": [
+      {"input": 400000, "output": 400000}
+    ]},
+    {"provider": "openai", "id": "babbage", "name": "babbage", "names": ["babbage"], "periods": [
+      {"input": 500000, "output": 500000}
+    ]},
+    {"provider": "openai", "id": "babbage-002", "name": "babbage-002", "names": ["babbage-002"], "periods": [
+      {"input": 400000, "output": 400000}
+    ]},
+    {"provider": "openai", "id": "chatgpt-4o-latest", "name": "ChatGPT-4o", "names": ["chatgpt-4o-latest"], "periods": [
+      {"input": 5000000, "output": 15000000}
+    ]},
+    {"provider": "openai", "id": "chatgpt-image-latest", "name": "chatgpt-image-latest", "names": ["chatgpt-image-latest"], "periods": [
+      {"input": 5000000, "output": 10000000, "cache_read": 1250000}
+    ]},
+    {"provider": "openai", "id": "codex-mini", "name": "Codex Mini", "names": ["codex-mini", "codex-mini-latest"], "periods": [
+      {"input": 1500000, "output": 6000000, "cache_read": 375000}
+    ]},
+    {"provider": "openai", "id": "computer-use", "name": "Computer use", "names": ["computer-use"], "periods": [
+      {"input": 3000000, "output": 12000000}
+    ]},
+    {"provider": "openai", "id": "curie", "name": "curie", "names": ["curie", "text-curie-001"], "periods": [
+      {"input": 2000000, "output": 2000000}
+    ]},
+    {"provider": "openai", "id": "davinci", "name": "davinci", "names": ["davinci", "text-davinci-001"], "periods": [
+      {"input": 20000000, "output": 20000000}
+    ]},
+    {"provider": "openai", "id": "davinci-002", "name": "davinci-002", "names": ["davinci-002"], "periods": [
+      {"input": 2000000, "output": 2000000}
+    ]},
+    {"provider": "openai", "id": "ft:gpt-4o", "name": "ft:gpt-4o", "names": ["ft:gpt-4o"], "periods": [
+      {"input": 3750000, "output": 15000000}
+    ]},
+    {"provider": "openai", "id": "ft:gpt-4o-mini", "name": "ft:gpt-4o-mini", "names": ["ft:gpt-4o-mini"], "periods": [
+      {"input": 300000, "output": 1200000}
+    ]},
+    {"provider": "openai", "id": "gpt-3.5-0301", "name": "gpt-3.5-0301", "names": ["gpt-3.5-0301", "gpt-3.5-turbo-0301"], "periods": [
+      {"input": 1500000, "output": 2000000}
+    ]},
+    {"provider": "openai", "id": "gpt-3.5-turbo", "name": "gpt 3.5 turbo", "names": ["gpt-3.5-turbo", "gpt-3.5-turbo-0125", "gpt-35-turbo"], "periods": [
+      {"input": 500000, "output": 1500000}
+    ]},
+    {"provider": "openai", "id": "gpt-3.5-turbo-0613", "name": "gpt-3.5-turbo-0613", "names": ["gpt-3.5-turbo-0613"], "periods": [
+      {"input": 1500000, "output": 2000000}
+    ]},
+    {"provider": "openai", "id": "gpt-3.5-turbo-1106", "name": "gpt-3.5-turbo-1106", "names": ["gpt-3.5-turbo-1106"], "periods": [
+      {"input": 1000000, "output": 2000000}
+    ]},
+    {"provider": "openai", "id": "gpt-3.5-turbo-16k", "name": "GPT-3.5 Turbo 16k", "names": ["gpt-3.5-turbo-16k", "gpt-3.5-turbo-16k-0613", "gpt-35-turbo-16k", "gpt-35-turbo-16k-0613"], "periods": [
+      {"input": 3000000, "output": 4000000}
+    ]},
+    {"provider": "openai", "id": "gpt-3.5-turbo-instruct", "name": "gpt 3.5 turbo instruct", "names": ["gpt-3.5-turbo-instruct", "gpt-3.5-turbo-instruct-0914"], "periods": [
+      {"input": 1500000, "output": 2000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4", "name": "gpt 4", "names": ["ft:gpt-4-0", "gpt-4", "gpt-4-0314", "gpt-4-0613"], "periods": [
+      {"input": 30000000, "output": 60000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4-32k", "name": "gpt 4", "names": ["gpt-4-32k", "gpt-4-32k-0314", "gpt-4-32k-0613"], "periods": [
+      {"input": 60000000, "output": 120000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4-turbo", "name": "gpt 4 turbo", "names": ["gpt-4-0125-preview", "gpt-4-1106-preview", "gpt-4-turbo", "gpt-4-turbo-0125-preview", "gpt-4-turbo-2024-04-09", "gpt-4-turbo-preview"], "periods": [
+      {"input": 10000000, "output": 30000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4-vision-preview", "name": "gpt 4 vision", "names": ["gpt-4-1106-vision-preview", "gpt-4-vision-preview"], "periods": [
+      {"input": 10000000, "output": 30000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4.1", "name": "gpt 4.1", "names": ["gpt-4.1", "gpt-4.1-2025-04-14"], "periods": [
+      {"input": 2000000, "output": 8000000, "cache_read": 500000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4.1-mini", "name": "gpt 4.1 mini", "names": ["gpt-4.1-mini", "gpt-4.1-mini-2025-04-14"], "periods": [
+      {"input": 400000, "output": 1600000, "cache_read": 100000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4.1-nano", "name": "gpt 4.1 nano", "names": ["gpt-4.1-nano", "gpt-4.1-nano-2025-04-14"], "periods": [
+      {"input": 100000, "output": 400000, "cache_read": 25000}
+    ]},
+    {"provider": "openai", "id": "gpt-4.5-preview", "name": "GPT-4.5 (Preview)", "names": ["gpt-4.5-preview"], "periods": [
+      {"input": 75000000, "output": 150000000, "cache_read": 37500000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o", "name": "gpt 4o", "names": ["gpt-4o", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"], "periods": [
+      {"input": 2500000, "output": 10000000, "cache_read": 1250000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-2024-05-13", "name": "gpt 4o (2024-05-13)", "names": ["gpt-4o-2024-05-13"], "periods": [
+      {"input": 5000000, "output": 15000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-audio-preview", "name": "gpt 4o audio preview", "names": ["gpt-4o-audio-preview"], "periods": [
+      {"input": 2500000, "output": 10000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-mini", "name": "gpt 4o mini", "names": ["gpt-4o-mini", "gpt-4o-mini-2024-07-18", "gpt-4o-mini-search-preview", "gpt-4o-mini-search-preview-2025-03-11"], "periods": [
+      {"input": 150000, "output": 600000, "cache_read": 75000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-mini-audio-preview", "name": "gpt 4o mini audio preview", "names": ["gpt-4o-mini-audio", "gpt-4o-mini-audio-preview"], "periods": [
+      {"input": 150000, "output": 600000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-mini-realtime-preview", "name": "gpt-4o-mini-realtime-preview", "names": ["gpt-4o-mini-realtime", "gpt-4o-mini-realtime-preview"], "periods": [
+      {"input": 600000, "output": 2400000, "cache_read": 300000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-mini-transcribe", "name": "gpt-4o-mini-transcribe", "names": ["gpt-4o-mini-transcribe"], "periods": [
+      {"input": 1250000, "output": 5000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-mini-tts", "name": "gpt-4o-mini-tts", "names": ["gpt-4o-mini-tts"], "periods": [
+      {"input": 600000, "output": 12000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-realtime-preview", "name": "gpt-4o-realtime-preview", "names": ["gpt-4o-realtime", "gpt-4o-realtime-preview"], "periods": [
+      {"input": 5000000, "output": 20000000, "cache_read": 2500000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-search-preview", "name": "GPT-4o Search Preview", "names": ["gpt-4o-search-preview", "gpt-4o-search-preview-2025-03-11"], "periods": [
+      {"input": 2500000, "output": 10000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o-transcribe", "name": "gpt-4o-transcribe", "names": ["gpt-4o-transcribe", "gpt-4o-transcribe-diarize"], "periods": [
+      {"input": 2500000, "output": 10000000}
+    ]},
+    {"provider": "openai", "id": "gpt-4o:extended", "name": "GPT-4o (extended)", "names": ["gpt-4o:extended"], "periods": [
+      {"input": 6000000, "output": 18000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5", "name": "GPT-5", "names": ["gpt-5", "gpt-5-2025-08-07", "gpt-5-chat", "gpt-5-chat-latest", "gpt-5-codex"], "periods": [
+      {"input": 1250000, "output": 10000000, "cache_read": 125000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5-image", "name": "gpt-5-image", "names": ["gpt-5-image"], "periods": [
+      {"input": 10000000, "output": 10000000, "cache_read": 1250000}
+    ]},
+    {"provider": "openai", "id": "gpt-5-image-mini", "name": "gpt-5-image-mini", "names": ["gpt-5-image-mini"], "periods": [
+      {"input": 2500000, "output": 2000000, "cache_read": 250000}
+    ]},
+    {"provider": "openai", "id": "gpt-5-mini", "name": "GPT-5 mini", "names": ["gpt-5-mini", "gpt-5-mini-2025-08-07"], "periods": [
+      {"input": 250000, "output": 2000000, "cache_read": 25000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5-nano", "name": "GPT-5 nano", "names": ["gpt-5-nano"], "periods": [
+      {"input": 50000, "output": 400000, "cache_read": 5000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5-pro", "name": "gpt-5-pro", "names": ["gpt-5-pro", "gpt-5-pro-2025-10-06"], "periods": [
+      {"input": 15000000, "output": 120000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5-search-api", "name": "gpt-5-search-api", "names": ["gpt-5-search-api"], "periods": [
+      {"input": 1250000, "output": 10000000, "cache_read": 125000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.1", "name": "GPT-5.1", "names": ["gpt-5-1", "gpt-5-1-2025-11-13", "gpt-5-1-chat", "gpt-5-1-chat-latest", "gpt-5-1-codex", "gpt-5-1-codex-max", "gpt-5.1", "gpt-5.1-2025-11-13", "gpt-5.1-chat", "gpt-5.1-chat-latest", "gpt-5.1-codex", "gpt-5.1-codex-max"], "periods": [
+      {"input": 1250000, "output": 10000000, "cache_read": 125000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.1-codex-mini", "name": "GPT-5.1 Codex Mini", "names": ["gpt-5-1-codex-mini", "gpt-5-1-mini", "gpt-5.1-codex-mini", "gpt-5.1-mini"], "periods": [
+      {"input": 250000, "output": 2000000, "cache_read": 25000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.2", "name": "GPT-5.2", "names": ["gpt-5-2", "gpt-5-2-2025-12-11", "gpt-5-2-chat", "gpt-5-2-chat-latest", "gpt-5-2-codex", "gpt-5.2", "gpt-5.2-2025-12-11", "gpt-5.2-chat", "gpt-5.2-chat-latest", "gpt-5.2-codex"], "periods": [
+      {"input": 1750000, "output": 14000000, "cache_read": 175000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.2-pro", "name": "gpt-5.2-pro", "names": ["gpt-5-2-pro-2025-12-11", "gpt-5.2-pro", "gpt-5.2-pro-2025-12-11"], "periods": [
+      {"input": 21000000, "output": 168000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.3", "name": "GPT-5.3 Chat", "names": ["gpt-5-3", "gpt-5-3-chat", "gpt-5-3-chat-latest", "gpt-5.3", "gpt-5.3-chat", "gpt-5.3-chat-latest"], "periods": [
+      {"input": 1750000, "output": 14000000, "cache_read": 175000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.3-codex", "name": "GPT-5.3-Codex", "names": ["gpt-5-3-codex", "gpt-5.3-codex"], "periods": [
+      {"input": 1750000, "output": 14000000, "cache_read": 175000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.4", "name": "GPT-5.4", "names": ["gpt-5-4", "gpt-5-4-2026-03-05", "gpt-5.4", "gpt-5.4-2026-03-05", "gpt-5.4-900k"], "periods": [
+      {"input": {"base": 2500000, "above": [[272000, 5000000]]}, "output": {"base": 15000000, "above": [[272000, 22500000]]}, "cache_read": {"base": 250000, "above": [[272000, 500000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.4-image-2", "name": "GPT-5.4 Image 2", "names": ["gpt-5.4-image-2"], "periods": [
+      {"input": 8000000, "output": 15000000, "cache_read": 2000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.4-mini", "name": "GPT-5.4 mini", "names": ["gpt-5-4-mini", "gpt-5-4-mini-2026-03-17", "gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"], "periods": [
+      {"input": 750000, "output": 4500000, "cache_read": 75000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.4-nano", "name": "GPT-5.4 nano", "names": ["gpt-5-4-nano", "gpt-5-4-nano-2026-03-17", "gpt-5.4-nano", "gpt-5.4-nano-2026-03-17"], "periods": [
+      {"input": 200000, "output": 1250000, "cache_read": 20000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.4-pro", "name": "GPT-5.4 Pro", "names": ["gpt-5-4-pro", "gpt-5-4-pro-2026-03-05", "gpt-5.4-pro", "gpt-5.4-pro-2026-03-05"], "periods": [
+      {"input": {"base": 30000000, "above": [[272000, 60000000]]}, "output": {"base": 180000000, "above": [[272000, 270000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.5", "name": "GPT-5.5", "names": ["gpt-5-5", "gpt-5-5-2026-04-23", "gpt-5-5-2026-04-24", "gpt-5-5-chat", "gpt-5-5-chat-latest", "gpt-5-5-codex", "gpt-5.5", "gpt-5.5-2026-04-23", "gpt-5.5-2026-04-24", "gpt-5.5-chat", "gpt-5.5-chat-latest", "gpt-5.5-codex"], "periods": [
+      {"input": {"base": 5000000, "above": [[272000, 10000000]]}, "output": {"base": 30000000, "above": [[272000, 45000000]]}, "cache_read": {"base": 500000, "above": [[272000, 1000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.5-cyber", "name": "gpt-5.5-cyber", "names": ["gpt-5.5-cyber"], "periods": [
+      {"input": 12500000, "output": 75000000},
+      {"from": "2026-10-19", "input": 12500000, "output": 75000000, "cache_read": 1250000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.5-cyber-preview", "name": "gpt-5.5-cyber-preview", "names": ["gpt-5.5-cyber-preview"], "periods": [
+      {"input": 12500000, "output": 75000000, "cache_read": 1250000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.5-pro", "name": "GPT-5.5 Pro", "names": ["gpt-5-5-pro", "gpt-5-5-pro-2026-04-23", "gpt-5.5-pro", "gpt-5.5-pro-2026-04-23"], "periods": [
+      {"input": {"base": 30000000, "above": [[272000, 60000000]]}, "output": {"base": 180000000, "above": [[272000, 270000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.6-cyber", "name": "gpt-5.6-cyber", "names": ["gpt-5.6-cyber"], "periods": [
+      {"input": 12500000, "output": 75000000, "cache_read": 1250000, "cache_write": 15625000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.6-luna", "name": "GPT-5.6 Luna", "names": ["gpt-5-6-luna", "gpt-5.6-luna", "gpt-5.6-luna-900k"], "periods": [
+      {"input": {"base": 1000000, "above": [[272000, 2000000]]}, "output": {"base": 6000000, "above": [[272000, 9000000]]}, "cache_read": {"base": 100000, "above": [[272000, 200000]]}, "cache_write": {"base": 1250000, "above": [[272000, 2500000]]}, "cache_write_1h": {"base": 500000, "above": [[272000, 1000000]]}, "web_search_call": 10000000000},
+      {"from": "2026-07-30", "input": {"base": 200000, "above": [[272000, 400000]]}, "output": {"base": 1200000, "above": [[272000, 1800000]]}, "cache_read": {"base": 20000, "above": [[272000, 40000]]}, "cache_write": {"base": 250000, "above": [[272000, 500000]]}, "cache_write_1h": {"base": 500000, "above": [[272000, 1000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.6-sol", "name": "GPT-5.6 Sol", "names": ["gpt-5-6", "gpt-5-6-sol", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-sol-900k"], "periods": [
+      {"input": {"base": 5000000, "above": [[272000, 10000000]]}, "output": {"base": 30000000, "above": [[272000, 45000000]]}, "cache_read": {"base": 500000, "above": [[272000, 1000000]]}, "cache_write": {"base": 6250000, "above": [[272000, 12500000]]}, "web_search_call": 10000000000},
+      {"from": "2026-08-21", "input": {"base": 4000000, "above": [[272000, 8000000]]}, "output": {"base": 20000000, "above": [[272000, 30000000]]}, "cache_read": {"base": 400000, "above": [[272000, 800000]]}, "cache_write": {"base": 5000000, "above": [[272000, 10000000]]}, "cache_write_1h": {"base": 10000000, "above": [[272000, 20000000]]}, "web_search_call": 10000000000},
+      {"from": "2026-12-01", "input": {"base": 5000000, "above": [[272000, 10000000]]}, "output": {"base": 30000000, "above": [[272000, 45000000]]}, "cache_read": {"base": 500000, "above": [[272000, 1000000]]}, "cache_write": {"base": 6250000, "above": [[272000, 12500000]]}, "cache_write_1h": {"base": 12500000, "above": [[272000, 25000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.6-terra", "name": "GPT-5.6 Terra", "names": ["gpt-5-6-terra", "gpt-5.6-terra", "gpt-5.6-terra-900k"], "periods": [
+      {"input": {"base": 2500000, "above": [[272000, 5000000]]}, "output": {"base": 15000000, "above": [[272000, 22500000]]}, "cache_read": {"base": 250000, "above": [[272000, 500000]]}, "cache_write": {"base": 3125000, "above": [[272000, 6250000]]}, "cache_write_1h": {"base": 5000000, "above": [[272000, 10000000]]}, "web_search_call": 10000000000},
+      {"from": "2026-07-30", "input": {"base": 2000000, "above": [[272000, 4000000]]}, "output": {"base": 12000000, "above": [[272000, 18000000]]}, "cache_read": {"base": 200000, "above": [[272000, 400000]]}, "cache_write": {"base": 2500000, "above": [[272000, 5000000]]}, "cache_write_1h": {"base": 5000000, "above": [[272000, 10000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-6-astra", "name": "GPT-6 Astra", "names": ["gpt-6-astra", "gpt-6-astra-900k"], "periods": [
+      {"input": {"base": 10000000, "above": [[272000, 20000000]]}, "output": {"base": 50000000, "above": [[272000, 75000000]]}, "cache_read": {"base": 1000000, "above": [[272000, 2000000]]}, "cache_write": {"base": 12500000, "above": [[272000, 25000000]]}, "cache_write_1h": {"base": 25000000, "above": [[272000, 50000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-6-astra-healthcare", "name": "gpt-6-astra-healthcare", "names": ["gpt-6-astra-healthcare"], "periods": [
+      {"input": {"base": 10000000, "above": [[272000, 20000000]]}, "output": {"base": 50000000, "above": [[272000, 75000000]]}, "cache_read": {"base": 1000000, "above": [[272000, 2000000]]}}
+    ]},
+    {"provider": "openai", "id": "gpt-6-astra-law", "name": "gpt-6-astra-law", "names": ["gpt-6-astra-law"], "periods": [
+      {"input": {"base": 10000000, "above": [[272000, 20000000]]}, "output": {"base": 50000000, "above": [[272000, 75000000]]}, "cache_read": {"base": 1000000, "above": [[272000, 2000000]]}}
+    ]},
+    {"provider": "openai", "id": "gpt-6-cyber", "name": "gpt-6-cyber", "names": ["gpt-6-cyber"], "periods": [
+      {"input": 20000000, "output": 100000000, "cache_read": 2000000, "cache_write": 25000000},
+      {"from": "2026-11-24", "input": {"base": 20000000, "above": [[272000, 40000000]]}, "output": {"base": 100000000, "above": [[272000, 150000000]]}, "cache_read": {"base": 2000000, "above": [[272000, 4000000]]}, "cache_write": 25000000}
+    ]},
+    {"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "names": ["gpt-6-luna", "gpt-6-luna-900k"], "periods": [
+      {"input": {"base": 100000, "above": [[272000, 200000]]}, "output": {"base": 500000, "above": [[272000, 750000]]}, "cache_read": {"base": 10000, "above": [[272000, 20000]]}, "cache_write": {"base": 125000, "above": [[272000, 250000]]}, "cache_write_1h": {"base": 250000, "above": [[272000, 500000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-6-rosalind", "name": "gpt-6-rosalind", "names": ["gpt-6-rosalind"], "periods": [
+      {"input": {"base": 15000000, "above": [[272000, 30000000]]}, "output": {"base": 75000000, "above": [[272000, 112500000]]}, "cache_read": {"base": 1500000, "above": [[272000, 3000000]]}, "cache_write": {"base": 18750000, "above": [[272000, 37500000]]}},
+      {"from": "2026-11-24", "input": {"base": 10000000, "above": [[272000, 20000000]]}, "output": {"base": 50000000, "above": [[272000, 75000000]]}, "cache_read": {"base": 1000000, "above": [[272000, 2000000]]}, "cache_write": {"base": 12500000, "above": [[272000, 25000000]]}}
+    ]},
+    {"provider": "openai", "id": "gpt-6-sol", "name": "GPT-6 Sol", "names": ["gpt-6-sol", "gpt-6-sol-900k"], "periods": [
+      {"input": {"base": 2000000, "above": [[272000, 4000000]]}, "output": {"base": 10000000, "above": [[272000, 15000000]]}, "cache_read": {"base": 200000, "above": [[272000, 400000]]}, "cache_write": {"base": 2500000, "above": [[272000, 5000000]]}, "cache_write_1h": {"base": 5000000, "above": [[272000, 10000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-6.1-sol", "name": "GPT-6.1 Sol", "names": ["gpt-6.1-sol", "gpt-6.1-sol-900k"], "periods": [
+      {"input": {"base": 2000000, "above": [[272000, 4000000]]}, "output": {"base": 10000000, "above": [[272000, 15000000]]}, "cache_read": {"base": 100000, "above": [[272000, 200000]]}, "cache_write": {"base": 2500000, "above": [[272000, 5000000]]}, "cache_write_1h": {"base": 5000000, "above": [[272000, 10000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-6.1-sol-healthcare", "name": "gpt-6.1-sol-healthcare", "names": ["gpt-6.1-sol-healthcare"], "periods": [
+      {"input": {"base": 2000000, "above": [[272000, 4000000]]}, "output": {"base": 10000000, "above": [[272000, 15000000]]}, "cache_read": {"base": 100000, "above": [[272000, 200000]]}}
+    ]},
+    {"provider": "openai", "id": "gpt-6.1-terra", "name": "GPT-6.1 Terra", "names": ["gpt-6.1-terra", "gpt-6.1-terra-900k"], "periods": [
+      {"input": {"base": 1000000, "above": [[272000, 2000000]]}, "output": {"base": 5000000, "above": [[272000, 7500000]]}, "cache_read": {"base": 50000, "above": [[272000, 100000]]}, "cache_write": {"base": 1250000, "above": [[272000, 2500000]]}, "cache_write_1h": {"base": 2500000, "above": [[272000, 5000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-6.2-astra", "name": "GPT-6.2 Astra", "names": ["gpt-6.2-astra", "gpt-6.2-astra-900k"], "periods": [
+      {"input": {"base": 8000000, "above": [[272000, 16000000]]}, "output": {"base": 40000000, "above": [[272000, 60000000]]}, "cache_read": {"base": 400000, "above": [[272000, 800000]]}, "cache_write": {"base": 10000000, "above": [[272000, 20000000]]}, "cache_write_1h": {"base": 20000000, "above": [[272000, 40000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-6.2-astra-healthcare", "name": "gpt-6.2-astra-healthcare", "names": ["gpt-6.2-astra-healthcare"], "periods": [
+      {"input": {"base": 8000000, "above": [[272000, 16000000]]}, "output": {"base": 40000000, "above": [[272000, 60000000]]}, "cache_read": {"base": 400000, "above": [[272000, 800000]]}, "cache_write": {"base": 10000000, "above": [[272000, 20000000]]}}
+    ]},
+    {"provider": "openai", "id": "gpt-6.2-astra-law", "name": "gpt-6.2-astra-law", "names": ["gpt-6.2-astra-law"], "periods": [
+      {"input": {"base": 8000000, "above": [[272000, 16000000]]}, "output": {"base": 40000000, "above": [[272000, 60000000]]}, "cache_read": {"base": 400000, "above": [[272000, 800000]]}, "cache_write": {"base": 10000000, "above": [[272000, 20000000]]}}
+    ]},
+    {"provider": "openai", "id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "names": ["gpt-6.2-sol", "gpt-6.2-sol-900k"], "periods": [
+      {"input": {"base": 2000000, "above": [[272000, 4000000]]}, "output": {"base": 10000000, "above": [[272000, 15000000]]}, "cache_read": {"base": 100000, "above": [[272000, 200000]]}, "cache_write": {"base": 2500000, "above": [[272000, 5000000]]}, "cache_write_1h": {"base": 5000000, "above": [[272000, 10000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-6.2-sol-healthcare", "name": "gpt-6.2-sol-healthcare", "names": ["gpt-6.2-sol-healthcare"], "periods": [
+      {"input": {"base": 2000000, "above": [[272000, 4000000]]}, "output": {"base": 10000000, "above": [[272000, 15000000]]}, "cache_read": {"base": 100000, "above": [[272000, 200000]]}, "cache_write": {"base": 2500000, "above": [[272000, 5000000]]}}
+    ]},
+    {"provider": "openai", "id": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "names": ["gpt-6.3-astra", "gpt-6.3-astra-900k"], "periods": [
+      {"input": {"base": 8000000, "above": [[272000, 16000000]]}, "output": {"base": 40000000, "above": [[272000, 60000000]]}, "cache_read": {"base": 400000, "above": [[272000, 800000]]}, "cache_write": {"base": 10000000, "above": [[272000, 20000000]]}, "cache_write_1h": {"base": 20000000, "above": [[272000, 40000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-audio", "name": "GPT Audio", "names": ["gpt-audio", "gpt-audio-1.5", "gpt-audio-2025-08-28"], "periods": [
+      {"input": 2500000, "output": 10000000}
+    ]},
+    {"provider": "openai", "id": "gpt-audio-mini", "name": "GPT Audio Mini", "names": ["gpt-audio-mini", "gpt-audio-mini-2025-10-06", "gpt-audio-mini-2025-12-15"], "periods": [
+      {"input": 600000, "output": 2400000}
+    ]},
+    {"provider": "openai", "id": "gpt-chat-latest", "name": "GPT Chat Latest", "names": ["chat-latest", "gpt-chat-latest"], "periods": [
+      {"input": 5000000, "output": 30000000, "cache_read": 500000}
+    ]},
+    {"provider": "openai", "id": "gpt-image-1", "name": "GPT Image 1", "names": ["gpt-image-1"], "periods": [
+      {"input": 5000000, "output": 40000000, "cache_read": 1250000}
+    ]},
+    {"provider": "openai", "id": "gpt-image-1-mini", "name": "GPT Image 1 Mini", "names": ["gpt-image-1-mini"], "periods": [
+      {"input": 2000000, "output": 8000000, "cache_read": 200000}
+    ]},
+    {"provider": "openai", "id": "gpt-image-1.5", "name": "GPT Image 1.5", "names": ["gpt-image-1.5", "gpt-image-1.5-2025-12-16"], "periods": [
+      {"input": 5000000, "output": 10000000, "cache_read": 1250000}
+    ]},
+    {"provider": "openai", "id": "gpt-image-2", "name": "GPT Image 2", "names": ["gpt-image-2", "gpt-image-2-2026-04-21"], "periods": [
+      {"input": 5000000, "output": 30000000, "cache_read": 1250000}
+    ]},
+    {"provider": "openai", "id": "gpt-image-2.5-flare", "name": "GPT Image 2.5 Flare", "names": ["gpt-image-2.5-flare", "gpt-image-2.5-flare-2026-09-08"], "periods": [
+      {"input": 5000000, "output": 30000000, "cache_read": 1250000}
+    ]},
+    {"provider": "openai", "id": "gpt-image-2.5-sunburst", "name": "GPT Image 2.5 Sunburst", "names": ["gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst-2026-09-08"], "periods": [
+      {"input": 5000000, "output": 30000000, "cache_read": 1250000}
+    ]},
+    {"provider": "openai", "id": "gpt-realtime", "name": "gpt-realtime", "names": ["gpt-realtime", "gpt-realtime-1.5", "gpt-realtime-2025-08-28"], "periods": [
+      {"input": 4000000, "output": 16000000, "cache_read": 400000}
+    ]},
+    {"provider": "openai", "id": "gpt-realtime-2", "name": "gpt-realtime-2", "names": ["gpt-realtime-2", "gpt-realtime-2.1"], "periods": [
+      {"input": 4000000, "output": 24000000, "cache_read": 400000}
+    ]},
+    {"provider": "openai", "id": "gpt-realtime-mini", "name": "gpt-realtime-mini", "names": ["gpt-realtime-2.1-mini", "gpt-realtime-mini", "gpt-realtime-mini-2025-10-06", "gpt-realtime-mini-2025-12-15"], "periods": [
+      {"input": 600000, "output": 2400000, "cache_read": 60000}
+    ]},
+    {"provider": "openai", "id": "gpt-rosalind-discovery", "name": "gpt-rosalind-discovery", "names": ["gpt-rosalind-discovery"], "periods": [
+      {"input": 5000000, "output": 25000000, "cache_read": 500000}
+    ]},
+    {"provider": "openai", "id": "gpt-rosalind-research", "name": "gpt-rosalind-research", "names": ["gpt-rosalind-research"], "periods": [
+      {"input": 5000000, "output": 25000000, "cache_read": 500000}
+    ]},
+    {"provider": "openai", "id": "o1", "name": "o1", "names": ["o1", "o1-2024-12-17"], "periods": [
+      {"input": 15000000, "output": 60000000, "cache_read": 7500000}
+    ]},
+    {"provider": "openai", "id": "o1-mini", "name": "o1 mini", "names": ["o1-mini", "o1-mini-2024-09-12"], "periods": [
+      {"input": 1100000, "output": 4400000, "cache_read": 550000}
+    ]},
+    {"provider": "openai", "id": "o1-preview", "name": "o1 preview", "names": ["o1-preview", "o1-preview-2024-09-12"], "periods": [
+      {"input": 15000000, "output": 60000000, "cache_read": 7500000}
+    ]},
+    {"provider": "openai", "id": "o1-pro", "name": "o1-pro", "names": ["o1-pro", "o1-pro-2025-03-19"], "periods": [
+      {"input": 150000000, "output": 600000000}
+    ]},
+    {"provider": "openai", "id": "o3", "name": "o3", "names": ["o3", "o3-2025-04-16"], "periods": [
+      {"input": 10000000, "output": 40000000, "cache_read": 500000, "web_search_call": 10000000000},
+      {"from": "2025-06-10", "input": 2000000, "output": 8000000, "cache_read": 500000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "o3-deep-research", "name": "o3-deep-research", "names": ["o3-deep-research", "o3-deep-research-2025-06-26"], "periods": [
+      {"input": 10000000, "output": 40000000, "cache_read": 2500000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "o3-mini", "name": "o3 Mini", "names": ["o3-mini", "o3-mini-2025-01-31", "o3-mini-high"], "periods": [
+      {"input": 1100000, "output": 4400000, "cache_read": 550000}
+    ]},
+    {"provider": "openai", "id": "o3-pro", "name": "o3 Pro", "names": ["o3-pro", "o3-pro-2025-06-10"], "periods": [
+      {"input": 20000000, "output": 80000000}
+    ]},
+    {"provider": "openai", "id": "o4-mini", "name": "o4 Mini High", "names": ["o4-mini", "o4-mini-2025-04-16", "o4-mini-high"], "periods": [
+      {"input": 1100000, "output": 4400000, "cache_read": 275000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "o4-mini-deep-research", "name": "o4-mini-deep-research", "names": ["o4-mini-deep-research", "o4-mini-deep-research-2025-06-26"], "periods": [
+      {"input": 2000000, "output": 8000000, "cache_read": 500000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "text-davinci-002", "name": "text-davinci-002", "names": ["text-davinci-002"], "periods": [
+      {"input": 20000000, "output": 20000000}
+    ]},
+    {"provider": "openai", "id": "text-davinci-003", "name": "text-davinci-003", "names": ["text-davinci-003"], "periods": [
+      {"input": 20000000, "output": 20000000}
+    ]},
+    {"provider": "openai", "id": "text-embedding-3-large", "name": "text embedding 3", "names": ["text-embedding-3-large"], "periods": [
+      {"input": 130000}
+    ]},
+    {"provider": "openai", "id": "text-embedding-3-small", "name": "text embedding 3", "names": ["text-embedding-3-small"], "periods": [
+      {"input": 20000}
+    ]},
+    {"provider": "openai", "id": "text-embedding-ada-002", "name": "text embedding ada", "names": ["text-embedding-ada", "text-embedding-ada-002", "text-embedding-ada-002-v2"], "periods": [
+      {"input": 100000}
+    ]},
+    {"provider": "x-ai", "id": "grok-2-1212", "name": "Grok 2 1212", "names": ["grok-2", "grok-2-1212", "grok-2-latest"], "periods": [
+      {"input": 2000000, "output": 10000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-2-vision-1212", "name": "Grok 2 Vision 1212", "names": ["grok-2-vision", "grok-2-vision-1212", "grok-2-vision-latest"], "periods": [
+      {"input": 2000000, "output": 10000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-3", "name": "Grok 3", "names": ["grok-3", "grok-3-beta", "grok-3-latest"], "periods": [
+      {"input": 3000000, "output": 15000000, "cache_read": 750000}
+    ]},
+    {"provider": "x-ai", "id": "grok-3-fast", "name": "Grok 3 Fast", "names": ["grok-3-fast", "grok-3-fast-beta", "grok-3-fast-latest"], "periods": [
+      {"input": 5000000, "output": 25000000, "cache_read": 1250000}
+    ]},
+    {"provider": "x-ai", "id": "grok-3-mini", "name": "Grok 3 Mini", "names": ["grok-3-mini", "grok-3-mini-beta", "grok-3-mini-latest"], "periods": [
+      {"input": 300000, "output": 500000, "cache_read": 75000}
+    ]},
+    {"provider": "x-ai", "id": "grok-3-mini-fast", "name": "Grok 3 Mini Fast", "names": ["grok-3-mini-fast", "grok-3-mini-fast-beta", "grok-3-mini-fast-latest"], "periods": [
+      {"input": 600000, "output": 4000000, "cache_read": 150000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4-0709", "name": "Grok 4", "names": ["grok-4", "grok-4-0709", "grok-4-latest"], "periods": [
+      {"input": 3000000, "output": 15000000, "cache_read": 750000, "web_search_call": 5000000000},
+      {"from": "2026-05-15", "input": {"base": 1250000, "above": [[199999, 2500000]]}, "output": {"base": 2500000, "above": [[199999, 5000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4-1-fast-non-reasoning", "name": "Grok 4.1 Fast Non-Reasoning", "names": ["grok-4-1-fast-non-reasoning", "grok-4-1-fast-non-reasoning-latest", "grok-4.1-fast-non-reasoning"], "periods": [
+      {"input": 200000, "output": 500000, "cache_read": 50000, "web_search_call": 5000000000},
+      {"from": "2026-05-15", "input": {"base": 1250000, "above": [[199999, 2500000]]}, "output": {"base": 2500000, "above": [[199999, 5000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4-1-fast-reasoning", "name": "Grok 4.1 Fast Reasoning", "names": ["grok-4-1-fast", "grok-4-1-fast-reasoning", "grok-4-1-fast-reasoning-latest", "grok-4.1-fast", "grok-4.1-fast-reasoning"], "periods": [
+      {"input": 200000, "output": 500000, "cache_read": 50000, "web_search_call": 5000000000},
+      {"from": "2026-05-15", "input": {"base": 1250000, "above": [[199999, 2500000]]}, "output": {"base": 2500000, "above": [[199999, 5000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4-fast-non-reasoning", "name": "Grok 4 Fast Non-Reasoning", "names": ["grok-4-fast-non-reasoning", "grok-4-fast-non-reasoning-latest"], "periods": [
+      {"input": 200000, "output": 500000, "cache_read": 50000, "web_search_call": 5000000000},
+      {"from": "2026-05-15", "input": {"base": 1250000, "above": [[199999, 2500000]]}, "output": {"base": 2500000, "above": [[199999, 5000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4-fast-reasoning", "name": "Grok 4 Fast Reasoning", "names": ["grok-4-fast", "grok-4-fast-reasoning", "grok-4-fast-reasoning-latest"], "periods": [
+      {"input": 200000, "output": 500000, "cache_read": 50000, "web_search_call": 5000000000},
+      {"from": "2026-05-15", "input": {"base": 1250000, "above": [[199999, 2500000]]}, "output": {"base": 2500000, "above": [[199999, 5000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4.20", "name": "Grok 4.20", "names": ["grok-4.20", "grok-4.20-0309-non-reasoning", "grok-4.20-0309-reasoning"], "periods": [
+      {"input": {"base": 2000000, "above": [[199999, 4000000]]}, "output": {"base": 6000000, "above": [[199999, 12000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}, "web_search_call": 5000000000},
+      {"from": "2026-04-30", "input": {"base": 1250000, "above": [[199999, 2500000]]}, "output": {"base": 2500000, "above": [[199999, 5000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4.20-multi-agent-0309", "name": "Grok 4.20 Multi-Agent 0309", "names": ["grok-4.20-multi-agent", "grok-4.20-multi-agent-0309", "grok-4.20-multi-agent-beta-0309", "grok-4.20-multi-agent-beta-latest", "grok-4.20-multi-agent-latest"], "periods": [
+      {"input": {"base": 2000000, "above": [[199999, 4000000]]}, "output": {"base": 6000000, "above": [[199999, 12000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}},
+      {"from": "2026-04-30", "input": {"base": 1250000, "above": [[199999, 2500000]]}, "output": {"base": 2500000, "above": [[199999, 5000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}}
+    ]},
+    {"provider": "x-ai", "id": "grok-4.3", "name": "Grok 4.3", "names": ["grok-4.3", "grok-4.3-latest", "x-ai/grok-4.3"], "periods": [
+      {"input": {"base": 1250000, "above": [[199999, 2500000]]}, "output": {"base": 2500000, "above": [[199999, 5000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4.5", "name": "Grok 4.5", "names": ["grok-4.5", "grok-4.5-build", "grok-4.5-latest", "grok-latest", "x-ai/grok-4.5"], "periods": [
+      {"input": {"base": 2000000, "above": [[199999, 4000000]]}, "output": {"base": 6000000, "above": [[199999, 12000000]]}, "cache_read": {"base": 300000, "above": [[199999, 600000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4.6", "name": "Grok 4.6", "names": ["grok-4.6", "grok-4.6-build", "grok-4.6-latest", "x-ai/grok-4.6"], "periods": [
+      {"input": {"base": 2000000, "above": [[199999, 4000000]]}, "output": {"base": 6000000, "above": [[199999, 12000000]]}, "cache_read": {"base": 500000, "above": [[199999, 1000000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4.7", "name": "Grok 4.7", "names": ["grok-4.7", "grok-4.7-build", "grok-4.7-latest", "x-ai/grok-4.7"], "periods": [
+      {"input": {"base": 2000000, "above": [[199999, 4000000]]}, "output": {"base": 6000000, "above": [[199999, 12000000]]}, "cache_read": {"base": 500000, "above": [[199999, 1000000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-build-0.1", "name": "Grok Build 0.1", "names": ["grok-build-0.1"], "periods": [
+      {"input": {"base": 1000000, "above": [[199999, 2000000]]}, "output": {"base": 2000000, "above": [[199999, 4000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}}
+    ]},
+    {"provider": "x-ai", "id": "grok-code-fast-1", "name": "Grok Code Fast 1", "names": ["grok-code", "grok-code-fast", "grok-code-fast-1", "grok-code-fast-1-0825"], "periods": [
+      {"input": 200000, "output": 1500000, "cache_read": 20000},
+      {"from": "2026-05-15", "input": {"base": 1250000, "above": [[199999, 2500000]]}, "output": {"base": 2500000, "above": [[199999, 5000000]]}, "cache_read": {"base": 200000, "above": [[199999, 400000]]}}
+    ]},
+    {"provider": "google", "id": "gemini-1.0-pro-vision-001", "name": "gemini 1.0 pro vision", "names": ["gemini-1.0-pro-vision-001"], "periods": [
+      {"input": 125000, "output": 375000}
+    ]},
+    {"provider": "google", "id": "gemini-1.5-flash", "name": "gemini 1.5 flash", "names": ["gemini-1.5-flash"], "periods": [
+      {"input": {"base": 75000, "above": [[128000, 150000]]}, "output": {"base": 300000, "above": [[128000, 600000]]}, "cache_read": {"base": 18750, "above": [[128000, 37500]]}}
+    ]},
+    {"provider": "google", "id": "gemini-1.5-pro", "name": "gemini 1.5 Pro", "names": ["gemini-1.5-pro"], "periods": [
+      {"input": {"base": 1250000, "above": [[128000, 2500000]]}, "output": {"base": 5000000, "above": [[128000, 10000000]]}}
+    ]},
+    {"provider": "google", "id": "gemini-2.0-flash", "name": "gemini 2.0 flash", "names": ["gemini-2.0-flash"], "periods": [
+      {"input": 100000, "output": 400000, "cache_read": 25000, "web_search_call": 35000000000}
+    ]},
+    {"provider": "google", "id": "gemini-2.0-flash-lite", "name": "gemini 2.0 flash lite", "names": ["gemini-2.0-flash-lite"], "periods": [
+      {"input": 75000, "output": 300000}
+    ]},
+    {"provider": "google", "id": "gemini-2.5-flash", "name": "Gemini 2.5 Flash", "names": ["gemini-2.5-flash", "gemini-2.5-flash-latest", "gemini-2.5-flash-preview-09-2025"], "periods": [
+      {"input": 300000, "output": 2500000, "cache_read": 30000, "web_search_call": 35000000000},
+      {"from": "2026-12-01", "input": 300000, "output": 2500000, "cache_read": 30000, "web_search_call": 35000000000}
+    ]},
+    {"provider": "google", "id": "gemini-2.5-flash-image", "name": "Gemini 2.5 Flash Image", "names": ["gemini-2.5-flash-image", "gemini-2.5-flash-image-preview"], "periods": [
+      {"input": 300000, "output": 2500000}
+    ]},
+    {"provider": "google", "id": "gemini-2.5-flash-lite", "name": "Gemini 2.5 Flash Lite", "names": ["gemini-2.5-flash-lite"], "periods": [
+      {"input": 100000, "output": 400000, "cache_read": 10000, "web_search_call": 35000000000}
+    ]},
+    {"provider": "google", "id": "gemini-2.5-flash-lite-preview-tts", "name": "Gemini 2.5 Flash-Lite Preview TTS", "names": ["gemini-2.5-flash-lite-preview-tts"], "periods": [
+      {"input": 500000, "output": 10000000}
+    ]},
+    {"provider": "google", "id": "gemini-2.5-flash-preview", "name": "Gemini 2.5 Flash Preview 05-20", "names": ["gemini-2.5-flash-preview", "gemini-2.5-flash-preview-05-20:thinking", "gemini-2.5-flash-preview:thinking"], "periods": [
+      {"input": 150000, "output": 600000, "web_search_call": 35000000000}
+    ]},
+    {"provider": "google", "id": "gemini-2.5-flash-tts", "name": "Gemini 2.5 Flash TTS", "names": ["gemini-2.5-flash-preview-tts", "gemini-2.5-flash-tts"], "periods": [
+      {"input": 500000, "output": 10000000}
+    ]},
+    {"provider": "google", "id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro", "names": ["gemini-2.5-pro"], "periods": [
+      {"input": {"base": 1250000, "above": [[200000, 2500000]]}, "output": {"base": 10000000, "above": [[200000, 15000000]]}, "cache_read": {"base": 125000, "above": [[200000, 250000]]}, "web_search_call": 35000000000},
+      {"from": "2026-12-01", "input": 750000, "output": 3750000, "cache_read": 75000, "web_search_call": 35000000000},
+      {"from": "2027-01-01", "input": 1500000, "output": 7500000, "cache_read": 150000, "web_search_call": 35000000000}
+    ]},
+    {"provider": "google", "id": "gemini-2.5-pro-tts", "name": "Gemini 2.5 Pro TTS", "names": ["gemini-2.5-pro-preview-tts", "gemini-2.5-pro-tts"], "periods": [
+      {"input": 1000000, "output": 20000000}
+    ]},
+    {"provider": "google", "id": "gemini-3-flash-preview", "name": "Gemini 3 Flash Preview", "names": ["gemini-3-flash", "gemini-3-flash-preview"], "periods": [
+      {"input": 500000, "output": 3000000, "cache_read": 50000},
+      {"from": "2026-01-05", "input": 500000, "output": 3000000, "cache_read": 50000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3-pro-image-preview", "name": "Gemini 3 Pro Image Preview", "names": ["gemini-3-pro-image", "gemini-3-pro-image-preview"], "periods": [
+      {"input": 2000000, "output": 12000000},
+      {"from": "2026-01-05", "input": 2000000, "output": 12000000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3-pro-preview", "name": "Gemini 3 Pro Preview", "names": ["gemini-3-pro", "gemini-3-pro-preview", "gemini-3-pro-text-preview"], "periods": [
+      {"input": {"base": 2000000, "above": [[200000, 4000000]]}, "output": {"base": 12000000, "above": [[200000, 18000000]]}, "cache_read": {"base": 200000, "above": [[200000, 400000]]}},
+      {"from": "2026-01-05", "input": {"base": 2000000, "above": [[200000, 4000000]]}, "output": {"base": 12000000, "above": [[200000, 18000000]]}, "cache_read": {"base": 200000, "above": [[200000, 400000]]}, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.1-flash-image-preview", "name": "Gemini 3.1 Flash Image Preview", "names": ["gemini-3.1-flash-image", "gemini-3.1-flash-image-preview"], "periods": [
+      {"input": 500000, "output": 3000000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.1-flash-lite", "name": "Gemini 3.1 Flash Lite", "names": ["gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview"], "periods": [
+      {"input": 250000, "output": 1500000, "cache_read": 25000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.1-flash-lite-image", "name": "Gemini 3.1 Flash Lite Image", "names": ["gemini-3.1-flash-lite-image"], "periods": [
+      {"input": 250000, "output": 1500000}
+    ]},
+    {"provider": "google", "id": "gemini-3.1-flash-live-preview", "name": "Gemini 3.1 Flash Live Preview", "names": ["gemini-3.1-flash-live-preview"], "periods": [
+      {"input": 750000, "output": 4500000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.1-flash-tts-preview", "name": "Gemini 3.1 Flash TTS Preview", "names": ["gemini-3.1-flash-tts-preview"], "periods": [
+      {"input": 1000000, "output": 20000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.1-pro-preview", "name": "Gemini 3.1 Pro Preview", "names": ["gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools", "gemini-pro-latest"], "periods": [
+      {"input": {"base": 2000000, "above": [[200000, 4000000]]}, "output": {"base": 12000000, "above": [[200000, 18000000]]}, "cache_read": {"base": 200000, "above": [[200000, 400000]]}, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.5-flash", "name": "Gemini 3.5 Flash", "names": ["gemini-3.5-flash", "gemini-3.5-flash-preview"], "periods": [
+      {"input": 1500000, "output": 9000000, "cache_read": 150000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash Lite", "names": ["gemini-3.5-flash-lite", "gemini-flash-lite-latest"], "periods": [
+      {"input": 300000, "output": 2500000, "cache_read": 30000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.5-live-translate-preview", "name": "Gemini 3.5 Live Translate Preview", "names": ["gemini-3.5-live-translate-preview"], "periods": [
+      {"input": 3500000, "output": 21000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.5-transcribe", "name": "Gemini 3.5 Transcribe", "names": ["gemini-3.5-transcribe"], "periods": [
+      {"input": 2000000, "output": 12000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.5-transcribe-live", "name": "Gemini 3.5 Transcribe Live", "names": ["gemini-3.5-transcribe-live"], "periods": [
+      {"input": 3500000, "output": 21000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.6-flash", "name": "Gemini 3.6 Flash", "names": ["gemini-3.6-flash"], "periods": [
+      {"input": 750000, "output": 3750000, "cache_read": 75000, "web_search_call": 14000000000},
+      {"from": "2027-01-01", "input": 1500000, "output": 7500000, "cache_read": 150000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.7-flash", "name": "Gemini 3.7 Flash", "names": ["gemini-3.7-flash"], "periods": [
+      {"input": 750000, "output": 3750000, "cache_read": 75000, "web_search_call": 14000000000},
+      {"from": "2027-01-01", "input": 1500000, "output": 7500000, "cache_read": 150000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "names": ["gemini-3.8-flash", "gemini-flash-latest"], "periods": [
+      {"input": 750000, "output": 3750000, "cache_read": 75000, "web_search_call": 14000000000},
+      {"from": "2027-01-01", "input": 1500000, "output": 7500000, "cache_read": 150000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.8-flash-lite-tts", "name": "Gemini 3.8 Flash-Lite TTS", "names": ["gemini-3.8-flash-lite-tts"], "periods": [
+      {"input": 500000, "output": 6000000},
+      {"from": "2027-01-01", "input": 1000000, "output": 12000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.8-flash-tts", "name": "Gemini 3.8 Flash TTS", "names": ["gemini-3.8-flash-tts"], "periods": [
+      {"input": 500000, "output": 9000000},
+      {"from": "2027-01-01", "input": 1000000, "output": 18000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.8-live", "name": "Gemini 3.8 Live", "names": ["gemini-3.8-live"], "periods": [
+      {"input": 750000, "output": 4500000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-4-argon", "name": "Gemini 4 Argon", "names": ["gemini-4-argon", "gemini-4-argon-preview"], "periods": [
+      {"input": 2000000, "output": 10000000, "cache_read": 100000, "web_search_call": 14000000000},
+      {"from": "2026-12-01", "input": 4000000, "output": 20000000, "cache_read": 200000, "web_search_call": 14000000000},
+      {"from": "2027-01-12", "input": 4000000, "output": 20000000, "cache_read": 200000, "cache_write": 5000000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-4-carbon", "name": "Gemini 4 Carbon", "names": ["gemini-4-carbon", "gemini-4-carbon-preview"], "periods": [
+      {"input": 2000000, "output": 10000000, "cache_read": 100000, "web_search_call": 14000000000},
+      {"from": "2026-12-01", "input": 4000000, "output": 20000000, "cache_read": 200000, "web_search_call": 14000000000},
+      {"from": "2027-01-12", "input": 4000000, "output": 20000000, "cache_read": 200000, "cache_write": 5000000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "names": ["gemini-4-hydrogen", "gemini-4-hydrogen-preview"], "periods": [
+      {"input": 1500000, "output": 7500000, "cache_read": 75000, "web_search_call": 14000000000},
+      {"from": "2027-01-12", "input": 1500000, "output": 7500000, "cache_read": 75000, "cache_write": 1875000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-4-live", "name": "Gemini 4 Live", "names": ["gemini-4-live"], "periods": [
+      {"input": 750000, "output": 4500000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-4-neon", "name": "Gemini 4 Neon", "names": ["gemini-4-neon", "gemini-4-neon-preview"], "periods": [
+      {"input": 3000000, "output": 15000000, "cache_read": 150000, "web_search_call": 14000000000},
+      {"from": "2027-01-12", "input": 3000000, "output": 15000000, "cache_read": 150000, "cache_write": 3750000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-decision-1", "name": "Gemini Decision 1", "names": ["gemini-decision-1"], "periods": [
+      {"input": 100000}
+    ]},
+    {"provider": "google", "id": "gemini-decision-2", "name": "Gemini Decision 2", "names": ["gemini-decision-2"], "periods": [
+      {"input": 100000}
+    ]},
+    {"provider": "google", "id": "gemini-embedding-001", "name": "gemini-embedding-001", "names": ["gemini-embedding-001"], "periods": [
+      {"input": 150000}
+    ]},
+    {"provider": "google", "id": "gemini-embedding-2", "name": "Gemini Embedding 2", "names": ["gemini-embedding-2", "gemini-embedding-2-preview"], "periods": [
+      {"input": 200000}
+    ]},
+    {"provider": "google", "id": "gemini-flash-1.5", "name": "Gemini 1.5 Flash", "names": ["gemini-flash-1.5"], "periods": [
+      {"input": {"base": 75000, "above": [[128000, 150000]]}, "output": {"base": 300000, "above": [[128000, 600000]]}, "cache_read": {"base": 18750, "above": [[128000, 37500]]}}
+    ]},
+    {"provider": "google", "id": "gemini-flash-1.5-8b", "name": "gemini 1.5 flash", "names": ["gemini-flash-1.5-8b"], "periods": [
+      {"input": {"base": 37500, "above": [[128000, 75000]]}, "output": {"base": 150000, "above": [[128000, 300000]]}, "cache_read": {"base": 10000, "above": [[128000, 20000]]}}
+    ]},
+    {"provider": "google", "id": "gemini-helium", "name": "Gemini Helium", "names": ["gemini-helium", "gemini-helium-preview"], "periods": [
+      {"input": 1500000, "output": 7500000, "cache_read": 75000, "web_search_call": 14000000000},
+      {"from": "2027-01-12", "input": 1500000, "output": 7500000, "cache_read": 75000, "cache_write": 1875000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-live-2.5-flash", "name": "Gemini Live 2.5 Flash", "names": ["gemini-2.5-flash-native-audio-latest", "gemini-2.5-flash-native-audio-preview", "gemini-live-2.5-flash"], "periods": [
+      {"input": 500000, "output": 2000000}
+    ]},
+    {"provider": "google", "id": "gemini-nano-banana-2.1", "name": "Gemini Nano Banana 2.1", "names": ["gemini-nano-banana-2.1"], "periods": [
+      {"input": 1500000, "output": 7500000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-omni-1.1-flash", "name": "Gemini Omni Flash", "names": ["gemini-omni-1.1-flash"], "periods": [
+      {"input": 1500000, "output": 9000000}
+    ]},
+    {"provider": "google", "id": "gemini-omni-1.2-flash", "name": "Gemini Omni 1.2 Flash", "names": ["gemini-omni-1.2-flash"], "periods": [
+      {"input": 1500000, "output": 9000000}
+    ]},
+    {"provider": "google", "id": "gemini-omni-flash-preview", "name": "Gemini Omni Flash Preview", "names": ["gemini-omni-flash-preview"], "periods": [
+      {"input": 1500000, "output": 9000000}
+    ]},
+    {"provider": "google", "id": "gemini-pro", "name": "gemini 1.0 pro", "names": ["gemini-1.0-pro", "gemini-pro"], "periods": [
+      {"input": 125000, "output": 375000}
+    ]},
+    {"provider": "google", "id": "gemini-pro-1.5", "name": "Gemini 1.5 Pro", "names": ["gemini-pro-1.5"], "periods": [
+      {"input": {"base": 1250000, "above": [[128000, 2500000]]}, "output": {"base": 5000000, "above": [[128000, 10000000]]}, "cache_read": {"base": 312500, "above": [[128000, 625000]]}}
+    ]},
+    {"provider": "google", "id": "gemini-robotics-er-2-preview", "name": "gemini-robotics-er-2-preview", "names": ["gemini-robotics-er-2-preview"], "periods": [
+      {"input": 1000000, "output": 5000000, "cache_read": 100000, "web_search_call": 14000000000},
+      {"from": "2027-01-01", "input": 2000000, "output": 10000000, "cache_read": 200000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemini-robotics-er-2-streaming-preview", "name": "gemini-robotics-er-2-streaming-preview", "names": ["gemini-robotics-er-2-streaming-preview"], "periods": [
+      {"input": 1000000, "output": 5000000, "web_search_call": 14000000000},
+      {"from": "2027-01-01", "input": 2000000, "output": 10000000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "google", "id": "gemma-2-27b-it", "name": "Gemma 2 27B", "names": ["gemma-2-27b-it"], "periods": [
+      {"input": 650000, "output": 650000}
+    ]},
+    {"provider": "google", "id": "gemma-4-26b-a4b-it-maas", "name": "Gemma 4 26B A4B (Vertex AI MaaS)", "names": ["gemma-4-26b-a4b-it-maas"], "periods": [
+      {"input": 150000, "output": 600000, "cache_read": 15000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k2-0711-preview", "name": "Kimi K2 0711 Preview", "names": ["kimi-k2-0711-preview"], "periods": [
+      {"input": 600000, "output": 2500000, "cache_read": 150000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k2-0905-preview", "name": "Kimi K2 0905 Preview", "names": ["kimi-k2", "kimi-k2-0905", "kimi-k2-0905-preview"], "periods": [
+      {"input": 600000, "output": 2500000, "cache_read": 150000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k2-thinking", "name": "Kimi K2 Thinking", "names": ["kimi-k2-thinking"], "periods": [
+      {"input": 600000, "output": 2500000, "cache_read": 150000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k2-thinking-turbo", "name": "Kimi K2 Thinking Turbo", "names": ["kimi-k2-thinking-turbo"], "periods": [
+      {"input": 1150000, "output": 8000000, "cache_read": 150000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k2-turbo-preview", "name": "Kimi K2 Turbo Preview", "names": ["kimi-k2-turbo", "kimi-k2-turbo-preview"], "periods": [
+      {"input": 1150000, "output": 8000000, "cache_read": 150000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k2.5", "name": "Kimi K2.5", "names": ["kimi-k2.5", "kimi-k2.5-free"], "periods": [
+      {"input": 600000, "output": 3000000, "cache_read": 100000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k2.6", "name": "Kimi K2.6", "names": ["kimi-k2.6"], "periods": [
+      {"input": 950000, "output": 4000000, "cache_read": 160000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k2.7-code", "name": "Kimi K2.7 Code", "names": ["kimi-k2.7-code"], "periods": [
+      {"input": 950000, "output": 4000000, "cache_read": 190000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k2.7-code-highspeed", "name": "Kimi K2.7 Code HighSpeed", "names": ["kimi-for-coding-highspeed", "kimi-k2.7-code-highspeed"], "periods": [
+      {"input": 1900000, "output": 8000000, "cache_read": 380000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k3", "name": "Kimi K3", "names": ["k3", "k3-256k", "kimi-k3"], "periods": [
+      {"input": 3000000, "output": 15000000, "cache_read": 300000, "cache_write": 3000000, "cache_write_1h": 6000000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k3.1-pro", "name": "kimi-k3.1-pro", "names": ["kimi-k3.1-pro"], "periods": [
+      {"input": 2000000, "output": 10000000, "cache_read": 200000, "cache_write": 2000000, "cache_write_1h": 4000000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k3.1-pro-highspeed", "name": "kimi-k3.1-pro-highspeed", "names": ["kimi-k3.1-pro-highspeed"], "periods": [
+      {"input": 4000000, "output": 20000000, "cache_read": 200000, "cache_write": 4000000, "cache_write_1h": 8000000}
+    ]},
+    {"provider": "moonshotai", "id": "moonshot-v1-128k", "name": "Moonshot V1 128K", "names": ["moonshot-v1-128k", "moonshot-v1-128k-vision-preview"], "periods": [
+      {"input": 2000000, "output": 5000000}
+    ]},
+    {"provider": "moonshotai", "id": "moonshot-v1-32k", "name": "Moonshot V1 32K", "names": ["moonshot-v1-32k", "moonshot-v1-32k-vision-preview"], "periods": [
+      {"input": 1000000, "output": 3000000}
+    ]},
+    {"provider": "moonshotai", "id": "moonshot-v1-8k", "name": "Moonshot V1 8K", "names": ["moonshot-v1-8k", "moonshot-v1-8k-vision-preview"], "periods": [
+      {"input": 200000, "output": 2000000}
+    ]},
+    {"provider": "deepseek", "id": "deepseek-chat", "name": "DeepSeek Chat", "names": ["deepseek-chat", "deepseek-chat-v3-0324"], "periods": [
+      {"input": 135000, "output": 550000, "cache_read": 35000},
+      {"daily_s": [1800, 59400], "input": 270000, "output": 1100000, "cache_read": 70000}
+    ]},
+    {"provider": "deepseek", "id": "deepseek-flash", "name": "DeepSeek V4.1 Flash", "names": ["deepseek-flash", "deepseek-v4.1-flash"], "periods": [
+      {"input": 150000, "output": 600000, "cache_read": 3000},
+      {"daily_s": [3600, 14400], "input": 300000, "output": 1200000, "cache_read": 6000},
+      {"daily_s": [21600, 36000], "input": 300000, "output": 1200000, "cache_read": 6000}
+    ]},
+    {"provider": "deepseek", "id": "deepseek-reasoner", "name": "Deepseek R1", "names": ["deepseek-r1", "deepseek-r1-0528", "deepseek-reasoner"], "periods": [
+      {"input": 135000, "output": 550000, "cache_read": 35000},
+      {"daily_s": [1800, 59400], "input": 550000, "output": 2190000, "cache_read": 140000}
+    ]},
+    {"provider": "deepseek", "id": "deepseek-v3.1-terminus", "name": "DeepSeek V3.1 Terminus", "names": ["deepseek-v3.1-terminus"], "periods": [
+      {"input": 270000, "output": 950000, "cache_read": 130000}
+    ]},
+    {"provider": "deepseek", "id": "deepseek-v3.2", "name": "DeepSeek V3.2", "names": ["deepseek-v3.2"], "periods": [
+      {"input": 228800, "output": 343200}
+    ]},
+    {"provider": "deepseek", "id": "deepseek-v3.2-exp", "name": "DeepSeek V3.2 Exp", "names": ["deepseek-v3.2-exp"], "periods": [
+      {"input": 270000, "output": 410000}
+    ]},
+    {"provider": "deepseek", "id": "deepseek-v4-flash", "name": "DeepSeek V4 Flash", "names": ["deepseek-v4-flash", "deepseek-v4-flash-free"], "periods": [
+      {"input": 140000, "output": 280000, "cache_read": 2800},
+      {"from": "2026-08-17", "input": 220000, "output": 660000, "cache_read": 7000},
+      {"from": "2026-09-10", "input": 150000, "output": 600000, "cache_read": 3000},
+      {"daily_s": [3600, 14400], "input": 300000, "output": 1200000, "cache_read": 6000},
+      {"daily_s": [21600, 36000], "input": 300000, "output": 1200000, "cache_read": 6000}
+    ]},
+    {"provider": "deepseek", "id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro", "names": ["deepseek-v4-pro"], "periods": [
+      {"input": 435000, "output": 870000, "cache_read": 3625},
+      {"from": "2026-08-17", "input": 660000, "output": 1980000, "cache_read": 22000},
+      {"daily_s": [3600, 14400], "input": 1320000, "output": 3960000, "cache_read": 44000},
+      {"daily_s": [21600, 36000], "input": 1320000, "output": 3960000, "cache_read": 44000}
+    ]},
+    {"provider": "mistral", "id": "codestral", "name": "Codestral", "names": ["codestral", "codestral-2501", "codestral-latest"], "periods": [
+      {"input": 300000, "output": 900000, "cache_read": 30000}
+    ]},
+    {"provider": "mistral", "id": "codestral-2508", "name": "Codestral 2508", "names": ["codestral-2508"], "periods": [
+      {"input": 300000, "output": 900000, "cache_read": 30000}
+    ]},
+    {"provider": "mistral", "id": "codestral-embed-2505", "name": "Codestral Embed 2505", "names": ["codestral-embed", "codestral-embed-2505"], "periods": [
+      {"input": 150000, "cache_read": 15000}
+    ]},
+    {"provider": "mistral", "id": "deepseek-v4-1-flash-1017", "name": "DeepSeek V4.1 Flash 1017", "names": ["deepseek-v4-1-flash-1017"], "periods": [
+      {"input": 300000, "output": 1200000, "cache_read": 7000}
+    ]},
+    {"provider": "mistral", "id": "devstral-2512", "name": "Devstral 2 2512", "names": ["devstral-2512"], "periods": [
+      {"input": 400000, "output": 2000000, "cache_read": 40000}
+    ]},
+    {"provider": "mistral", "id": "devstral-small", "name": "Devstral Small", "names": ["devstral-small", "devstral-small-2505", "devstral-small-2507", "devstral-small-latest", "labs-devstral-small-2512"], "periods": [
+      {"input": 100000, "output": 300000, "cache_read": 10000}
+    ]},
+    {"provider": "mistral", "id": "magistral-medium", "name": "Magistral Medium", "names": ["magistral-medium"], "periods": [
+      {"input": 2000000, "output": 5000000, "cache_read": 200000}
+    ]},
+    {"provider": "mistral", "id": "magistral-small", "name": "Magistral Small", "names": ["magistral-small"], "periods": [
+      {"input": 500000, "output": 1500000, "cache_read": 50000}
+    ]},
+    {"provider": "mistral", "id": "ministral-14b-2512", "name": "Ministral 3 14B 2512", "names": ["ministral-14b-2512"], "periods": [
+      {"input": 200000, "output": 200000, "cache_read": 20000}
+    ]},
+    {"provider": "mistral", "id": "ministral-3b", "name": "Ministral 3B", "names": ["ministral-3b"], "periods": [
+      {"input": 40000, "output": 40000}
+    ]},
+    {"provider": "mistral", "id": "ministral-3b-2512", "name": "Ministral 3 3B 2512", "names": ["ministral-3b-2512"], "periods": [
+      {"input": 100000, "output": 100000, "cache_read": 10000}
+    ]},
+    {"provider": "mistral", "id": "ministral-8b", "name": "Ministral 8B 24.10", "names": ["ministral-8b", "ministral-8b-2410"], "periods": [
+      {"input": 100000, "output": 100000}
+    ]},
+    {"provider": "mistral", "id": "ministral-8b-2512", "name": "Ministral 3 8B 2512", "names": ["ministral-8b-2512"], "periods": [
+      {"input": 150000, "output": 150000, "cache_read": 15000}
+    ]},
+    {"provider": "mistral", "id": "ministral-8b-latest", "name": "Ministral 8B Latest", "names": ["ministral-8b-latest"], "periods": [
+      {"input": 100000, "output": 100000},
+      {"from": "2025-12-02", "input": 150000, "output": 150000, "cache_read": 15000}
+    ]},
+    {"provider": "mistral", "id": "mistral-5-flash", "name": "Mistral 5 Flash", "names": ["mistral-5-0-flash", "mistral-5-flash"], "periods": [
+      {"input": 210000, "output": 600000, "cache_read": 25000}
+    ]},
+    {"provider": "mistral", "id": "mistral-5-nano", "name": "Mistral 5 Nano", "names": ["mistral-5-0-nano", "mistral-5-nano"], "periods": [
+      {"input": 105000, "output": 300000, "cache_read": 12500}
+    ]},
+    {"provider": "mistral", "id": "mistral-7b", "name": "Mistral 7B", "names": ["mistral-7b", "open-mistral-7b"], "periods": [
+      {"input": 250000, "output": 250000}
+    ]},
+    {"provider": "mistral", "id": "mistral-embed", "name": "Mistral Embed", "names": ["mistral-embed", "mistral-embed-2312"], "periods": [
+      {"input": 100000, "output": 100000}
+    ]},
+    {"provider": "mistral", "id": "mistral-large", "name": "Mistral Large", "names": ["mistral-large", "mistral-large-2407", "mistral-large-2411"], "periods": [
+      {"input": 2000000, "output": 6000000, "cache_read": 200000}
+    ]},
+    {"provider": "mistral", "id": "mistral-large-2512", "name": "Mistral Large 3 2512", "names": ["mistral-large-2512", "mistral-large-latest"], "periods": [
+      {"input": 500000, "output": 1500000, "cache_read": 50000}
+    ]},
+    {"provider": "mistral", "id": "mistral-large-4", "name": "Mistral Large 4", "names": ["mistral-large-4", "mistral-large-4-0"], "periods": [
+      {"input": 680000, "output": 2090000, "cache_read": 70000},
+      {"from": "2026-10-20", "input": 1360000, "output": 4180000, "cache_read": 140000},
+      {"from": "2026-10-29", "input": 700000, "output": 2100000, "cache_read": 70000}
+    ]},
+    {"provider": "mistral", "id": "mistral-medium-2312", "name": "Mistral Medium 1", "names": ["mistral-medium-2312"], "periods": [
+      {"input": 2700000, "output": 8100000}
+    ]},
+    {"provider": "mistral", "id": "mistral-medium-3-1", "name": "Mistral Medium 3 and 3.1", "names": ["mistral-medium", "mistral-medium-2505", "mistral-medium-2508", "mistral-medium-3-1"], "periods": [
+      {"input": 400000, "output": 2000000, "cache_read": 40000}
+    ]},
+    {"provider": "mistral", "id": "mistral-medium-3-5", "name": "Mistral Medium 3.5", "names": ["mistral-medium-2604", "mistral-medium-3", "mistral-medium-3-5", "mistral-medium-3.5"], "periods": [
+      {"input": 1500000, "output": 7500000, "cache_read": 150000}
+    ]},
+    {"provider": "mistral", "id": "mistral-medium-latest", "name": "Mistral Medium Latest", "names": ["mistral-medium-latest"], "periods": [
+      {"input": 400000, "output": 2000000, "cache_read": 40000},
+      {"from": "2026-06-16", "input": 1500000, "output": 7500000, "cache_read": 150000}
+    ]},
+    {"provider": "mistral", "id": "mistral-nemo", "name": "Mistral NeMo", "names": ["mistral-nemo", "open-mistral-nemo"], "periods": [
+      {"input": 150000, "output": 150000}
+    ]},
+    {"provider": "mistral", "id": "mistral-saba", "name": "Mistral Saba", "names": ["mistral-saba", "mistral-saba-latest"], "periods": [
+      {"input": 200000, "output": 600000}
+    ]},
+    {"provider": "mistral", "id": "mistral-small-24b-instruct-2501", "name": "Mistral Small 3", "names": ["mistral-small-24b-instruct-2501"], "periods": [
+      {"input": 50000, "output": 80000}
+    ]},
+    {"provider": "mistral", "id": "mistral-small-2603", "name": "Mistral Small 4", "names": ["mistral-small-2603", "mistral-small-latest"], "periods": [
+      {"input": 150000, "output": 600000, "cache_read": 15000}
+    ]},
+    {"provider": "mistral", "id": "mistral-small-3.1-24b-instruct", "name": "Mistral Small 3.1 24B", "names": ["mistral-small-3.1-24b-instruct"], "periods": [
+      {"input": 351000, "output": 555000}
+    ]},
+    {"provider": "mistral", "id": "mistral-small-3.2-24b-instruct", "name": "Mistral Small 3.2 24B", "names": ["mistral-small-2506", "mistral-small-3.2-24b-instruct"], "periods": [
+      {"input": 100000, "output": 300000}
+    ]},
+    {"provider": "mistral", "id": "mistral-tiny", "name": "Mistral Tiny", "names": ["mistral-tiny"], "periods": [
+      {"input": 250000, "output": 250000}
+    ]},
+    {"provider": "mistral", "id": "mixtral-8x22b-instruct", "name": "Mixtral 8x22B Instruct", "names": ["mixtral-8x22b-instruct", "open-mixtral-8x22b"], "periods": [
+      {"input": 2000000, "output": 6000000}
+    ]},
+    {"provider": "mistral", "id": "mixtral-8x7b", "name": "Mixtral 8x7B", "names": ["mixtral-8x7b", "open-mixtral-8x7b"], "periods": [
+      {"input": 700000, "output": 700000}
+    ]},
+    {"provider": "mistral", "id": "pixtral-12b", "name": "Pixtral 12B", "names": ["pixtral-12b", "pixtral-12b-latest"], "periods": [
+      {"input": 150000, "output": 150000}
+    ]},
+    {"provider": "mistral", "id": "pixtral-large", "name": "Pixtral Large 2411", "names": ["pixtral-large", "pixtral-large-2411", "pixtral-large-latest"], "periods": [
+      {"input": 2000000, "output": 6000000}
+    ]},
+    {"provider": "mistral", "id": "voxtral-small-24b-2507", "name": "Voxtral Small 24B 2507", "names": ["voxtral-small-24b-2507", "voxtral-small-2507", "voxtral-small-latest"], "periods": [
+      {"input": 100000, "output": 300000, "cache_read": 10000},
+      {"from": "2026-08-11", "input": 100000, "output": 400000, "cache_read": 10000}
+    ]},
+    {"provider": "mistral", "id": "zai-glm-5-3", "name": "Z.ai GLM 5.3", "names": ["zai-glm-5-3"], "periods": [
+      {"input": 1400000, "output": 4400000, "cache_read": 140000}
+    ]},
+    {"provider": "mistral", "id": "zai-glm-5-3-flash", "name": "Z.ai GLM 5.3 Flash", "names": ["zai-glm-5-3-flash"], "periods": [
+      {"input": 150000, "output": 500000, "cache_read": 30000}
+    ]},
+    {"provider": "mistral", "id": "zai-glm-5-4", "name": "Z.ai GLM 5.4", "names": ["zai-glm-5-4"], "periods": [
+      {"input": 1400000, "output": 4400000, "cache_read": 140000}
+    ]},
+    {"provider": "zai", "id": "GLM-4-32B-0414-128K", "name": "GLM-4-32B-0414-128K", "names": ["glm-4-32b-0414-128k"], "periods": [
+      {"input": 100000, "output": 100000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.5", "name": "GLM-4.5", "names": ["glm-4.5"], "periods": [
+      {"input": 600000, "output": 2200000, "cache_read": 110000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.5-Air", "name": "GLM-4.5-Air", "names": ["glm-4.5-air"], "periods": [
+      {"input": 200000, "output": 1100000, "cache_read": 30000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.5-AirX", "name": "GLM-4.5-AirX", "names": ["glm-4.5-airx"], "periods": [
+      {"input": 1100000, "output": 4500000, "cache_read": 220000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.5-X", "name": "GLM-4.5-X", "names": ["glm-4.5-x"], "periods": [
+      {"input": 2200000, "output": 8900000, "cache_read": 450000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.5V", "name": "GLM-4.5V", "names": ["glm-4.5v"], "periods": [
+      {"input": 600000, "output": 1800000, "cache_read": 110000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.6", "name": "GLM-4.6", "names": ["glm-4.6"], "periods": [
+      {"input": 600000, "output": 2200000, "cache_read": 110000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.6V", "name": "GLM-4.6V", "names": ["glm-4.6v"], "periods": [
+      {"input": 300000, "output": 900000, "cache_read": 50000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.6V-FlashX", "name": "GLM-4.6V-FlashX", "names": ["glm-4.6v-flashx"], "periods": [
+      {"input": 40000, "output": 400000, "cache_read": 4000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.7", "name": "GLM-4.7", "names": ["glm-4.7", "glm-4.7-free", "glm-4.7-maas"], "periods": [
+      {"input": 600000, "output": 2200000, "cache_read": 110000}
+    ]},
+    {"provider": "zai", "id": "GLM-4.7-FlashX", "name": "GLM-4.7-FlashX", "names": ["glm-4.7-flashx"], "periods": [
+      {"input": 70000, "output": 400000, "cache_read": 10000}
+    ]},
+    {"provider": "zai", "id": "GLM-5", "name": "GLM-5", "names": ["glm-5", "glm-5-free"], "periods": [
+      {"input": 1000000, "output": 3200000, "cache_read": 200000}
+    ]},
+    {"provider": "zai", "id": "GLM-5.1", "name": "GLM-5.1", "names": ["glm-5.1"], "periods": [
+      {"input": 1400000, "output": 4400000, "cache_read": 260000}
+    ]},
+    {"provider": "zai", "id": "GLM-5.2", "name": "GLM-5.2", "names": ["glm-5.2", "zai-glm-5-2"], "periods": [
+      {"input": 1400000, "output": 4400000, "cache_read": 260000}
+    ]},
+    {"provider": "zai", "id": "GLM-5.3", "name": "GLM-5.3", "names": ["glm-5.3"], "periods": [
+      {"input": 1400000, "output": 4400000, "cache_read": 260000}
+    ]},
+    {"provider": "zai", "id": "GLM-5.3-Flash", "name": "GLM-5.3-Flash", "names": ["glm-5.3-flash"], "periods": [
+      {"input": 75000, "output": 250000, "cache_read": 15000},
+      {"from": "2026-09-10", "input": 150000, "output": 500000, "cache_read": 30000}
+    ]},
+    {"provider": "zai", "id": "GLM-5.3-FlashX", "name": "GLM-5.3-FlashX", "names": ["glm-5.3-flashx", "glm-5.3-flashx-legal"], "periods": [
+      {"input": 370000, "output": 1250000, "cache_read": 75000}
+    ]},
+    {"provider": "zai", "id": "GLM-5.4", "name": "GLM-5.4", "names": ["glm-5.4"], "periods": [
+      {"input": 1400000, "output": 4400000, "cache_read": 260000}
+    ]},
+    {"provider": "zai", "id": "GLM-OCR", "name": "GLM-OCR", "names": ["glm-ocr"], "periods": [
+      {"input": 30000, "output": 30000}
+    ]},
+    {"provider": "minimax", "id": "M2-her", "name": "MiniMax M2-her", "names": ["m2-her"], "periods": [
+      {"input": 300000, "output": 1200000}
+    ]},
+    {"provider": "minimax", "id": "MiniMax-M2", "name": "MiniMax M2", "names": ["minimax-m2", "minimax-m2.1", "minimax-m2.1-free", "minimax-m2.5", "minimax-m2.5-free"], "periods": [
+      {"input": 300000, "output": 1200000, "cache_read": 30000, "cache_write": 375000}
+    ]},
+    {"provider": "minimax", "id": "MiniMax-M2.1-highspeed", "name": "MiniMax M2.1 Highspeed", "names": ["minimax-m2.1-highspeed"], "periods": [
+      {"input": 600000, "output": 2400000, "cache_read": 30000, "cache_write": 375000}
+    ]},
+    {"provider": "minimax", "id": "MiniMax-M2.5-highspeed", "name": "MiniMax M2.5 Highspeed", "names": ["minimax-m2.5-highspeed"], "periods": [
+      {"input": 600000, "output": 2400000, "cache_read": 30000, "cache_write": 375000}
+    ]},
+    {"provider": "minimax", "id": "MiniMax-M2.7", "name": "MiniMax M2.7", "names": ["minimax-m2.7"], "periods": [
+      {"input": 300000, "output": 1200000, "cache_read": 60000, "cache_write": 375000}
+    ]},
+    {"provider": "minimax", "id": "MiniMax-M2.7-highspeed", "name": "MiniMax M2.7 Highspeed", "names": ["minimax-m2.7-highspeed"], "periods": [
+      {"input": 600000, "output": 2400000, "cache_read": 60000, "cache_write": 375000}
+    ]},
+    {"provider": "minimax", "id": "MiniMax-M3.1-Flash", "name": "MiniMax-M3.1-Flash", "names": ["minimax-m3.1-flash"], "periods": [
+      {"input": 150000, "output": 600000, "cache_read": 15000}
+    ]},
+    {"provider": "minimax", "id": "MiniMax-M4", "name": "MiniMax-M4", "names": ["minimax-m4"], "periods": [
+      {"input": 800000, "output": 3100000, "cache_read": 50000}
+    ]},
+    {"provider": "minimax", "id": "minimax-01", "name": "MiniMax-01", "names": ["minimax-01"], "periods": [
+      {"input": 200000, "output": 1100000}
+    ]},
+    {"provider": "minimax", "id": "minimax-m1", "name": "MiniMax M1", "names": ["minimax-m1"], "periods": [
+      {"input": 400000, "output": 2200000}
+    ]},
+    {"provider": "minimax", "id": "minimax-m3", "name": "MiniMax M3", "names": ["minimax-m3", "minimax-m3-free"], "periods": [
+      {"input": {"base": 300000, "above": [[512000, 600000]]}, "output": {"base": 1200000, "above": [[512000, 2400000]]}, "cache_read": {"base": 60000, "above": [[512000, 120000]]}}
+    ]},
+    {"provider": "x-ai", "id": "grok-4.7-fast", "name": "Grok 4.7 Fast", "names": ["grok-4.7-build-fast", "grok-4.7-fast"], "periods": [
+      {"input": {"base": 4000000, "above": [[199999, 6000000]]}, "output": {"base": 12000000, "above": [[199999, 18000000]]}, "cache_read": {"base": 1000000, "above": [[199999, 1500000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "openai", "id": "codex-auto-review", "name": "Codex Auto-review", "names": ["codex-auto-review"], "periods": [
+      {"input": {"base": 2500000, "above": [[272000, 5000000]]}, "output": {"base": 15000000, "above": [[272000, 22500000]]}, "cache_read": {"base": 250000, "above": [[272000, 500000]]}, "web_search_call": 10000000000},
+      {"from": "2026-07-30", "input": {"base": 200000, "above": [[272000, 400000]]}, "output": {"base": 1200000, "above": [[272000, 1800000]]}, "cache_read": {"base": 20000, "above": [[272000, 40000]]}, "cache_write": {"base": 250000, "above": [[272000, 500000]]}, "cache_write_1h": {"base": 500000, "above": [[272000, 1000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-for-coding", "name": "Kimi For Coding (Kimi Code plan alias)", "names": ["kimi-for-coding"], "periods": [
+      {},
+      {"from": "2026-06-12", "input": 950000, "output": 4000000, "cache_read": 190000},
+      {"from": "2026-09-11"}
+    ]},
+    {"provider": "alibaba", "id": "qwen3-coder-plus", "name": "Qwen3 Coder Plus", "names": ["qwen3-coder-plus"], "periods": [
+      {"input": {"base": 1000000, "above": [[32000, 1800000], [128000, 3000000], [256000, 6000000]]}, "output": {"base": 5000000, "above": [[32000, 9000000], [128000, 15000000], [256000, 60000000]]}, "cache_read": {"base": 200000, "above": [[32000, 360000], [128000, 600000], [256000, 1200000]]}, "cache_write": {"base": 1250000, "above": [[32000, 2250000], [128000, 3750000], [256000, 7500000]]}}
+    ]},
+    {"provider": "alibaba", "id": "qwen3-coder-flash", "name": "Qwen3 Coder Flash", "names": ["qwen3-coder-flash"], "periods": [
+      {"input": {"base": 300000, "above": [[32000, 500000], [128000, 800000], [256000, 1600000]]}, "output": {"base": 1500000, "above": [[32000, 2500000], [128000, 4000000], [256000, 9600000]]}, "cache_read": {"base": 60000, "above": [[32000, 100000], [128000, 160000], [256000, 320000]]}, "cache_write": {"base": 375000, "above": [[32000, 625000], [128000, 1000000], [256000, 2000000]]}}
+    ]},
+    {"provider": "alibaba", "id": "qwen3.5-plus", "name": "Qwen3.5 Plus", "names": ["qwen3.5-plus"], "periods": [
+      {"input": {"base": 400000, "above": [[256000, 500000]]}, "output": {"base": 2400000, "above": [[256000, 3000000]]}, "cache_read": {"base": 80000, "above": [[256000, 100000]]}, "cache_write": {"base": 500000, "above": [[256000, 625000]]}}
+    ]},
+    {"provider": "alibaba", "id": "qwen3.6-plus", "name": "Qwen3.6 Plus", "names": ["qwen3.6-plus", "qwen3.6-plus-free"], "periods": [
+      {"input": {"base": 500000, "above": [[256000, 2000000]]}, "output": {"base": 3000000, "above": [[256000, 6000000]]}, "cache_read": {"base": 100000, "above": [[256000, 400000]]}, "cache_write": {"base": 625000, "above": [[256000, 2500000]]}}
+    ]},
+    {"provider": "alibaba", "id": "qwen3.7-plus", "name": "Qwen3.7 Plus", "names": ["qwen3.7-plus"], "periods": [
+      {"input": {"base": 400000, "above": [[256000, 1200000]]}, "output": {"base": 1600000, "above": [[256000, 4800000]]}, "cache_read": {"base": 80000, "above": [[256000, 240000]]}, "cache_write": {"base": 500000, "above": [[256000, 1500000]]}}
+    ]},
+    {"provider": "alibaba", "id": "qwen3.6-flash", "name": "Qwen3.6 Flash", "names": ["qwen3.6-flash"], "periods": [
+      {"input": {"base": 250000, "above": [[256000, 1000000]]}, "output": {"base": 1500000, "above": [[256000, 4000000]]}, "cache_read": {"base": 50000, "above": [[256000, 200000]]}, "cache_write": {"base": 312500, "above": [[256000, 1250000]]}}
+    ]},
+    {"provider": "alibaba", "id": "qwen3.7-flash", "name": "Qwen3.7 Flash", "names": ["qwen3.7-flash"], "periods": [
+      {"input": {"base": 30000, "above": [[32000, 100000], [256000, 200000]]}, "output": {"base": 130000, "above": [[32000, 400000], [256000, 800000]]}, "cache_read": {"base": 6000, "above": [[32000, 20000], [256000, 40000]]}, "cache_write": {"base": 37500, "above": [[32000, 125000], [256000, 250000]]}}
+    ]},
+    {"provider": "alibaba", "id": "qwen3.8-flash", "name": "Qwen3.8 Flash", "names": ["qwen3.8-flash"], "periods": [
+      {"input": 150000, "output": 470000}
+    ]},
+    {"provider": "alibaba", "id": "qwen3.7-max", "name": "Qwen3.7 Max", "names": ["qwen3.7-max"], "periods": [
+      {"input": 2500000, "output": 7500000, "cache_read": 500000, "cache_write": 3125000}
+    ]},
+    {"provider": "alibaba", "id": "qwen3.8-max", "name": "Qwen3.8 Max", "names": ["qwen3.8-max"], "periods": [
+      {"input": 2000000, "output": 6000000}
+    ]}
+  ],
+  "tiers": [
+    {"provider": "anthropic", "tier": "batch", "numerator": 1, "denominator": 2, "source": "Anthropic Message Batches are billed at 50% of standard prices (https://platform.claude.com/docs/en/build-with-claude/batch-processing#pricing)."},
+    {"provider": "anthropic", "model": "claude-opus-5-5", "tier": "fast", "numerator": 2, "denominator": 1, "source": "Fast mode on Claude Opus 5.5 is $8 input / $40 output per MTok against $4 / $20 standard, \"across the full context window\"; prompt-caching and data-residency multipliers stack on top (https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing, 2026-09-24). Available from the model's 2026-09-22 release (https://platform.claude.com/docs/en/release-notes/overview).", "from": "2026-09-22"},
+    {"provider": "anthropic", "model": "claude-opus-5", "tier": "fast", "numerator": 2, "denominator": 1, "source": "Fast mode on Claude Opus 5 is $10 input / $50 output per MTok against $5 / $25 standard (https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing, 2026-09-24)."},
+    {"provider": "anthropic", "model": "claude-opus-4-8", "tier": "fast", "numerator": 2, "denominator": 1, "source": "Fast mode on Claude Opus 4.8 is $10 input / $50 output per MTok against $5 / $25 standard (https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing, 2026-09-24); available since 2026-05-28 (https://platform.claude.com/docs/en/release-notes/overview).", "from": "2026-05-28"},
+    {"provider": "anthropic", "model": "claude-opus-4-6", "tier": "fast", "numerator": 1, "denominator": 1, "source": "Since 2026-05-29 requests with `speed: \"fast\"` on Claude Opus 4.6 \"run at standard speed and are billed at standard rates\" (https://platform.claude.com/docs/en/release-notes/overview; https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing). The research-preview premium before that date is not on a first-party page, so earlier fast records stay unpriced.", "from": "2026-05-29"},
+    {"provider": "openai", "tier": "batch", "numerator": 1, "denominator": 2, "source": "OpenAI Batch API requests are billed at 50% of standard prices (https://developers.openai.com/api/docs/pricing)."},
+    {"provider": "openai", "tier": "flex", "numerator": 1, "denominator": 2, "source": "OpenAI Flex processing is billed at Batch API rates (https://developers.openai.com/api/docs/guides/flex-processing)."},
+    {"provider": "openai", "model": "gpt-6-astra", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-6-astra: $20 input / $2 cached / $100 output, long context $40 / $150, against $10 / $1 / $50 and $20 / $75 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-6-astra", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-6-astra: $20 input / $2 cached / $100 output, long context $40 / $150, against $10 / $1 / $50 and $20 / $75 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-6-sol", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-6-sol: $4 input / $0.40 cached / $20 output, long context $8 / $30, against $2 / $0.20 / $10 and $4 / $15 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-6-sol", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-6-sol: $4 input / $0.40 cached / $20 output, long context $8 / $30, against $2 / $0.20 / $10 and $4 / $15 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-6-luna", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-6-luna: $0.20 input / $0.02 cached / $1.00 output, long context $0.40 / $1.50, against $0.10 / $0.01 / $0.50 and $0.20 / $0.75 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-6-luna", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-6-luna: $0.20 input / $0.02 cached / $1.00 output, long context $0.40 / $1.50, against $0.10 / $0.01 / $0.50 and $0.20 / $0.75 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.6-sol", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.6-sol: $8 input / $0.80 cached / $40 output, long context $16 / $60, against $4 / $0.40 / $20 and $8 / $30 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.6-sol", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.6-sol: $8 input / $0.80 cached / $40 output, long context $16 / $60, against $4 / $0.40 / $20 and $8 / $30 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.6-terra", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.6-terra: $4 input / $0.40 cached / $24 output, long context $8 / $36, twice the standard rates (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.6-terra", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.6-terra: $4 input / $0.40 cached / $24 output, long context $8 / $36, twice the standard rates (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.6-luna", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.6-luna: $0.40 input / $0.04 cached / $2.40 output, long context $0.80 / $3.60, twice the standard rates (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.6-luna", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.6-luna: $0.40 input / $0.04 cached / $2.40 output, long context $0.80 / $3.60, twice the standard rates (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.5", "tier": "priority", "numerator": 5, "denominator": 2, "source": "OpenAI Fast mode gpt-5.5: $12.50 input / $1.25 cached / $75 output against $5 / $0.50 / $30 standard; no long-context Fast rate is listed (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.5", "tier": "fast", "numerator": 5, "denominator": 2, "source": "OpenAI Fast mode gpt-5.5: $12.50 input / $1.25 cached / $75 output against $5 / $0.50 / $30 standard; no long-context Fast rate is listed (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.4", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.4: $5 input / $0.50 cached / $30 output against $2.50 / $0.25 / $15 standard; no long-context Fast rate is listed (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.4", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.4: $5 input / $0.50 cached / $30 output against $2.50 / $0.25 / $15 standard; no long-context Fast rate is listed (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.4-mini", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.4-mini: $1.50 input / $0.15 cached / $9 output against $0.75 / $0.075 / $4.50 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.4-mini", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.4-mini: $1.50 input / $0.15 cached / $9 output against $0.75 / $0.075 / $4.50 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.2", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.2: $3.50 input / $0.35 cached / $28 output against $1.75 / $0.175 / $14 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.2", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.2: $3.50 input / $0.35 cached / $28 output against $1.75 / $0.175 / $14 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.3-codex", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.3-codex (specialized models): $3.50 input / $0.35 cached / $28 output against $1.75 / $0.175 / $14 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "openai", "model": "gpt-5.3-codex", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI Fast mode gpt-5.3-codex (specialized models): $3.50 input / $0.35 cached / $28 output against $1.75 / $0.175 / $14 standard (https://developers.openai.com/api/docs/pricing?latest-pricing=fast, 2026-09-24)."},
+    {"provider": "google", "tier": "priority", "numerator": 9, "denominator": 5, "source": "Gemini API Priority tier \"costs 1.8x Standard rates\" across the Gemini model family (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24)."},
+    {"provider": "google", "tier": "batch", "numerator": 1, "denominator": 2, "source": "Gemini API Batch offers a \"50% cost reduction\" against Standard and Flex inference \"matches Batch pricing\" (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24)."},
+    {"provider": "google", "tier": "flex", "numerator": 1, "denominator": 2, "source": "Gemini API Batch offers a \"50% cost reduction\" against Standard and Flex inference \"matches Batch pricing\" (https://ai.google.dev/gemini-api/docs/pricing, 2026-09-24)."},
+    {"provider": "openai", "model": "codex-auto-review", "tier": "priority", "numerator": 2, "denominator": 1, "source": "The reviewer runs in the conversation's own tier. OpenAI's Fast table lists gpt-5.6-luna at $0.40 / $0.04 cached / $2.40 and gpt-5.4 at $5 / $0.50 / $30, twice the standard rates (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "codex-auto-review", "tier": "fast", "numerator": 2, "denominator": 1, "source": "The reviewer runs in the conversation's own tier. OpenAI's Fast table lists gpt-5.6-luna at $0.40 / $0.04 cached / $2.40 and gpt-5.4 at $5 / $0.50 / $30, twice the standard rates (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "anthropic", "model": "claude-fable-5-2", "tier": "fast", "numerator": 2, "denominator": 1, "source": "Fast mode for Claude Fable 5.2 is $16 input and $80 output per MTok, twice its $8 / $40, across the full context window, with the caching multipliers on top (https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing, 2026-12-22); launched 2026-11-09 (https://platform.claude.com/docs/en/release-notes/overview).", "from": "2026-11-09"},
+    {"provider": "openai", "model": "gpt-6.3-astra", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.3-astra at $16 / $0.80 / $80 against $8 / $0.40 / $40 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "gpt-6.3-astra", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.3-astra at $16 / $0.80 / $80 against $8 / $0.40 / $40 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "gpt-6.2-astra", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.2-astra at $16 / $0.80 / $80 against $8 / $0.40 / $40 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "gpt-6.2-astra", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.2-astra at $16 / $0.80 / $80 against $8 / $0.40 / $40 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "gpt-6.2-sol", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.2-sol at $4 / $0.20 / $20 against $2 / $0.10 / $10 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "gpt-6.2-sol", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.2-sol at $4 / $0.20 / $20 against $2 / $0.10 / $10 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "gpt-6.1-sol", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.1-sol at $4 / $0.20 / $20 against $2 / $0.10 / $10 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "gpt-6.1-sol", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.1-sol at $4 / $0.20 / $20 against $2 / $0.10 / $10 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "gpt-6.1-terra", "tier": "priority", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.1-terra at $2 / $0.10 / $10 against $1 / $0.05 / $5 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "openai", "model": "gpt-6.1-terra", "tier": "fast", "numerator": 2, "denominator": 1, "source": "OpenAI's Fast table lists gpt-6.1-terra at $2 / $0.10 / $10 against $1 / $0.05 / $5 Standard, long rates doubled too (https://developers.openai.com/api/docs/pricing, 2026-12-22)."},
+    {"provider": "x-ai", "tier": "priority", "numerator": 2, "denominator": 1, "source": "xAI bills Priority processing at twice the standard token rates (https://docs.x.ai/developers/pricing, \"Last updated December 17, 2026\")."},
+    {"provider": "x-ai", "tier": "batch", "numerator": 4, "denominator": 5, "source": "xAI's Batch API is 20% off the standard token rates (https://docs.x.ai/developers/pricing, \"Last updated December 17, 2026\")."}
+  ],
+  "routes": [
+    {"route": "anthropic/us", "provider": "anthropic", "models": ["claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-opus-5-5", "claude-fable-5", "claude-fable-5-1"], "numerator": 11, "denominator": 10, "source": "\"For Claude 4.6 and later models, specifying US-only inference through the inference_geo parameter incurs a 1.1x multiplier on all token pricing categories, including input tokens, output tokens, cache writes, and cache reads\" (https://platform.claude.com/docs/en/about-claude/pricing#data-residency-pricing, 2026-09-24); data residency controls shipped 2026-02-05 (https://platform.claude.com/docs/en/release-notes/overview). Earlier models reject the parameter.", "from": "2026-02-05"},
+    {"route": "anthropic/us", "provider": "anthropic", "models": ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"], "numerator": 11, "denominator": 10, "source": "\"For Claude 4.6 and later models, specifying US-only inference through the inference_geo parameter incurs a 1.1x multiplier on all token pricing categories\" (https://platform.claude.com/docs/en/about-claude/pricing#data-residency-pricing, 2026-12-22)."}
+  ]
+}
