@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use support::stores::{
     BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, generated_ids,
-    post_with_late_body, projection_native_sessions, request, status_of, store_members, succeeded,
-    transcript,
+    meta_frames_until, post_with_late_body, projection_native_sessions, request, status_of,
+    store_members, succeeded, transcript,
 };
 
 const RELOAD: &str = "/api/enrollment/reload?wait_ms=2000";
@@ -454,6 +454,55 @@ fn a_store_added_while_running_starts_and_one_left_out_is_retired() {
     );
     assert!(home.store("gamma").join("store.db").is_file());
     drop(daemon);
+}
+
+/// What the sessions of a store used comes at once when it starts, with no
+/// session named: a meta reader hears that any of them may have moved, and
+/// what it asks then holds them all. Both a store that is built and one that
+/// was built before say so.
+#[test]
+fn a_store_that_starts_while_running_says_that_usage_moved() {
+    let home = Home::new();
+    let a = home.root("a", &["basic-chat"]);
+    let b = home.root("b", &["tool-use"]);
+    let alpha = json!({ "name": "alpha", "sources": [{ "kind": "claude-code", "root": a }] });
+    let gamma = json!({ "name": "gamma", "sources": [{ "kind": "claude-code", "root": b }] });
+    home.write_record(json!([alpha.clone()]));
+    let daemon = home.spawn(&[]);
+    daemon.wait_for("/api/stores", "alpha live", |stores| {
+        live(stores, &["alpha"])
+    });
+    let started = |what: &str| {
+        home.write_record(json!([alpha.clone(), gamma.clone()]));
+        let origin = daemon.origin.clone();
+        let reload = move || {
+            let (status, answer) = request(&origin, "POST", RELOAD_LONG, Some(&json!({})));
+            assert_eq!(status, 200, "{answer}");
+        };
+        meta_frames_until(&daemon.origin, reload, |seen| {
+            seen.iter().any(|frame| {
+                frame["mutation"]["type"] == "usage_moved"
+                    && frame["mutation"]["root_session_id"].is_null()
+            })
+        });
+        let spend = daemon.get("/api/spend?since_ms=0");
+        assert_eq!(spend["truncated"], false, "{what}: {spend}");
+        let sessions = spend["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2, "{what}: {spend}");
+        for session in sessions {
+            assert!(
+                session["total"]["tokens"]["output"].as_i64().unwrap() > 0,
+                "{what}: {spend}"
+            );
+        }
+    };
+    started("built");
+
+    home.write_record(json!([alpha.clone()]));
+    let (status, answer) = daemon.post(RELOAD, &json!({}));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(change(&answer, "gamma"), "retired", "{answer}");
+    started("joined again");
 }
 
 /// A record that does not stand is refused whole (400) and nothing changes;

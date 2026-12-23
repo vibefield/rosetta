@@ -466,6 +466,49 @@ pub fn post_with_late_body(origin: &str, path: &str, gap: Duration) -> std::io::
         .unwrap_or_else(|| panic!("POST {path}: no status")))
 }
 
+/// The frames a meta socket of `origin` reads until `done` holds of them, while
+/// `act` runs once the first snapshot is in.
+pub fn meta_frames_until(
+    origin: &str,
+    act: impl FnOnce() + Send + 'static,
+    done: impl Fn(&[serde_json::Value]) -> bool,
+) -> Vec<serde_json::Value> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let address = origin.strip_prefix("http://").unwrap();
+    let reading = async {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws/meta"))
+            .await
+            .unwrap();
+        let mut seen: Vec<serde_json::Value> = Vec::new();
+        let mut act = Some(act);
+        let mut acting = None;
+        let deadline = tokio::time::Instant::now() + CEILING;
+        while !done(&seen) {
+            let message = tokio::time::timeout_at(deadline, socket.next())
+                .await
+                .unwrap_or_else(|_| panic!("the frame never came; frames: {seen:?}"));
+            let Some(Ok(Message::Text(text))) = message else {
+                if matches!(message, Some(Ok(Message::Ping(_) | Message::Pong(_)))) {
+                    continue;
+                }
+                panic!("the socket ended; frames: {seen:?}");
+            };
+            seen.push(serde_json::from_str(text.as_str()).unwrap());
+            if seen.last().unwrap()["frame"] == "meta_snapshot"
+                && let Some(act) = act.take()
+            {
+                acting = Some(tokio::task::spawn_blocking(act));
+            }
+        }
+        if let Some(acting) = acting {
+            acting.await.unwrap();
+        }
+        seen
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(reading)
+}
+
 /// The session ids a projection holds, sorted.
 pub fn projection_sessions(db: &Path) -> Vec<String> {
     let conn =

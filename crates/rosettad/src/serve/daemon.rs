@@ -496,6 +496,7 @@ fn join(
         .map_err(|error| format!("opening store {:?}: {error}", store.name))?;
         hub.rewarm_store(&store.name, &conn)
             .map_err(|error| format!("reading store {:?}: {error}", store.name))?;
+        hub.usage_moved_all();
     }
     stop.lock()
         .unwrap_or_else(PoisonError::into_inner)

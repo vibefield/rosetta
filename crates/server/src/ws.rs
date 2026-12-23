@@ -8,6 +8,7 @@
 //! stream loops are generic over [`FrameSink`] so tests drive them without
 //! sockets — the axum upgrade handlers are thin glue.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::response::Response;
 use futures_util::stream::{SplitSink, SplitStream, StreamExt};
+use tokio::time::Instant;
 
 use rosetta_protocol::{PROTOCOL_VERSION, ServerFrame, Stamp};
 use rosetta_store::hot::{Mutation, Replay};
@@ -560,14 +562,32 @@ pub(crate) async fn run_meta_stream<S: FrameSink>(
         return;
     }
 
+    let mut usage = UsageMoves::default();
     loop {
-        let item = match next_or_ping(&sub, sink).await {
-            ItemOrEnd::Item(item) => item,
-            ItemOrEnd::End => return,
+        for mutation in usage.due(Instant::now()) {
+            let stamp = None;
+            let frame = ServerFrame::Mutation { stamp, mutation };
+            if sink.send(frame).await.is_err() {
+                return;
+            }
+        }
+        let item = match usage.next_due() {
+            None => match next_or_ping(&sub, sink).await {
+                ItemOrEnd::Item(item) => item,
+                ItemOrEnd::End => return,
+            },
+            Some(due) => match tokio::time::timeout_at(due, sub.recv()).await {
+                Ok(item) => item,
+                Err(_due) => continue,
+            },
         };
         match item {
             HubItem::Mutation { stamp, mutation } => {
                 let mut mutation = (*mutation).clone();
+                if let Mutation::UsageMoved { root_session_id } = mutation {
+                    usage.waiting.insert(root_session_id);
+                    continue;
+                }
                 if let Mutation::Runtime(row) = &mut mutation {
                     enrolled.decorate(row);
                 }
@@ -584,8 +604,49 @@ pub(crate) async fn run_meta_stream<S: FrameSink>(
                 if sink.send(meta_snapshot(&hub, &enrolled)).await.is_err() {
                     return;
                 }
+                // The snapshot carries no usage, and the moves that were
+                // queued went with the queue.
+                usage.waiting.insert(None);
             }
         }
+    }
+}
+
+/// The least time between two frames that say one root's usage moved.
+const USAGE_PACE: Duration = Duration::from_millis(500);
+
+/// Usage moves on their way to one reader. A busy session moves with every
+/// reply: the first move goes out at once, those of the next half second
+/// together after it, so none is lost and no root is named more than twice a
+/// second.
+#[derive(Default)]
+struct UsageMoves {
+    /// The roots to name next; `None` stands for every session.
+    waiting: BTreeSet<Option<String>>,
+    /// Nothing is said before this.
+    next: Option<Instant>,
+}
+
+impl UsageMoves {
+    /// When something waiting may be said.
+    fn next_due(&self) -> Option<Instant> {
+        self.next.filter(|_| !self.waiting.is_empty())
+    }
+
+    /// What to say at `now`: nothing, or everything that waits.
+    fn due(&mut self, now: Instant) -> Vec<Mutation> {
+        if self.waiting.is_empty() || self.next.is_some_and(|next| now < next) {
+            return Vec::new();
+        }
+        self.next = Some(now + USAGE_PACE);
+        let mut roots = std::mem::take(&mut self.waiting);
+        if roots.contains(&None) {
+            roots.retain(Option::is_none);
+        }
+        roots
+            .into_iter()
+            .map(|root_session_id| Mutation::UsageMoved { root_session_id })
+            .collect()
     }
 }
 

@@ -22,6 +22,7 @@ pub mod queries;
 mod reclaim;
 pub mod schema;
 mod search_sync;
+pub mod spend;
 pub mod timeline_meta;
 mod tool_codec;
 pub mod turn_read;

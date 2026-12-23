@@ -154,6 +154,7 @@ fn shape(mutations: &[Mutation]) -> Vec<(&'static str, String)> {
             Mutation::Project(row) => ("project", row.id.clone()),
             Mutation::Runtime(row) => ("runtime", row.id.clone()),
             Mutation::ArtifactsChanged { .. } => ("artifacts", String::new()),
+            Mutation::UsageMoved { .. } => ("usage", String::new()),
         })
         .collect()
 }

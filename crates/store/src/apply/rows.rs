@@ -402,6 +402,31 @@ pub(super) fn rebuild_bucket(
     Ok(())
 }
 
+/// The tokens, cost and marks a bucket holds now; without a row, nothing.
+pub(super) fn bucket_usage(
+    tx: &Transaction,
+    session_id: &str,
+    hour_ts: Ms,
+    model: &str,
+) -> Result<[i64; 9], StoreError> {
+    let usage = tx
+        .prepare_cached(
+            "SELECT in_tokens, out_tokens, cache_r_tokens, cache_w_tokens, think_tokens,
+                    cache_w1h_tokens, cost_pusd, unpriced_tokens, unrecorded_output
+             FROM usage_bucket
+             WHERE session_id = ?1 AND hour_ts = ?2 AND model = ?3 AND source = 'recorded'",
+        )?
+        .query_row(params![session_id, hour_ts, model], |row| {
+            let mut usage = [0; 9];
+            for (at, value) in usage.iter_mut().enumerate() {
+                *value = row.get::<_, Option<i64>>(at)?.unwrap_or(0);
+            }
+            Ok(usage)
+        })
+        .optional()?;
+    Ok(usage.unwrap_or_default())
+}
+
 /// One `usage_bucket` row's values, as [`crate::usage_sql::REBUILD_ONE`]
 /// aggregates them.
 struct BucketValues {

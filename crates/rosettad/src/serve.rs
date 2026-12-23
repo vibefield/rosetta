@@ -891,6 +891,8 @@ fn run_resumed_fresh_serve(
     // announce a library it withheld (RO-35), then re-read the rest.
     named::reveal_pending(hub, store.conn()).map_err(|error| error.to_string())?;
     named::rewarm(hub, store.conn()).map_err(|error| error.to_string())?;
+    // A build writes its hour rows in one pass that names no session.
+    hub.usage_moved_all();
     health.ingest_metadata_ready(now_ms());
     let sessions =
         queries::session_list(store.conn(), None, i64::MAX).map_err(|error| error.to_string())?;
@@ -1107,6 +1109,8 @@ fn run_fresh_fast_serve(
         None,
     )?;
     named::reveal_pending(hub, store.conn()).map_err(|error| error.to_string())?;
+    // A build writes its hour rows in one pass that names no session.
+    hub.usage_moved_all();
     control.succeeded()?;
     println!(
         "milestone: canonical-ready elapsed_s={:.2}{}",

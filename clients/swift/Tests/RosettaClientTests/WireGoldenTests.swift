@@ -59,7 +59,8 @@ struct WireGoldenTests {
     #expect(
       tags == [
         "message", "message", "message", "tool_updated", "usage", "session_swept", "timeline_meta_changed",
-        "other:session", "other:project", "other:runtime", "other:artifacts_changed",
+        "other:session", "other:project", "other:runtime", "other:artifacts_changed", "other:usage_moved",
+        "other:usage_moved",
       ])
     #expect(mutations.prefix(3).map(\.timelineId) == ["t1", "t-command-output", "team-report-1"])
     let usage = goldenMutations("usage")[0]

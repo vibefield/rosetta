@@ -19,7 +19,9 @@ use rosetta_core::timeline::{
 };
 use rosetta_protocol::{
     ActivityResponse, ActivitySession, DayUsageResponse, ModelHour, PricingResponse, PricingSource,
-    SessionActivity, Spend, TurnGap, TurnSpan, UnpricedModel, UsageCost,
+    SessionActivity, Spend, SpendFigure, SpendKind, SpendKinds, SpendMember, SpendModel,
+    SpendPrices, SpendResponse, SpendSession, SpendStep, SpendTokens, TurnGap, TurnSpan,
+    UnpricedModel, UsageCost,
 };
 use rosetta_protocol::{
     ApiError, BackfillState, BoostRequest, BoostResponse, CollaborationTimeline, CommandResponse,
@@ -935,6 +937,179 @@ fn status_with_stores() -> StatusResponse {
     }
 }
 
+/// Two sessions asked with everything: one with subagents on another model and
+/// a web search, one on a model no price covers, whose cost is absent. The
+/// first one's subagents are cut short: an answer names 40 before `others`.
+fn spend_response() -> SpendResponse {
+    let since = 1_798_000_020_000;
+    // Costs in the order of the kinds: input, cache write, cache read, output,
+    // other.
+    let figure = |tokens: SpendTokens, costs: Option<[i64; 5]>| {
+        let kind = |tokens, at: usize| SpendKind {
+            tokens,
+            cost_micro_usd: costs.map(|costs| costs[at]).or((tokens == 0).then_some(0)),
+        };
+        let prompt = tokens.input + tokens.cache_write + tokens.cache_write_1h + tokens.cache_read;
+        SpendFigure {
+            tokens,
+            cost_micro_usd: costs.map(|costs| costs.iter().sum()),
+            by_kind: Some(SpendKinds {
+                input: kind(tokens.input, 0),
+                cache_write: kind(tokens.cache_write + tokens.cache_write_1h, 1),
+                cache_read: kind(tokens.cache_read, 2),
+                output: kind(tokens.output + tokens.thinking, 3),
+                other: kind(0, 4),
+            }),
+            unpriced_tokens: match costs {
+                Some(_) => 0,
+                None => prompt + tokens.output + tokens.thinking,
+            },
+            unrecorded_output: 0,
+        }
+    };
+    let tokens = |input, cache_write, cache_read, output| SpendTokens {
+        input,
+        cache_write,
+        cache_read,
+        output,
+        ..SpendTokens::default()
+    };
+    let step = |at_ms, tokens, figure: &SpendFigure, worked_ms| SpendStep {
+        at_ms,
+        tokens,
+        cost_micro_usd: figure.cost_micro_usd,
+        by_kind: figure.by_kind,
+        worked_ms: Some(worked_ms),
+    };
+    let model = |model: &str, figure| SpendModel {
+        model: model.into(),
+        figure,
+    };
+    let member = |id: &str, model: &str, worked_ms, figure, steps| SpendMember {
+        id: Some(id.into()),
+        root: true,
+        others: None,
+        kind: None,
+        model: Some(model.into()),
+        worked_ms: Some(worked_ms),
+        figure,
+        steps: Some(steps),
+    };
+    let (opus, haiku) = ("claude-opus-5-5", "claude-haiku-4-5");
+    let own = figure(
+        SpendTokens {
+            cache_write_1h: 10_000,
+            ..tokens(2_000, 0, 100_000, 1_000)
+        },
+        Some([10_000, 100_000, 50_000, 25_000, 0]),
+    );
+    let explore = figure(
+        tokens(500, 4_000, 20_000, 300),
+        Some([500, 5_000, 2_000, 1_500, 10_000]),
+    );
+    let others = figure(tokens(100, 0, 1_000, 40), Some([100, 0, 100, 200, 0]));
+    let subagents = figure(
+        tokens(600, 4_000, 21_000, 340),
+        Some([600, 5_000, 2_100, 1_700, 10_000]),
+    );
+    let whole = figure(
+        SpendTokens {
+            cache_write_1h: 10_000,
+            ..tokens(2_600, 4_000, 121_000, 1_340)
+        },
+        Some([10_600, 105_000, 52_100, 26_700, 10_000]),
+    );
+    let nothing = figure(SpendTokens::default(), Some([0; 5]));
+    let unpriced = figure(
+        SpendTokens {
+            thinking: 400,
+            ..tokens(4_000, 0, 0, 600)
+        },
+        None,
+    );
+    let later = since + 30_000;
+    SpendResponse {
+        as_of_ms: since + 60_000,
+        since_ms: since,
+        until_ms: since + 60_000,
+        step_ms: Some(30_000),
+        prices: SpendPrices {
+            name: "prices@2026-12-22+0123456789ab+calc3".into(),
+            date: "2026-12-22".into(),
+        },
+        truncated: false,
+        sessions: vec![
+            SpendSession {
+                id: "s1".into(),
+                runtime: "claude-code".into(),
+                first_ms: Some(since),
+                last_ms: Some(since + 42_000),
+                total: whole.clone(),
+                window: whole,
+                models: vec![model(opus, own.clone()), model(haiku, subagents.clone())],
+                members: Some(vec![
+                    member(
+                        "s1",
+                        opus,
+                        42_000,
+                        own.clone(),
+                        vec![
+                            step(since, 113_000, &own, 30_000),
+                            step(later, 0, &nothing, 12_000),
+                        ],
+                    ),
+                    SpendMember {
+                        root: false,
+                        kind: Some("Explore".into()),
+                        ..member(
+                            "s1-explore",
+                            haiku,
+                            10_000,
+                            explore.clone(),
+                            vec![step(later, 24_800, &explore, 10_000)],
+                        )
+                    },
+                    SpendMember {
+                        id: None,
+                        root: false,
+                        others: Some(3),
+                        ..member(
+                            "",
+                            haiku,
+                            5_000,
+                            others.clone(),
+                            vec![step(later, 1_140, &others, 5_000)],
+                        )
+                    },
+                ]),
+                worked_ms: Some(42_000),
+                steps: Some(vec![
+                    step(since, 113_000, &own, 30_000),
+                    step(later, 25_940, &subagents, 12_000),
+                ]),
+            },
+            SpendSession {
+                id: "s2".into(),
+                runtime: "antigravity".into(),
+                first_ms: Some(since + 5_000),
+                last_ms: Some(since + 9_000),
+                total: unpriced.clone(),
+                window: unpriced.clone(),
+                models: vec![model("a-model-without-a-price", unpriced.clone())],
+                members: Some(vec![member(
+                    "s2",
+                    "a-model-without-a-price",
+                    4_000,
+                    unpriced.clone(),
+                    vec![step(since, 5_000, &unpriced, 4_000)],
+                )]),
+                worked_ms: Some(4_000),
+                steps: Some(vec![step(since, 5_000, &unpriced, 4_000)]),
+            },
+        ],
+    }
+}
+
 fn exemplars() -> serde_json::Value {
     let status = StatusResponse {
         protocol_version: PROTOCOL_VERSION,
@@ -1094,6 +1269,12 @@ fn exemplars() -> serde_json::Value {
         Mutation::Project(Box::new(project_row())),
         Mutation::Runtime(Box::new(runtime_row())),
         Mutation::ArtifactsChanged { revision: 7 },
+        Mutation::UsageMoved {
+            root_session_id: Some("s1".into()),
+        },
+        Mutation::UsageMoved {
+            root_session_id: None,
+        },
     ];
     let frames = vec![
         ServerFrame::Hello {
@@ -1330,6 +1511,7 @@ fn exemplars() -> serde_json::Value {
             }],
             truncated: false,
         },
+        "spend": spend_response(),
         "ingest_phases": [
             IngestPhase::Discovering,
             IngestPhase::AwaitingConsent,
@@ -1918,11 +2100,41 @@ fn the_store_fields_of_status_are_additive_and_absent_for_one_store() {
     assert_eq!(pairs(&two["ingest"]["runtimes"]), expected);
 }
 
-/// New shapes take new keys: the frame and mutation lists other clients'
-/// goldens count are unchanged.
+/// The documented spend answer reads back to the same JSON, and a cost that
+/// nothing has a price for is absent, never null and never 0.
+#[test]
+fn the_spend_answer_round_trips_and_leaves_an_unknown_cost_out() {
+    let value = to_value(spend_response());
+    round_trips::<SpendResponse>("spend", &value);
+    let unpriced = value["sessions"][1].as_object().unwrap();
+    for part in [
+        &unpriced["total"],
+        &unpriced["models"][0],
+        &unpriced["steps"][0],
+    ] {
+        assert!(part.get("cost_micro_usd").is_none(), "{part}");
+        assert!(part["by_kind"]["input"].get("cost_micro_usd").is_none());
+    }
+    // What was not asked is left out as well.
+    let mut bare = spend_response();
+    bare.step_ms = None;
+    bare.sessions.truncate(1);
+    let session = &mut bare.sessions[0];
+    (session.members, session.worked_ms, session.steps) = (None, None, None);
+    session.window.by_kind = None;
+    let bare = to_value(bare);
+    assert!(bare.get("step_ms").is_none());
+    for key in ["members", "worked_ms", "steps"] {
+        assert!(bare["sessions"][0].get(key).is_none(), "{key}");
+    }
+    assert!(bare["sessions"][0]["window"].get("by_kind").is_none());
+}
+
+/// New shapes take new keys: the frame list other clients' goldens count is
+/// unchanged, and a mutation is added at the end of its own.
 #[test]
 fn the_frame_and_mutation_lists_keep_their_counts() {
     let wire = exemplars();
     assert_eq!(wire["frames"].as_array().unwrap().len(), 10);
-    assert_eq!(wire["mutations"].as_array().unwrap().len(), 11);
+    assert_eq!(wire["mutations"].as_array().unwrap().len(), 13);
 }

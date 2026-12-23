@@ -85,6 +85,15 @@ const scrollBy = (px) => {
   scroller.scrollTop = Math.max(0, scroller.scrollTop + px);
   return scroller.scrollTop;
 };
+// Every scroll event from here on, for the message of a check that fails.
+const noteScrolls = () => {
+  const scroller = document.querySelector(".tr-conv__scroll");
+  const from = performance.now();
+  window.convScrolls = [];
+  scroller.addEventListener("scroll", () => window.convScrolls.push(
+    `${Math.round(performance.now() - from)} ms ${Math.round(scroller.scrollTop)} of ${scroller.scrollHeight}`));
+  return true;
+};
 
 async function run() {
   try {
@@ -125,10 +134,14 @@ async function run() {
         document.querySelector(".tr-conv__scroll").clientHeight <= 4 &&
       [...document.querySelectorAll("[data-conv-row]")].some((row) => row.textContent.includes("One more question.")),
     "a new turn at the foot keeps the foot in view");
+    // The new turn's row is measured in the frames after it is drawn, and a scroll that a script sets while that goes on
+    // can be written over by it: wait until the turn has settled, as step 1 does.
+    await frames(10);
+    await check(noteScrolls);
     await check(scrollBy, -900);
     await frames(12);
     const away = await check(view);
-    assert.ok(away.fromFoot > 600, `away from the foot (${away.fromFoot})`);
+    assert.ok(away.fromFoot > 600, `away from the foot (${away.fromFoot}); its scroll events: ${await check(() => window.convScrolls.join(", "))}`);
     await check(() => { window.convFixture.demo.append("And another."); return true; });
     await frames(12);
     const after = await check(topOf, away.first.key);

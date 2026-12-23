@@ -1,8 +1,8 @@
 use rosetta_core::IngestOp;
 use rosetta_core::rows::{MessageKind, MessageRow, TokenSnapshot};
-use rusqlite::{Connection, StatementStatus, types::Value};
+use rusqlite::{Connection, StatementStatus, params, types::Value};
 
-use super::APPEND_ONE;
+use super::{APPEND_ONE, TREE_RECORDS};
 use crate::{Batch, SourceMode, SourceWrite, Store, bulk};
 
 const TS: i64 = 1_788_264_000_000;
@@ -227,4 +227,26 @@ fn single_insert_fold_cost_is_independent_of_prior_bucket_size() {
         few > 0 && many > 0 && many < 2 * few,
         "{few} vs {many} steps"
     );
+}
+
+/// Found by session alone, each hour would read all the session's records.
+#[test]
+fn a_spend_read_finds_an_hours_records_by_their_whole_key() {
+    let store = store();
+    let mut plan = store
+        .conn()
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", *TREE_RECORDS))
+        .unwrap();
+    let ask = params!["a", false, 0, 1, None::<i64>];
+    let plan: Vec<String> = plan
+        .query_map(ask, |row| row.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for search in [
+        "message USING INDEX message_bucket_key (session_id=? AND <expr>=? AND <expr>>? AND <expr><?)",
+        "session_usage USING INDEX session_usage_bucket_key (session_id=? AND <expr>=? AND ts>? AND ts<?)",
+    ] {
+        assert!(plan.iter().any(|step| step.ends_with(search)), "{plan:#?}");
+    }
 }

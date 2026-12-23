@@ -125,6 +125,25 @@ impl Merged {
             .is_none_or(|owner| owner == partition)
     }
 
+    /// One event for each root whose usage `partition` saw move in one of
+    /// `sessions`. A session another store owns is told of by that store.
+    pub(super) fn usage_moved(
+        &self,
+        partition: &str,
+        sessions: &BTreeSet<String>,
+    ) -> impl Iterator<Item = Mutation> + use<> {
+        let roots: BTreeSet<String> = sessions
+            .iter()
+            .filter(|id| self.speaks_for(partition, id))
+            .map(|id| {
+                self.session(id)
+                    .map_or(id, |row| &row.root_session_id)
+                    .clone()
+            })
+            .collect();
+        roots.into_iter().map(usage_moved)
+    }
+
     /// Top-level sessions (`id == root_session_id`) the partition owns.
     pub(super) fn owned_count(&self, partition: &str) -> usize {
         self.sessions
@@ -239,7 +258,18 @@ impl Merged {
             return;
         };
         let (moved, changed) = match self.sessions.get(id) {
-            Some(held) => (held.owner != owner, held.row != *row),
+            Some(held) => {
+                // Its usage counts under another root now, or is read from
+                // another store: no hour row says so.
+                if held.row.root_session_id != row.root_session_id {
+                    let old = held.row.root_session_id.clone();
+                    fold.events.push(usage_moved(old));
+                    fold.events.push(usage_moved(row.root_session_id.clone()));
+                } else if held.owner != owner {
+                    fold.events.push(usage_moved(row.root_session_id.clone()));
+                }
+                (held.owner != owner, held.row != *row)
+            }
             None => (false, true),
         };
         if moved {
@@ -343,6 +373,12 @@ impl Merged {
             fold.events.push(Mutation::ArtifactsChanged { revision });
         }
         self.library = current;
+    }
+}
+
+fn usage_moved(root: String) -> Mutation {
+    Mutation::UsageMoved {
+        root_session_id: Some(root),
     }
 }
 

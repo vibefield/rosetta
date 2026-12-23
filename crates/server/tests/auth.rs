@@ -694,6 +694,8 @@ async fn a_grant_opens_its_own_session_and_nothing_else() {
         "/api/search?q=hello&session=s1",
         "/api/artifacts",
         "/api/projects/p1/heatmap",
+        "/api/spend?since_ms=0",
+        "/api/spend?since_ms=0&sessions=s1",
     ] {
         let reply = server.get(path, &[("authorization", &header)]).await;
         assert_eq!(reply.refusal(), (401, Some("wrong-route")), "{path}");

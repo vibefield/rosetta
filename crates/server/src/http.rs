@@ -46,6 +46,7 @@ mod library;
 pub mod members;
 mod shared_reads;
 mod sources;
+mod spend;
 pub(crate) mod stores;
 mod turns;
 
@@ -527,6 +528,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/pricing", get(aggregates::pricing))
         .route("/api/activity", get(activity::activity))
+        .route("/api/spend", get(spend::spend))
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{id}", get(session))
         .route(

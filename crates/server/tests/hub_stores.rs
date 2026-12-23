@@ -11,7 +11,8 @@ use std::sync::Arc;
 use rosetta_core::IngestOp;
 use rosetta_core::html_artifacts::{HtmlArtifactPublication, identity};
 use rosetta_core::rows::{
-    MessageKind, MessageRow, ProjectRow, RuntimeRow, SessionRole, SessionRow, StreamState,
+    MessageKind, MessageRow, ProjectRow, RuntimeRow, SessionRole, SessionRow, SessionUsageRow,
+    StreamState, TokenSnapshot,
 };
 use rosetta_search::{Fts5SidecarSearch, SearchBackend};
 use rosetta_server::hub::RemovedStore;
@@ -268,6 +269,12 @@ fn mutations(subscription: &Subscription) -> Vec<Mutation> {
         .collect()
 }
 
+fn usage_moved(root: &str) -> Mutation {
+    Mutation::UsageMoved {
+        root_session_id: Some(root.into()),
+    }
+}
+
 fn sorted_ids(rows: Vec<SessionRow>) -> Vec<String> {
     let mut ids: Vec<String> = rows.into_iter().map(|row| row.id).collect();
     ids.sort();
@@ -339,9 +346,10 @@ fn a_session_two_stores_hold_is_answered_from_its_owner() {
     );
     assert_eq!(items(&reader), [HubItem::Resync], "one resync at the move");
     let seen = mutations(&meta);
-    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0], usage_moved("x"), "its usage is read from beta now");
     assert!(
-        matches!(&seen[0], Mutation::Session(row) if row.title.as_deref() == Some("from beta"))
+        matches!(&seen[1], Mutation::Session(row) if row.title.as_deref() == Some("from beta"))
     );
     assert_eq!(hub.owned_count("beta"), 1);
     assert_eq!(hub.owned_count("alpha"), 0);
@@ -394,7 +402,7 @@ fn the_owner_holds_a_session_and_never_selects_it() {
         .store
         .set_session_stream_state("x", StreamState::Streaming)
         .unwrap();
-    assert_eq!(alpha.pump_meta(&hub, "alpha"), 1);
+    assert_eq!(alpha.pump_meta(&hub, "alpha"), 2);
     assert_eq!(hub.owner("x").as_deref(), Some("alpha"));
     assert_eq!(
         hub.session("x").unwrap().title.as_deref(),
@@ -402,10 +410,48 @@ fn the_owner_holds_a_session_and_never_selects_it() {
     );
     assert_eq!(items(&reader), [HubItem::Resync]);
     let seen = mutations(&meta);
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    assert!(
-        matches!(&seen[0], Mutation::Session(row) if row.title.as_deref() == Some("from alpha"))
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(
+        seen[0],
+        usage_moved("x"),
+        "its usage is read from alpha now"
     );
+    assert!(
+        matches!(&seen[1], Mutation::Session(row) if row.title.as_deref() == Some("from alpha"))
+    );
+}
+
+#[test]
+fn a_sessions_usage_is_told_of_by_the_store_that_owns_it() {
+    // Rule: what another store records of a session is not what a reader is
+    // answered, so nobody hears of it before that store owns the session.
+    let p1 = project("p1", "app", &["/w/app"]);
+    let x = session("x", "p1", "in both", StreamState::Streaming);
+    let mut alpha = Db::holding(std::slice::from_ref(&p1), std::slice::from_ref(&x));
+    let mut beta = Db::holding(std::slice::from_ref(&p1), std::slice::from_ref(&x));
+    let hub = hub_over(&mut [("alpha", &mut alpha), ("beta", &mut beta)]);
+    let meta = hub.subscribe_meta();
+    let used = || {
+        vec![IngestOp::SessionUsage(SessionUsageRow {
+            session_id: "x".into(),
+            key: "step-1".into(),
+            ts: 3_600_000,
+            model: None,
+            tokens: TokenSnapshot {
+                input: Some(5),
+                ..TokenSnapshot::default()
+            },
+            identity: None,
+        })]
+    };
+    beta.apply(used());
+    beta.pump_meta(&hub, "beta");
+    let seen = mutations(&meta);
+    assert!(!seen.contains(&usage_moved("x")), "{seen:?}");
+    alpha.apply(used());
+    alpha.pump_meta(&hub, "alpha");
+    let seen = mutations(&meta);
+    assert!(seen.contains(&usage_moved("x")), "{seen:?}");
 }
 
 #[test]

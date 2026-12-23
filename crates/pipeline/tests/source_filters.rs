@@ -355,9 +355,13 @@ impl World {
         relative
     }
 
-    /// A shared database holding two sessions of its own.
+    /// A shared database holding two sessions of its own, last written a minute
+    /// ago: one written within the last second goes by a time that is not its
+    /// own yet (`rosetta_capture::settled_ms`), so two passes over it could
+    /// keep different times.
     fn database(&self) -> String {
-        let db = rusqlite::Connection::open(self.root.join("agent.db")).unwrap();
+        let path = self.root.join("agent.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch(
             "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, session TEXT, body TEXT);
@@ -365,6 +369,10 @@ impl World {
              INSERT INTO messages VALUES (1, 'db-one', 'database one'), (2, 'db-two', 'database two');",
         )
         .unwrap();
+        drop(db);
+        let written = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(written).unwrap();
         "agent.db".into()
     }
 

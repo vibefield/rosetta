@@ -418,9 +418,11 @@ fn a_row_a_purged_source_gave_another_session_goes_with_it_and_its_usage_is_fold
         1_040,
         "the sample of x's source counts for y"
     );
+    store.observe_meta_effects();
     let purged = store.purge_sessions(&["x".to_string()]).unwrap();
     assert_eq!(purged.swept, set(&["y"]));
     assert_eq!(tokens_of_y(&store), 40);
+    assert_eq!(store.drain_meta_effects().usage, set(&["y"]));
     assert!(search_marks(&store).contains("y"));
     let (expected, found) = (dump(&without_x(Vec::new())), dump(&store));
     assert!(expected == found, "{}", difference(&expected, &found));

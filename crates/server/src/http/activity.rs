@@ -8,6 +8,7 @@
 //! Not a grant route: it spans sessions, so it needs the bearer.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::response::Json;
@@ -59,18 +60,7 @@ pub(super) async fn activity(
             "gap_ms must be at least {MIN_GAP_MS}"
         )));
     }
-    let named = match query.sessions.as_deref() {
-        None => None,
-        Some(raw) => {
-            let ids = selector_values(raw, "sessions").collect::<Result<HashSet<_>, _>>()?;
-            if ids.len() > MAX_ACTIVITY_SESSIONS {
-                return Err(Failure::bad_request(format!(
-                    "sessions exceeds {MAX_ACTIVITY_SESSIONS} ids"
-                )));
-            }
-            Some(ids)
-        }
-    };
+    let named = named_sessions(query.sessions.as_deref())?;
     let limit = clamp_limit(query.limit, DEFAULT_ACTIVITY_LIMIT) as usize;
 
     // Roots only: a delegated thread's turns are its root's (turn_spans walks
@@ -85,11 +75,47 @@ pub(super) async fn activity(
                 .is_some_and(|bounds| bounds.last_at >= since_ms && bounds.first_at <= until_ms)
     });
 
-    // Each root's turns are read from the store that owns it (the first
-    // store when the hub knows no owner), one read per store, and put back
-    // in the mirror's order.
+    let mut sessions = Vec::new();
+    for (projection, roots) in by_store(&state, roots) {
+        sessions.extend(read_turns(projection, roots, since_ms, until_ms, gap_ms).await?);
+    }
+    sessions.sort_by_key(|(at, _)| *at);
+    let sessions = sessions.into_iter().map(|(_, session)| session).collect();
+    Ok(Json(ActivityResponse {
+        since_ms,
+        until_ms,
+        gap_ms,
+        sessions,
+        truncated,
+    }))
+}
+
+/// The sessions an ask names, when it names any.
+pub(super) fn named_sessions(raw: Option<&str>) -> Result<Option<HashSet<&str>>, Failure> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let ids = selector_values(raw, "sessions").collect::<Result<HashSet<_>, _>>()?;
+    if ids.len() > MAX_ACTIVITY_SESSIONS {
+        return Err(Failure::bad_request(format!(
+            "sessions exceeds {MAX_ACTIVITY_SESSIONS} ids"
+        )));
+    }
+    Ok(Some(ids))
+}
+
+/// A root beside its place in the answer.
+pub(super) type Placed = (usize, SessionRow);
+
+/// Each root beside the store that owns it (the first store when the hub
+/// knows no owner), so an ask reads each store once and puts the answers back
+/// in the mirror's order.
+pub(super) fn by_store(
+    state: &AppState,
+    roots: Vec<SessionRow>,
+) -> Vec<(Arc<ProjectionReader>, Vec<Placed>)> {
     let stores = state.stores.all();
-    let mut groups: Vec<(std::sync::Arc<ProjectionReader>, Vec<Placed>)> = if stores.len() <= 1 {
+    let mut groups: Vec<(Arc<ProjectionReader>, Vec<Placed>)> = if stores.len() <= 1 {
         vec![(state.current().projection.clone(), Vec::new())]
     } else {
         stores
@@ -109,25 +135,9 @@ pub(super) async fn activity(
         };
         groups[group].1.push((at, root));
     }
-    let mut sessions = Vec::new();
-    for (projection, roots) in groups {
-        if !roots.is_empty() {
-            sessions.extend(read_turns(projection, roots, since_ms, until_ms, gap_ms).await?);
-        }
-    }
-    sessions.sort_by_key(|(at, _)| *at);
-    let sessions = sessions.into_iter().map(|(_, session)| session).collect();
-    Ok(Json(ActivityResponse {
-        since_ms,
-        until_ms,
-        gap_ms,
-        sessions,
-        truncated,
-    }))
+    groups.retain(|(_, roots)| !roots.is_empty());
+    groups
 }
-
-/// A root beside its place in the answer.
-type Placed = (usize, SessionRow);
 
 /// The turns of `roots` (each beside its place in the answer) from one
 /// store's projection. A fresh daemon's Pending rows are not public until
@@ -136,7 +146,7 @@ type Placed = (usize, SessionRow);
 /// walk counts a Pending member (the mirror's activity bounds hold the same
 /// barrier, so a Pending root is normally not selected at all).
 async fn read_turns(
-    projection: std::sync::Arc<ProjectionReader>,
+    projection: Arc<ProjectionReader>,
     roots: Vec<Placed>,
     since_ms: Ms,
     until_ms: Ms,

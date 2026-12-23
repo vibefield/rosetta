@@ -126,6 +126,9 @@ impl Store {
                 meta.note_session(session);
             }
         }
+        if let Some(meta) = fresh_meta.as_mut() {
+            meta.usage.extend(purged.swept.iter().cloned());
+        }
         for project in &purged.projects {
             if let Some(fx) = fresh.as_mut() {
                 fx.touched_projects.insert(project.clone());

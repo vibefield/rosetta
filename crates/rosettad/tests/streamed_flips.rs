@@ -34,6 +34,10 @@ struct Planned {
     opts: IngestOptions,
 }
 
+/// Copies a tree, each file last written a minute ago. A database written
+/// within the last second goes by a time that is not its own yet
+/// (`rosetta_capture::settled_ms`), so two admissions of a copy made just now
+/// could keep different times.
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     let mut entries = std::fs::read_dir(from)
@@ -47,7 +51,13 @@ fn copy_tree(from: &Path, to: &Path) {
         if source.is_dir() {
             copy_tree(&source, &destination);
         } else {
-            std::fs::copy(source, destination).unwrap();
+            std::fs::copy(source, &destination).unwrap();
+            let written = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            let file = std::fs::File::options()
+                .write(true)
+                .open(&destination)
+                .unwrap();
+            file.set_modified(written).unwrap();
         }
     }
 }

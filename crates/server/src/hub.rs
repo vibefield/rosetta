@@ -366,8 +366,25 @@ impl Hub {
             &effects.sessions,
             &mut dropped.sessions,
         );
-        let fold = state.merged.fold(&state.partitions, events, &dropped);
+        let mut fold = state.merged.fold(&state.partitions, events, &dropped);
+        fold.events
+            .extend(state.merged.usage_moved(name, &effects.usage));
         Ok(self.publish_fold(state, fold))
+    }
+
+    /// Tell every meta reader that what any session used, or what it cost, may
+    /// be another figure now: a store was published, or stored usage was
+    /// priced again. Neither says it row by row.
+    pub fn usage_moved_all(&self) {
+        let mut state = self.state.lock().expect("hub state poisoned");
+        prune_closed(&mut state);
+        let fold = Fold {
+            events: vec![Mutation::UsageMoved {
+                root_session_id: None,
+            }],
+            ..Fold::default()
+        };
+        self.publish_fold(&mut state, fold);
     }
 
     /// Hold the cold admission barrier in the mirror: from now on a Pending

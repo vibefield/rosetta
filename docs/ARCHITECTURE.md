@@ -2724,7 +2724,7 @@ The ordinary `usage_bucket` rows have `source = recorded` and price each request
 For each reading, in order, the store takes what the counter says, less what the session's
 subtree recorded in the counter's span up to that moment, less what the same counter's earlier
 readings already added. Only the positive rest is written, as `source = reported` rows on the
-reporting session in the hour of the reading. So nothing recorded is ever replaced, and work
+reporting session at the moment of the reading. So nothing recorded is ever replaced, and work
 after a reading, or in another run, takes nothing back. Nested sessions' readings reconcile from
 descendants toward ancestors. A model is one model under each of its names: catalog aliases,
 and a name with its context window behind it (`claude-opus-5-5[1m]`). Cost, input, inclusive
@@ -2870,6 +2870,63 @@ belongs to the project, provided any member of the tree has been indexed. A suba
 resolved another cwd still counts for the project its parent ran in, and a root whose own
 transcript is gone (Claude Code's 30-day cleanup left 538 such roots) still carries its
 indexed subagents' $277. The two paths can no longer disagree.
+
+**One spend read (2026-12-22; protocol 30 still).**
+`GET /api/spend?since_ms=&until_ms=&step_ms=&sessions=&split=kind&members=&worked=` answers
+what root sessions and their subagents used and cost: each one's whole life, and its part of a
+window by model and, when asked, in steps, by member, by kind and with its working time
+(`rosetta_store::spend`). It adds no schema.
+
+- *Where a figure comes from:* a session's whole life is its `usage_bucket` rows. They also
+  answer each hour that lies whole inside the window and inside one step. The window's edges,
+  finer steps and the split by kind read the usage records of just those hours, through the two
+  `*_bucket_key` indexes, and price them as the hour rows were. What a saved total adds is no
+  record: it is one amount, in the step that holds the moment its row names.
+- *The parts add up:* what was read is one cell per member, step and model, and every figure is
+  a sum of cells. Dollars are rounded once, in the cells: a running total of the exact amounts
+  is written in micro-USD, and a cell gets what that total grew by. So steps, models, members
+  and kinds each add up to the figure above them to the micro-dollar, and the window's own
+  figure is the same however it was split. A part's can differ by some micro-dollars between
+  two asks that split differently.
+- *By kind* there are five parts: input, cache write (both lifetimes), cache read, output with
+  thinking, and `other`. Web searches, per-request fees and a saved total's one amount belong
+  to no token kind; without them the kinds would not add up.
+- *Members* are the root, then the subagents that hold anything in the window, the costliest
+  first (then by tokens). After 40, the rest are one last member, `others`: a session on the
+  reference machine has 3,443.
+- *Unknown is never zero:* a cost is absent only where tokens were used and none has a price.
+  `unpriced_tokens` or `unrecorded_output` above 0 makes the figure beside it a lower bound.
+- *Working time* is each turn's first to last moment, by the outline's own opener rule, laid
+  over each other, so subagents side by side count once. It is the one figure whose members do
+  not add up to the whole, and it is not `/api/activity`'s groups.
+- *Bounds:* steps of a second or longer and at most 10,000 in a window; at most 256 named
+  sessions, and 1,000 answered, the newest activity first. A store that is still being built is
+  left out and `truncated` says so, also when a named session was not found and may be in it;
+  with none built the answer is 503 `not_ready`. The route spans sessions, so a grant never
+  opens it.
+- *What it costs:* one statement reads the hour rows of a whole tree and one the records of its
+  cut hours, however many subagents it has. On 30 days of sessions (a 1.3 GB store for Claude
+  Code) a usual session's totals take 0.2 ms, and those of the largest tree, 3,446 members and
+  49,665 records, 20 ms; its last day in 5-minute steps 28 ms. The split by kind reads every
+  record of a session's whole life, about 3 µs each, and working time every message row, about
+  1 µs each: together 4 ms for a usual session and 0.2 s for one with 50,000 records. A reader
+  that asks for them after each `usage_moved` should wait longer as its session grows.
+
+**`usage_moved` on `/ws/meta` (protocol 30 still).** It names a root session whose usage, or the cost
+of it, is another figure now, its subagents' included. It carries no figure: a reader asks
+`/api/spend` again.
+
+- *Raised where the hour rows are written:* `MetaEffects::usage` holds the sessions whose
+  `recorded` rows or saved totals hold other values than before the batch. A prompt or a record
+  read twice says nothing. Claude Code's `cost-state`, a reply's final record and Antigravity's
+  samples change no row of the metadata mirror, so before this no reader heard of them.
+- *Named by root:* the hub maps each session through its merged view. A session that comes under
+  another root, or that another store now owns, names every root whose sum it changes.
+- *`root_session_id: null` stands for every session:* after a build is published or a store
+  joins, after stored usage is priced again, and after each `resync`, because the moves queued
+  before it are gone and its snapshot carries no usage.
+- *At most twice a second:* each socket says a first move at once and holds the next ones for
+  half a second, so a root is named once for all of them and the last move is always said.
 
 **Protocol v21, then v22, then v23.** `TokenSnapshot` gains the new fields, v22 adds
 `requests`, and v23 adds `unrecorded_output` beside every spend figure and the coverage report

@@ -99,6 +99,14 @@ pub enum Mutation {
         #[cfg_attr(feature = "ts", ts(type = "number"))]
         revision: u64,
     },
+    /// What a session used, or what it cost, changed: ask `/api/spend` again
+    /// for this root session, which its subagents' usage moves too. Null: for
+    /// every session, after stored usage was priced again or a store was
+    /// built. It carries no figure. Rides the meta topic, at most twice a
+    /// second for one root.
+    UsageMoved {
+        root_session_id: Option<String>,
+    },
 }
 
 impl Mutation {
@@ -114,7 +122,8 @@ impl Mutation {
             Self::Session(_)
             | Self::Project(_)
             | Self::Runtime(_)
-            | Self::ArtifactsChanged { .. } => None,
+            | Self::ArtifactsChanged { .. }
+            | Self::UsageMoved { .. } => None,
         }
     }
 
@@ -165,7 +174,8 @@ impl Mutation {
             | Self::SessionSwept { .. }
             | Self::TimelineMetaChanged { .. }
             | Self::Runtime(_)
-            | Self::ArtifactsChanged { .. } => 0,
+            | Self::ArtifactsChanged { .. }
+            | Self::UsageMoved { .. } => 0,
         };
         BASE + strings
     }
@@ -339,11 +349,17 @@ pub struct MetaEffects {
     pub runtimes: BTreeSet<String>,
     pub projects: BTreeSet<String>,
     pub sessions: BTreeSet<String>,
+    /// The sessions whose hour rows say another usage, or another cost of it.
+    /// No row of the mirror changes with them.
+    pub usage: BTreeSet<String>,
 }
 
 impl MetaEffects {
     pub fn is_empty(&self) -> bool {
-        self.runtimes.is_empty() && self.projects.is_empty() && self.sessions.is_empty()
+        self.runtimes.is_empty()
+            && self.projects.is_empty()
+            && self.sessions.is_empty()
+            && self.usage.is_empty()
     }
 
     /// Record which mirror-backed row this op may change. Idempotent set
@@ -373,6 +389,7 @@ impl MetaEffects {
         self.runtimes.extend(other.runtimes);
         self.projects.extend(other.projects);
         self.sessions.extend(other.sessions);
+        self.usage.extend(other.usage);
     }
 }
 

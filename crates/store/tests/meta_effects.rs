@@ -142,6 +142,7 @@ fn keys(runtimes: &[&str], projects: &[&str], sessions: &[&str]) -> MetaEffects 
         runtimes: owned(runtimes),
         projects: owned(projects),
         sessions: owned(sessions),
+        ..MetaEffects::default()
     }
 }
 

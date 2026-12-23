@@ -36,6 +36,7 @@ macro_rules! opener {
         "(type = 'user' OR group_kind IN ('human_turn', 'parent_invocation'))"
     };
 }
+pub(crate) use opener;
 
 /// The scalar columns a row is folded from, in [`Scalar::read`]'s order.
 macro_rules! scalars {
