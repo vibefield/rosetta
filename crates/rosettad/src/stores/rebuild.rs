@@ -2,8 +2,8 @@
 //!
 //! A store's projection on another schema is rebuilt from the raw ledger in
 //! its folder: every runtime ledger there replays into a private projection
-//! beside `store.db`, which replaces it atomically once every runtime replayed
-//! cleanly. The replay writes each source's cursor at this build's normalizer
+//! beside `store.db`, which replaces it atomically once every runtime
+//! replayed. The replay writes each source's cursor at this build's normalizer
 //! versions, and each source whose file still holds exactly what the ledger
 //! replayed is then given its file's native tail, so the warm start that
 //! follows reads none of it again and writes nothing to the ledger for it. A
@@ -26,18 +26,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use rosetta_adapter_support::AgentAdapter;
-use rosetta_core::rows::RuntimeRow;
-use rosetta_pipeline::{
-    CwdExclusions, IngestOptions, Instrument, RebuildOptions, RebuildReport, SelectionFor,
-    rebuild_runtime_with_options, reserve_retired_generation,
-};
+use rosetta_pipeline::{IngestOptions, Instrument, RebuildOptions, rebuild_runtime_with_options};
 use rosetta_server::StoreSelection;
 use rosetta_store::Store;
 use rosetta_store::schema::SCHEMA_VERSION;
 
-use crate::enroll::Enrollment;
-use crate::runtime_ledger::ledger_runtimes;
+use crate::runtime_ledger::{ledger_runtimes, settle_unreplayed};
 use crate::stores::Record;
 use crate::stores::paths::StorePaths;
 use crate::stores::selection_impl::RecordSelection;
@@ -71,7 +65,12 @@ pub(crate) fn needed(db: &Path) -> Result<bool, String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|error| format!("reading the schema of {}: {error}", db.display()))?;
-    Ok(version != 0 && version != SCHEMA_VERSION)
+    Ok(on_another_schema(version))
+}
+
+/// [`needed`] of a schema version already read.
+pub(crate) fn on_another_schema(version: i64) -> bool {
+    version != 0 && version != SCHEMA_VERSION
 }
 
 /// Rebuild store `name` of `record` (whose stores live under `db`'s store
@@ -89,7 +88,7 @@ pub(crate) fn rebuild_locked(
     // can give them back: with no ledger, no runtime ledger or an empty one
     // the rebuild would install an empty projection over the only copy. It
     // is refused before anything is made, and the projection stays as it is.
-    let holds = holds_a_session(&paths.db)
+    let holds = holds_a_session(&paths.db, None)
         .map_err(|error| format!("store {name:?}: {error}; its projection is kept"))?;
     let runtimes = if paths.ledger.is_dir() {
         ledger_runtimes(&paths.ledger, &crate::registry(), None)?
@@ -109,37 +108,17 @@ pub(crate) fn rebuild_locked(
         ));
     }
     for entry in &runtimes {
-        crate::preflight_runtime_ledger(&entry.dir, holds)
+        crate::preflight_runtime_ledger(&paths.db, entry)
             .map_err(|error| format!("store {name:?}: {error}"))?;
     }
-    let parent = crate::projection_parent(&paths.db);
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("creating {}: {error}", parent.display()))?;
-    let temp = tempfile::Builder::new()
-        .prefix(".rosetta-rebuild-")
-        .suffix(".sqlite")
-        .tempfile_in(parent)
-        .map_err(|error| format!("creating rebuild database in {}: {error}", parent.display()))?
-        .into_temp_path();
+    let temp = crate::publication::rebuild_copy(&paths.db)?;
     let mut store = Store::open_for_rebuild_with_assets(temp.as_ref(), &paths.db)
         .map_err(|error| format!("opening rebuild database {}: {error:?}", temp.display()))?;
     let mut rebuilt = Rebuilt {
         runtimes: runtimes.len(),
         ..Rebuilt::default()
     };
-    // A store's sources are consented by the record; no folder policy holds.
-    let policy = CwdExclusions::default();
-    let selections = IngestOptions {
-        selections: Some(Arc::new(record.selections(name))),
-        ..IngestOptions::default()
-    };
     for entry in runtimes {
-        // A runtime read under a selection that is not plain may leave a
-        // source raw-only on purpose: a resume retires the capture of a
-        // source its pass did not read, never sealing it. Such a source is
-        // accepted here as a folder policy's is; under a plain selection a
-        // raw-only source still refuses.
-        let chosen = !matches!(selections.selection(&entry.runtime.id), SelectionFor::Plain);
         let report = rebuild_runtime_with_options(
             entry.adapter,
             &entry.runtime,
@@ -152,46 +131,21 @@ pub(crate) fn rebuild_locked(
                 election_only: false,
                 election_cache: None,
                 prefetch_ledger: false,
-                allow_unsealed_sources: chosen,
                 cancel: cancel.clone(),
                 withhold_session_health: false,
                 restore_prefixes: true,
             },
         )
         .map_err(|error| format!("store {name:?}: {error}"))?;
-        if chosen {
-            retire_unsealed_sources(
-                &mut store,
-                entry.adapter,
-                &entry.runtime,
-                &report,
-                instrument,
-            )
-            .map_err(|error| format!("store {name:?}: {error}"))?;
-        } else {
-            Enrollment::validate_rebuild_sources(
-                &policy,
-                &mut store,
-                entry.adapter,
-                &entry.runtime,
-                &report,
-                instrument,
-            )
-            .map_err(|error| format!("store {name:?}: {error}"))?;
-        }
-        if report.hard_errors > 0 {
-            return Err(format!(
-                "store {name:?}: {}: {} hard errors during replay",
-                entry.adapter.kind(),
-                report.hard_errors
-            ));
-        }
-        if report.torn_segments > 0 {
-            return Err(format!(
-                "store {name:?}: {}: ledger changed or tore during replay",
-                entry.adapter.kind()
-            ));
-        }
+        settle_unreplayed(
+            &format!("store {name:?}: {}", entry.adapter.kind()),
+            &mut store,
+            entry.adapter,
+            &entry.runtime,
+            &report,
+            instrument,
+        )
+        .map_err(|error| format!("store {name:?}: {error}"))?;
         // The replay leaves each cursor without the native tail of its file,
         // which only the file can give; a cursor without one is read again
         // from its first byte at the next start, and its records written to
@@ -259,34 +213,9 @@ pub(crate) fn rebuild_locked(
     Ok(rebuilt)
 }
 
-/// The raw-only sources of a runtime read under a selection that is not
-/// plain, after its replay: one whose path has an active generation keeps
-/// it, as the plain check keeps it; one never sealed is a capture the
-/// selection retired, and its generation is reserved again (its prefix stays
-/// unsealed and nothing of it is activated), as a folder policy retires an
-/// excluded session's.
-fn retire_unsealed_sources(
-    store: &mut Store,
-    adapter: &dyn AgentAdapter,
-    runtime: &RuntimeRow,
-    report: &RebuildReport,
-    instrument: &Instrument,
-) -> Result<(), String> {
-    for (path, (generation, source)) in &report.unsealed_sources {
-        let cursor = rosetta_store::queries::cursor_state(store.conn(), &runtime.id, path)
-            .map_err(|error| format!("reading rebuilt cursor: {error}"))?;
-        if cursor.is_some_and(|cursor| cursor.active_generation > 0) {
-            continue;
-        }
-        reserve_retired_generation(adapter, runtime, store, source, *generation, instrument)
-            .map_err(|error| format!("retiring {path} generation: {error}"))?;
-    }
-    Ok(())
-}
-
-/// Whether the projection at `db` holds any session. A missing file holds
-/// none; one that cannot be read is an error, never "none".
-fn holds_a_session(db: &Path) -> Result<bool, String> {
+/// Whether the projection at `db` holds any session, or any of `runtime`. A
+/// missing file holds none; one that cannot be read is an error, never "none".
+pub(crate) fn holds_a_session(db: &Path, runtime: Option<&str>) -> Result<bool, String> {
     if !db.is_file() {
         return Ok(false);
     }
@@ -305,9 +234,11 @@ fn holds_a_session(db: &Path) -> Result<bool, String> {
     if !table {
         return Ok(false);
     }
-    conn.query_row("SELECT EXISTS (SELECT 1 FROM session LIMIT 1)", [], |row| {
-        row.get(0)
-    })
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM session WHERE runtime_id = ?1 OR ?1 IS NULL)",
+        [runtime],
+        |row| row.get(0),
+    )
     .map_err(|error| format!("reading the sessions of {}: {error}", db.display()))
 }
 

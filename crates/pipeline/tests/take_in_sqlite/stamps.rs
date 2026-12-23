@@ -53,6 +53,14 @@ fn a_copy_batches_unchanged_members_and_flushes_before_a_replacement() {
             [],
         )
         .unwrap();
+    // Written a while ago, not in the last second.
+    let written = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(world.root.join("agent.db"))
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
     let report = refresh(&world, &mut run, &files, &plain()).unwrap();
     // 128 unchanged, one unchanged, one replacement, then one unchanged.
     assert_eq!(report.batches, 4);

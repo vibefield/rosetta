@@ -23,7 +23,7 @@ use crate::StoreError;
 
 use super::rows::{
     BULK_MAINTENANCE, BucketKey, apply_reconciled_tool_message, flush_session_touches,
-    touch_session, update_reconciled_tool,
+    set_row_aside, touch_session, update_reconciled_tool, update_tool,
 };
 use super::usage_claims::{RowUsage, apply_row_usage};
 use super::{ApplyStats, Batch, SourceMode, SourceWrite, apply_op, profile_ordinal_lookup};
@@ -484,7 +484,6 @@ fn note_session_touch(touches: &mut BTreeMap<String, i64>, session_id: &str, at:
 #[derive(Debug)]
 struct ExistingToolOpener {
     message_id: i64,
-    timeline_id: String,
     tool: ToolInteraction,
 }
 
@@ -536,14 +535,7 @@ fn load_existing_openers(
                 ),
             });
         }
-        result.insert(
-            key,
-            ExistingToolOpener {
-                message_id,
-                timeline_id,
-                tool,
-            },
-        );
+        result.insert(key, ExistingToolOpener { message_id, tool });
     }
     Ok(result)
 }
@@ -553,22 +545,10 @@ fn resolve_tool<'f>(
     tool: &mut ToolInteraction,
     updates: impl IntoIterator<Item = (&'f EvidenceOrder, &'f ToolUpdatePatch)>,
 ) -> Result<(), StoreError> {
-    tool.validate()
-        .map_err(|error| StoreError::ProjectionInvalid {
-            message: format!(
-                "invalid cold tool opener for {}/{}: {error}",
-                key.session_id, key.correlation_key
-            ),
-        })?;
     let mut state = ToolFoldState::default();
+    let named = (key.session_id.as_str(), key.correlation_key.as_str());
     for (evidence, patch) in updates {
-        tool.apply_patch(&mut state, patch, evidence)
-            .map_err(|error| StoreError::ProjectionInvalid {
-                message: format!(
-                    "invalid cold tool update for {}/{}: {error}",
-                    key.session_id, key.correlation_key
-                ),
-            })?;
+        update_tool(tool, &mut state, patch, evidence, named)?;
     }
     Ok(())
 }
@@ -612,8 +592,6 @@ pub(crate) struct BulkReconciliationPlan {
     session_touches: BTreeMap<String, i64>,
     tool_activity: BTreeMap<ToolKey, (i64, i64)>,
     folded_usage: u64,
-    /// Of `folded_usage`, the records carrying a response identity.
-    unclaimed_usage: u64,
     usage_seen: BTreeSet<UsageKey>,
     unmatched_usage: BTreeMap<UsageKey, BufferedTail>,
 }
@@ -639,7 +617,6 @@ pub(crate) fn apply_plan(
     stats.tool_results_merged = plan.matched_updates;
     stats.tool_results_unmatched = plan.unmatched_updates;
     stats.usage_applied = plan.folded_usage;
-    stats.usage_identities_unclaimed = plan.unclaimed_usage;
     stats.profile.bulk_tool_rows_reconciled =
         plan.messages.len().saturating_add(plan.existing.len()) as u64;
 

@@ -10,7 +10,8 @@ use rosetta_core::{IngestOp, fold};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::raw::transcript::RecordedUsage;
+use crate::names;
+use crate::raw::transcript::{AssistantLine, RecordedUsage};
 
 /// A usage subset (thinking inside output, 1-hour writes inside the cache
 /// creation total) larger than the total that contains it.
@@ -77,8 +78,9 @@ pub(crate) fn fingerprint(tokens: &TokenSnapshot) -> u64 {
 /// How final a streamed usage snapshot is. Claude Code writes one record per
 /// content block, each repeating the response's usage; early records carry a
 /// placeholder output (1–99 tokens) and only the final record — non-null
-/// `stop_reason`, the `speed` key — the response's real usage. A later
-/// placeholder never replaces a more final snapshot (RESEARCH_PLAN §5.13).
+/// `stop_reason` — the response's real usage. The `speed` key says nothing:
+/// writers from 2.1.299 put it on every record. A later placeholder never
+/// replaces a more final snapshot (RESEARCH_PLAN §5.13).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct UsageRank {
     pub(crate) final_record: bool,
@@ -116,7 +118,7 @@ pub(crate) fn streams_placeholder_output(version: &str) -> bool {
     parse_version(version).is_none_or(|version| version >= PLACEHOLDER_OUTPUT_WRITER)
 }
 
-fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.trim().split('.');
     let mut component = || -> Option<u64> {
         let digits: String = parts
@@ -142,6 +144,24 @@ pub(crate) fn response_identity(message_id: &str, request_id: Option<&str>) -> O
         Some(request_id) => format!("{message_id}:{request_id}"),
         None => message_id.to_owned(),
     })
+}
+
+/// Whether the line at `path` is a copy of another session's reply
+/// (ARCHITECTURE §4.1.3, counting rule 2). A fork opens with its origin's
+/// lines, and its folder holds copies of its origin's subagent files; every
+/// such line names the session that made it, so no other file is needed. The
+/// reply counts there, and nothing here: neither its tokens nor a missing
+/// output. A subagent's own lines carry the id of the root whose folder holds
+/// its file; a main transcript's carry their own session's.
+pub(crate) fn is_copy(line: &AssistantLine, path: Option<&str>) -> bool {
+    let copied_from = || line.forked_from.as_ref()?.get("sessionId")?.as_str();
+    let maker = line
+        .request_session_id
+        .as_deref()
+        .or_else(copied_from)
+        .unwrap_or(&line.session_id);
+    let holder = path.and_then(names::subagent_root);
+    maker != holder.unwrap_or(&line.session_id)
 }
 
 /// What one assistant record contributes to its response's usage: the fact

@@ -237,6 +237,8 @@ fn exhausted_ready_budget_requests_another_pass_until_the_queue_is_empty() {
         &ClaudeCodeAdapter,
         events,
         LiveOptions {
+            // Too long for a look at the files themselves: only hints count.
+            tick: Duration::from_secs(60),
             max_coalesced: 1,
             ..hot_live()
         },
@@ -488,6 +490,30 @@ fn poll_fallback_catches_silent_appends() {
             .len(),
         1
     );
+}
+
+#[test]
+fn a_file_its_agent_keeps_open_is_read_without_a_hint_or_a_poll() {
+    // macOS reports a written file when it is closed, and Codex keeps its
+    // rollout open as long as the session runs.
+    let adapter = &ClaudeCodeAdapter;
+    let mut h = backfilled_harness();
+    let target = h.files[0].clone();
+    let mut runner = runner(&mut h, adapter, ScriptedEvents::default(), hot_live());
+    for (written, text) in ["first line while open", "second line while open"]
+        .into_iter()
+        .enumerate()
+    {
+        append_user_line(
+            &h.root.join(&target.relative_path),
+            &target.native_session_id,
+            text,
+        );
+        runner.tick(&mut h.store, &h.instrument).unwrap();
+        let report = runner.report();
+        assert_eq!((report.events, report.polls), (0, 0));
+        assert_eq!(report.stream.stats.messages_inserted, written as u64 + 1);
+    }
 }
 
 #[test]

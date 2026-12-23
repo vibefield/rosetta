@@ -412,6 +412,13 @@ pub struct AssistantLine {
     /// Keyed by tool_use id — kept raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_ingest_context: Option<Value>,
+    /// The session that made the reply, on a line copied from another
+    /// session (writers from 2.1.330); no other line has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_session_id: Option<String>,
+    /// The record a fork copied this line from: `sessionId`, `messageUuid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<Value>,
     #[serde(flatten)]
     pub unknown: Unknown,
 }

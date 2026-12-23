@@ -28,6 +28,10 @@ pub fn fixture(name: &str) -> PathBuf {
         .join("claude-config")
 }
 
+/// Copies a tree, each file last written a minute ago. A database written
+/// within the last second goes by a time that is not its own yet
+/// (`rosetta_capture::settled_ms`), so two reads of a copy made just now could
+/// keep different times.
 pub fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     let mut entries = std::fs::read_dir(from)
@@ -41,7 +45,10 @@ pub fn copy_tree(from: &Path, to: &Path) {
         if source.is_dir() {
             copy_tree(&source, &destination);
         } else {
-            std::fs::copy(source, destination).unwrap();
+            std::fs::copy(source, &destination).unwrap();
+            let written = std::time::SystemTime::now() - Duration::from_secs(60);
+            let file = File::options().write(true).open(&destination).unwrap();
+            file.set_modified(written).unwrap();
         }
     }
 }
@@ -484,6 +491,25 @@ pub fn projection_native_sessions(db: &Path) -> Vec<String> {
         .query_map([], |row| row.get(0))
         .unwrap()
         .collect::<Result<Vec<String>, _>>()
+        .unwrap()
+}
+
+/// The text of every message a projection holds, by session, in its order.
+pub fn projection_messages(db: &Path) -> Vec<(String, Option<String>)> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT s.native_session_id, m.content
+             FROM message m JOIN session s ON s.id = m.session_id
+             ORDER BY s.native_session_id, m.ordinal",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
         .unwrap()
 }
 

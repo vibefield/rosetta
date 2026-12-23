@@ -7,8 +7,8 @@
 //! the published ledger replays the same rows. A resumed build meets the same
 //! loss as a raw-only generation in its staged ledger whose file no longer
 //! reads into the roster. [`activate_stopped_source`] closes it exactly so,
-//! from the staged frames, which is what keeps that archive rebuildable:
-//! `rebuild` refuses a raw-only source it cannot prove retired.
+//! from the staged frames, which is what keeps those rows through a
+//! `rebuild`: it leaves a raw-only source out.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -20,7 +20,7 @@ use rosetta_core::rows::RuntimeRow;
 use rosetta_store::{SourceMode, Store, queries};
 
 use super::{
-    AdmissionScan, FileReplay, RebuildOptions, RebuildReport, flush_chunk, open_file,
+    AdmissionScan, FileReplay, Opening, RebuildOptions, RebuildReport, flush_chunk, open_file,
     over_projection_limit, quarantined_record,
 };
 use crate::PipelineError;
@@ -92,7 +92,10 @@ pub fn activate_stopped_source(
                     // record, exactly as the ledger-order replay decides it.
                     let admission = admission.get_or_insert_with(|| {
                         let mut scan = AdmissionScan::default();
-                        scan.observe(adapter, &raw, generation, start_offset, &payload);
+                        if start_offset == 0 {
+                            let opening = Opening::read(adapter, &runtime.id, &raw, &payload);
+                            scan.note(&raw, generation, opening);
+                        }
                         scan.finish(&BTreeMap::from([(
                             path.clone(),
                             (generation, source.clone()),

@@ -274,7 +274,6 @@ fn resume(home: &Path, ledger_dir: &Path, opts: &IngestOptions) -> BTreeMap<Stri
             &instrument,
             RebuildOptions {
                 flush_reconciliation: false,
-                allow_unsealed_sources: true,
                 ..RebuildOptions::default()
             },
         )
@@ -363,7 +362,6 @@ fn an_interrupted_pooled_ledger_resumes_like_the_serial_one() {
         &Instrument::new(),
         RebuildOptions {
             flush_reconciliation: false,
-            allow_unsealed_sources: true,
             ..RebuildOptions::default()
         },
     )
@@ -445,7 +443,6 @@ fn an_interrupted_zstd_frames_ledger_resumes_like_the_plain_one() {
         &Instrument::new(),
         RebuildOptions {
             flush_reconciliation: false,
-            allow_unsealed_sources: true,
             ..RebuildOptions::default()
         },
     )

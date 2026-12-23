@@ -9,9 +9,10 @@ mod support;
 use std::path::Path;
 
 use serde_json::json;
+use support::ledger::{half_read, only_runtime, raw_records, torn};
 use support::stores::{
     BASIC_SESSION, Home, TOOL_SESSION, append_picture_and_long_text, copy_tree,
-    projection_native_sessions, store_members, succeeded, transcript,
+    projection_messages, projection_native_sessions, store_members, succeeded, transcript,
 };
 
 fn every_store_live(stores: &serde_json::Value) -> bool {
@@ -343,6 +344,173 @@ fn the_start_after_a_rebuild_reads_no_codex_rollout_again_where_it_is_kept() {
         );
         assert_eq!(ledger_files(&folder), files, "archived {archived}");
     }
+}
+
+/// A record the adapter cannot read is in the ledger for good. Codex writes
+/// one: a tool's output that names no call. Refusing it would keep the store
+/// closed at every start, so its rebuild goes past it, as its first build did.
+#[test]
+fn a_store_with_a_record_no_reader_understands_rebuilds() {
+    let home = Home::new();
+    let root = home.path().join("roots/codex");
+    copy_tree(&codex_fixture(), &root);
+    let file = rollout(&root).unwrap();
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    let unread = json!({
+        "timestamp": "2026-12-12T18:07:34.000Z",
+        "type": "response_item",
+        "payload": { "type": "function_call_output", "id": "fco_1", "name": "wait", "output": "done" },
+    });
+    text.push_str(&format!("{unread}\n"));
+    std::fs::write(&file, text).unwrap();
+    home.write_record(json!([
+        { "name": "beta", "sources": [{ "kind": "codex", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    let db = home.store("beta").join("store.db");
+    let held = projection_native_sessions(&db);
+    assert_eq!(held.len(), 1);
+
+    let current = schema_version(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", current - 1)
+        .unwrap();
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(schema_version(&db), current);
+    assert_eq!(projection_native_sessions(&db), held);
+}
+
+/// A store of two sessions, `BASIC_SESSION` and `TOOL_SESSION`, built whole:
+/// the agent's root and the store's folder.
+fn two_sessions(home: &Home) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = home.root("other", &["basic-chat", "tool-use"]);
+    home.write_record(json!([
+        { "name": "beta", "sources": [{ "kind": "claude-code", "root": root }] },
+    ]));
+    succeeded(&home.serve_once(&[]));
+    (root, home.store("beta"))
+}
+
+/// Start the daemon on a store whose projection is another version's: it
+/// rebuilds the store, then reads what its files hold beyond the ledger.
+fn start_after_an_update(home: &Home, folder: &Path) {
+    let db = folder.join("store.db");
+    let current = schema_version(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", current - 1)
+        .unwrap();
+    succeeded(&home.serve_once(&[]));
+    assert_eq!(schema_version(&db), current);
+}
+
+/// A daemon that quit while it read a file for the first time leaves records
+/// with no seal. The rebuild shows nothing of them, and the start after it
+/// reads the file from its first byte.
+#[test]
+fn a_store_with_a_source_still_being_read_rebuilds_and_then_reads_it() {
+    let home = Home::new();
+    let (_, folder) = two_sessions(&home);
+    let db = folder.join("store.db");
+    let whole = projection_messages(&db);
+    half_read(&only_runtime(&folder.join("store.ledger")), TOOL_SESSION);
+
+    let mut read = whole.clone();
+    read.retain(|(session, _)| session == BASIC_SESSION);
+    assert!(!read.is_empty() && read.len() < whole.len());
+    let said = succeeded(&rebuild_store(&home, "beta"));
+    assert!(
+        said.contains("tolerated interrupted first reads (unsealed_sources=1)"),
+        "{said}"
+    );
+    assert_eq!(projection_messages(&db), read);
+
+    start_after_an_update(&home, &folder);
+    assert_eq!(projection_messages(&db), whole);
+}
+
+/// A kill can cut the ledger's last record. The rebuild replays every record
+/// before it, and the start after it reads on from the last whole one: only
+/// the cut record is read again.
+#[test]
+fn a_store_with_a_torn_ledger_rebuilds_and_reads_on_from_its_last_whole_record() {
+    let home = Home::new();
+    let (root, folder) = two_sessions(&home);
+    let db = folder.join("store.db");
+    let mut whole = projection_messages(&db);
+    let end = 1 + whole
+        .iter()
+        .rposition(|(session, _)| session == TOOL_SESSION)
+        .unwrap();
+    whole.splice(
+        end..end,
+        ["written whole", "cut short"].map(|text| (TOOL_SESSION.into(), Some(text.into()))),
+    );
+    let ledger = only_runtime(&folder.join("store.ledger"));
+    torn(&ledger, &transcript(&root, TOOL_SESSION));
+    let held = raw_records(&ledger, TOOL_SESSION).len();
+
+    start_after_an_update(&home, &folder);
+    assert_eq!(projection_messages(&db), whole);
+    assert_eq!(raw_records(&ledger, TOOL_SESSION).len(), held + 1);
+}
+
+/// A rebuild that was killed leaves the file it built in, as large as the
+/// store. The next one clears it, whatever its name ends in, and nothing else.
+#[test]
+fn a_rebuild_clears_what_a_killed_one_left() {
+    let home = Home::new();
+    let (_, folder) = two_sessions(&home);
+    let ends = [".sqlite", ".sqlite-wal", ".sqlite-shm"];
+    let left = ends.map(|end| folder.join(format!(".rosetta-rebuild-0a1B2c{end}")));
+    let other = folder.join("rosetta-rebuild-notes.sqlite");
+    for path in left.iter().chain([&other]) {
+        std::fs::write(path, "half a store").unwrap();
+    }
+
+    start_after_an_update(&home, &folder);
+    assert_eq!(left.each_ref().map(|path| path.exists()), [false; 3]);
+    assert!(other.exists());
+}
+
+/// The ledger can be the only copy: the agent's files are gone, and one was
+/// still being read. The store opens with everything else in it, and the
+/// ledger keeps what was read of that one.
+#[test]
+fn a_store_whose_files_are_gone_opens_with_everything_its_ledger_holds_whole() {
+    let home = Home::new();
+    let (root, folder) = two_sessions(&home);
+    let db = folder.join("store.db");
+    let ledger = only_runtime(&folder.join("store.ledger"));
+    let mut read = projection_messages(&db);
+    read.retain(|(session, _)| session == BASIC_SESSION);
+    assert!(!read.is_empty());
+    half_read(&ledger, TOOL_SESSION);
+    for session in [BASIC_SESSION, TOOL_SESSION] {
+        std::fs::rename(transcript(&root, session), home.path().join(session)).unwrap();
+    }
+
+    start_after_an_update(&home, &folder);
+    assert_eq!(projection_messages(&db), read);
+    assert_eq!(raw_records(&ledger, TOOL_SESSION).len(), 1);
+}
+
+/// The tail a rebuild gives a cursor only saves a read: a file it cannot open
+/// keeps the cursor the replay wrote, and refuses nothing.
+#[cfg(unix)]
+#[test]
+fn a_store_with_a_file_it_cannot_open_rebuilds() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let (root, folder) = two_sessions(&home);
+    let db = folder.join("store.db");
+    let whole = projection_messages(&db);
+    let closed = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(transcript(&root, TOOL_SESSION), closed).unwrap();
+
+    succeeded(&rebuild_store(&home, "beta"));
+    assert_eq!(projection_messages(&db), whole);
 }
 
 /// With the daemon down, `rosettad rebuild --store` rebuilds one store from

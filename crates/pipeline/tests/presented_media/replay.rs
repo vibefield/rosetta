@@ -152,10 +152,7 @@ fn sent_files_are_captured_shown_as_assets_and_replayed_by_every_entry_point() {
         &staged_dir,
         &mut stopped,
         &instrument,
-        RebuildOptions {
-            allow_unsealed_sources: true,
-            ..RebuildOptions::default()
-        },
+        RebuildOptions::default(),
     )
     .unwrap();
     assert!(attachments(&stopped, &session).is_empty());

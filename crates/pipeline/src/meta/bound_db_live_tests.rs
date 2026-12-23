@@ -343,3 +343,88 @@ fn a_named_session_its_own_row_leaves_out_is_no_owner_whose_database_is_admitted
     // the names admit.
     assert!(keeps_database(&STORED, "own/a.db", &found));
 }
+
+/// A runner that is told once that `a`'s own database changed, and has only
+/// its own looks from then on.
+fn told_once(
+    world: &World,
+    runtime: &RuntimeRow,
+    store: &mut Store,
+    instrument: &Instrument,
+) -> LiveRunner<'static> {
+    LiveRunner::start(
+        &STORED,
+        runtime.clone(),
+        world.root.clone(),
+        Box::new(ScriptedEvents::new([Some(SourceEvent::Changed(
+            "own/a.db".into(),
+        ))])),
+        store,
+        IngestOptions::default(),
+        LiveOptions {
+            poll_interval: Duration::from_secs(3600),
+            ..at_once()
+        },
+        instrument,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_database_its_agent_keeps_open_is_read_without_a_hint_or_a_poll() {
+    // With a write-ahead log a write moves only the log, and macOS reports
+    // neither file while the agent holds them open.
+    let world = World::new();
+    let runtime = runtime();
+    let instrument = Instrument::new();
+    let mut store = Store::open_in_memory().unwrap();
+    world.owned("a");
+    let agent = own_message(&world, 100, "own first");
+    agent.pragma_update(None, "journal_mode", "wal").unwrap();
+    let mut runner = told_once(&world, &runtime, &mut store, &instrument);
+    runner.tick(&mut store, &instrument).unwrap();
+    assert_eq!(messages(&store, &runtime, "a"), ["own first"]);
+    let admissions = runner.report().admissions;
+
+    agent
+        .execute(
+            "INSERT INTO messages (id, session, body) VALUES (101, 'a', 'own second')",
+            [],
+        )
+        .unwrap();
+    runner.tick(&mut store, &instrument).unwrap();
+    assert_eq!(messages(&store, &runtime, "a"), ["own first", "own second"]);
+    let report = runner.into_report();
+    assert_eq!((report.events, report.polls), (1, 0));
+    assert_eq!(report.admissions, admissions, "it is one session's own");
+}
+
+#[test]
+fn a_database_read_right_after_a_write_is_read_once_more() {
+    // SQLite syncs a commit to its log before any reader can see it, so a
+    // read in between finds the old content under the new size and time.
+    // Here the content changes under a size and a time that stay.
+    let world = World::new();
+    let runtime = runtime();
+    let instrument = Instrument::new();
+    let mut store = Store::open_in_memory().unwrap();
+    world.owned("a");
+    let agent = own_message(&world, 100, "own first");
+    let mut runner = told_once(&world, &runtime, &mut store, &instrument);
+    let written = std::time::SystemTime::now();
+    let database = std::fs::File::options()
+        .write(true)
+        .open(world.root.join("own/a.db"))
+        .unwrap();
+    database.set_modified(written).unwrap();
+    runner.tick(&mut store, &instrument).unwrap();
+    assert_eq!(messages(&store, &runtime, "a"), ["own first"]);
+
+    agent
+        .execute("UPDATE messages SET body = 'own other' WHERE id = 100", [])
+        .unwrap();
+    database.set_modified(written).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    runner.tick(&mut store, &instrument).unwrap();
+    assert_eq!(messages(&store, &runtime, "a"), ["own other"]);
+}

@@ -13,7 +13,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::OpenFlags;
 use rusqlite::backup::{Backup, StepResult};
@@ -78,9 +78,9 @@ pub fn sqlite_file_status(path: &Path) -> Result<SqliteFileStatus, CaptureError>
     }
 }
 
-/// Diagnostic metadata for a database file set (db + -wal). It is retained in
-/// checkpoints for observability only; equality is never treated as content
-/// identity or as proof that a snapshot is stable.
+/// The sizes and times of a database file set (db + -wal), retained in
+/// checkpoints: a pass without an audit budget reads nothing while they are
+/// the ones its last read was made under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbStamp(String);
 
@@ -94,7 +94,28 @@ impl DbStamp {
     }
 }
 
-/// Stat the database file set. `None` if the main db file is missing.
+/// How long a write must lie back before the files' times prove what a read
+/// saw. SQLite syncs a commit to its log before any reader can see it, so a
+/// read in between finds the old content under the new size and time.
+const SETTLED_MS: i64 = 1_000;
+
+/// `modified_ms`, or, while that lies less than a second back, the moment it
+/// will have settled. No file shows that time once the moment has come, so
+/// what was read under it is read once more.
+pub fn settled_ms(modified_ms: i64) -> i64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64);
+    let settled = modified_ms + SETTLED_MS;
+    if (modified_ms..settled).contains(&now) {
+        settled
+    } else {
+        modified_ms
+    }
+}
+
+/// Stat the database file set, its times as [`settled_ms`] gives them.
+/// `None` if the main db file is missing.
 pub fn db_stamp(db_path: &Path) -> Result<Option<DbStamp>, CaptureError> {
     let mut parts = Vec::new();
     for path in [db_path.to_path_buf(), wal_path(db_path)] {
@@ -103,7 +124,7 @@ pub fn db_stamp(db_path: &Path) -> Result<Option<DbStamp>, CaptureError> {
                 parts.push(format!(
                     "{}:{}",
                     metadata.len(),
-                    crate::discovery::modified_ms(&metadata)
+                    settled_ms(crate::discovery::modified_ms(&metadata))
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

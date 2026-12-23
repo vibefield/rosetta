@@ -73,6 +73,7 @@ pub struct LiveRunner<'a> {
     admission_sources: AdmissionSources,
     ledger: Option<Ledger>,
     last_poll: Instant,
+    last_look: Instant,
     report: LiveReport,
     /// Physical paths that back virtual sources (databases, documents), by
     /// the (size, modified) the last poll saw. A physical file's PRESENCE is
@@ -95,6 +96,7 @@ pub struct LiveRunner<'a> {
 mod evidence;
 mod hints;
 mod known;
+mod open;
 mod reselect;
 
 pub use evidence::PollEvidence;
@@ -177,6 +179,7 @@ impl<'a> LiveRunner<'a> {
             admission_sources: AdmissionSources::default(),
             ledger,
             last_poll: Instant::now(),
+            last_look: Instant::now(),
             report: LiveReport::default(),
             physical_seen: BTreeMap::new(),
             evidence: HashMap::new(),
@@ -520,6 +523,9 @@ impl<'a> LiveRunner<'a> {
             }
         }
 
+        if !force_poll {
+            self.look(&mut changed);
+        }
         if poll_due && !force_poll && (!changed.is_empty() || needs_admission) {
             // The stat poll walks and stats every source of the root. What
             // the watcher nominated commits first, so a hinted line never
@@ -585,11 +591,10 @@ impl<'a> LiveRunner<'a> {
             instrument.time(Metric::LiveAdmitNanos, || {
                 self.admit(store, &mut changed, instrument)
             })?;
-        } else if !changed.is_empty() {
-            self.restat(&changed);
         }
 
         if !changed.is_empty() {
+            self.restat(&changed);
             let mut subset: Vec<SessionFile> = self
                 .files
                 .iter()
@@ -945,12 +950,10 @@ impl<'a> LiveRunner<'a> {
     /// reflect the present, and deletions surface as Missing in the tailer.
     fn restat(&mut self, changed: &BTreeSet<String>) {
         for file in &mut self.files {
-            if !changed.contains(&file.relative_path) {
-                continue;
-            }
-            if let Ok(metadata) = std::fs::metadata(self.root.join(&file.relative_path)) {
-                file.size = metadata.len();
-                file.modified_ms = rosetta_capture::discovery::modified_ms(&metadata);
+            if changed.contains(&file.relative_path)
+                && let Some(now) = open::stat(self.adapter, &self.root, file)
+            {
+                (file.size, file.modified_ms) = now;
             }
         }
     }

@@ -749,6 +749,20 @@ pub fn session_stream_state(
         .map(|state| parse_state(&state)))
 }
 
+/// The parent and the root a subagent's session stands under.
+pub fn session_family(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<(Option<String>, String)>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT parent_session_id, root_session_id FROM session
+             WHERE id = ?1 AND root_session_id != id",
+        )?
+        .query_row(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?)
+}
+
 /// The statement [`session_stream_states`] runs.
 pub(crate) const RUNTIME_STREAM_STATES: &str =
     "SELECT id, stream_state FROM session WHERE runtime_id = ?1";

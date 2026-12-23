@@ -52,7 +52,10 @@ impl AgentAdapter for GrokAdapter {
         // renditions made after import (2026-11-01): legacy bundle refs stay
         // valid, so re-streaming every source is not worth it; a rebuild
         // converts them (docs/ARCHITECTURE.md).
-        13
+        // 14: a copied turn carries no usage; its event id names the session
+        // that made it. A turn that took subagents in is a reading of a
+        // counter over them, not a request.
+        14
     }
 
     /// Every file of a session is in a folder named after it, and a
@@ -126,6 +129,7 @@ impl AgentAdapter for GrokAdapter {
                 ops: Vec::new(),
                 session_id: Some(summary.info.id),
                 root_session_id: None,
+                own_part: false,
                 role: parent_session_id.as_ref().map(|_| SessionRole::Subagent),
                 parent_session_id,
                 delegation: None,
@@ -159,6 +163,7 @@ impl AgentAdapter for GrokAdapter {
             parent_session_id: None,
             delegation: None,
             root_session_id: None,
+            own_part: false,
             role: None,
             cwd: None,
             project: None,
@@ -275,6 +280,7 @@ fn skim_subagent(stat: &FileStat, document: &[u8]) -> SkimResult {
         parent_session_id: Some(parent.clone()),
         delegation: None,
         root_session_id: Some(parent.clone()),
+        own_part: false,
         role: Some(SessionRole::Subagent),
         cwd: nonempty(meta.child_cwd),
         project: Some(ProjectHint::SameAsSession {

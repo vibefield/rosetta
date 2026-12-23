@@ -13,6 +13,7 @@ use std::time::Instant;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use rosetta_core::IngestOp;
+use rosetta_core::fold::hour_bucket;
 use rosetta_core::rows::{FileEditRow, GitCommitRow, Ms, PlanRow, TaskRow};
 use rosetta_core::{TimelineBody, ToolAction, WorkflowJournalObservation, WorkflowRun};
 
@@ -104,12 +105,6 @@ pub struct ApplyStats {
     /// Approximate resident bytes of the usage owner index after this apply:
     /// a gauge, so merging keeps the larger value.
     pub usage_owner_bytes: u64,
-    /// Usage records carrying a response identity that the cold fold merged
-    /// straight onto their dated tool row, so they never reached
-    /// `UsageOwners`: neither registered nor checked for a copy. Records, not
-    /// rows: each of a row's successive snapshots counts. Counted only; live
-    /// ingest claims the same records (ARCHITECTURE §4.1.3, counting rule 2).
-    pub usage_identities_unclaimed: u64,
     pub drift_recorded: u64,
     /// Distinct session/hour/model keys rebuilt after the batch. This remains
     /// bounded by changed buckets, not changed messages.
@@ -210,7 +205,6 @@ impl ApplyStats {
         self.usage_displaced_sessions
             .extend(batch.usage_displaced_sessions.iter().cloned());
         self.usage_owner_bytes = self.usage_owner_bytes.max(batch.usage_owner_bytes);
-        self.usage_identities_unclaimed += batch.usage_identities_unclaimed;
         self.drift_recorded += batch.drift_recorded;
         self.bucket_rebuilds += batch.bucket_rebuilds;
         self.source_sweeps += batch.source_sweeps;
@@ -255,6 +249,23 @@ impl ApplyProfile {
 
 fn elapsed_nanos(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Go on without what the store refuses: a row whose place is taken, a tool's
+/// result stamped before its call. The file says the same at every start, so
+/// an error would keep the daemon down for good. The log names it and says
+/// why; the raw ledger keeps the record.
+fn set_aside(
+    written: Result<(), StoreError>,
+    what: std::fmt::Arguments<'_>,
+) -> Result<(), StoreError> {
+    match written {
+        Err(error) if error.is_refusal() => {
+            eprintln!("rosetta store: {what} is set aside: {error}");
+            Ok(())
+        }
+        written => written,
+    }
 }
 
 fn profile_other<T>(
@@ -727,13 +738,13 @@ fn remove_cursor_projection(
         let old_samples = {
             let mut statement = tx.prepare_cached(
                 "SELECT session_id, ts, model FROM session_usage WHERE src_cursor = ?1
-                 UNION ALL SELECT session_id, ts, model FROM session_usage_total WHERE src_cursor = ?1",
+                 UNION ALL SELECT session_id, NULL, NULL FROM session_usage_total WHERE src_cursor = ?1",
             )?;
             statement
                 .query_map(params![cursor_id], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, Ms>(1)?,
+                        row.get::<_, Option<Ms>>(1)?,
                         row.get::<_, Option<String>>(2)?,
                     ))
                 })?
@@ -744,7 +755,7 @@ fn remove_cursor_projection(
                 dirty_buckets,
                 maintenance,
                 &session_id,
-                Some(ts),
+                ts,
                 model.as_deref(),
             );
         }
@@ -1265,7 +1276,16 @@ fn apply_op(
         IngestOp::PresentedMedia(_) => {}
         IngestOp::Runtime(row) => profile_other(stats, || apply_runtime(tx, row))?,
         IngestOp::Project(row) => profile_other(stats, || apply_project(tx, row))?,
-        IngestOp::SessionMeta(row) => profile_other(stats, || apply_session(tx, row))?,
+        IngestOp::SessionMeta(row) => profile_other(stats, || {
+            if let Some(left) = apply_session(tx, row)?
+                && maintenance.buckets
+            {
+                // Its usage is now another tree's: neither total stands.
+                let trees = BTreeMap::from([(left, Ms::MIN), (row.id.clone(), Ms::MIN)]);
+                crate::usage_totals::reconcile_touched(tx, &trees)?;
+            }
+            Ok(())
+        })?,
         IngestOp::SessionTitle(row) => {
             profile_other(stats, || apply_session_title(tx, row, src_cursor))?
         }
@@ -1312,15 +1332,10 @@ fn apply_op(
             effects,
         )?,
         IngestOp::SessionUsageTotals(row) => {
-            for (ts, model) in crate::usage_totals::replace(tx, row, src_cursor)? {
-                mark_bucket(
-                    dirty_buckets,
-                    maintenance,
-                    &row.session_id,
-                    Some(ts),
-                    Some(&model),
-                );
-            }
+            crate::usage_totals::replace(tx, row, src_cursor)?;
+            // No bucket of its own: the mark has the tree's readings held
+            // against its requests again, from the start.
+            mark_bucket(dirty_buckets, maintenance, &row.session_id, None, None);
             stats.usage_applied += 1;
         }
         IngestOp::FileEdit(row) => profile_other(stats, || apply_file_edit(tx, row, src_cursor))?,
@@ -1768,13 +1783,20 @@ fn fold_dirty_buckets(
     stats: &mut ApplyStats,
 ) -> Result<(), StoreError> {
     let started = Instant::now();
+    let mut hours = BTreeSet::new();
+    let mut touched = BTreeMap::<String, Ms>::new();
+    for key in dirty_buckets {
+        let first = touched.entry(key.session_id.clone()).or_insert(key.at);
+        *first = (*first).min(key.at);
+        hours.insert((key.session_id, hour_bucket(key.at), key.model));
+    }
     // Only a single successful insert can reuse the previous recorded sum.
     // The projected batch includes drained late usage. Any such merge, replay,
     // source swap, or other operation keeps the full recomputation below.
     let inserted = match batch.ops.as_slice() {
         [IngestOp::Message(row)]
             if stats.messages_inserted == 1
-                && dirty_buckets.len() == 1
+                && hours.len() == 1
                 && batch
                     .source
                     .as_ref()
@@ -1784,15 +1806,11 @@ fn fold_dirty_buckets(
         }
         _ => None,
     };
-    let sessions: BTreeSet<_> = dirty_buckets
-        .iter()
-        .map(|key| key.session_id.clone())
-        .collect();
-    for key in dirty_buckets {
-        rebuild_bucket(tx, &key.session_id, key.hour_ts, &key.model, inserted)?;
+    for (session_id, hour_ts, model) in &hours {
+        rebuild_bucket(tx, session_id, *hour_ts, model, inserted)?;
         stats.bucket_rebuilds += 1;
     }
-    crate::usage_totals::reconcile_sessions(tx, &sessions)?;
+    crate::usage_totals::reconcile_touched(tx, &touched)?;
     stats.canonical_apply_nanos += elapsed_nanos(started);
     Ok(())
 }

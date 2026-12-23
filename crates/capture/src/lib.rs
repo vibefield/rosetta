@@ -40,7 +40,7 @@ pub use segment_index::{
 };
 pub use sqlite::{
     Bounds, DbReader, DbSnapshot, DbStamp, InPlaceOutcome, ReadStats, ReadTxn, SnapshotOutcome,
-    SqliteFileStatus, db_stamp, is_db_sidecar, open_in_place, open_in_place_bounded,
+    SqliteFileStatus, db_stamp, is_db_sidecar, open_in_place, open_in_place_bounded, settled_ms,
     snapshot as snapshot_db, sqlite_file_status,
 };
 #[cfg(feature = "statement-audit")]

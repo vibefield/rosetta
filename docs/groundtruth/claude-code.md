@@ -354,8 +354,21 @@ have different native ownership and messaging evidence.
   `agent-<id>.meta.json` files carry optional `agentType`, description, name,
   spawnDepth, worktreePath, parentAgentId, model, taskKind, teamName, color,
   planModeRequired, permissionMode, stoppedByUser, isFork, and toolUseId. The
-  enclosing main-session directory proves the owning session; `toolUseId`, when
-  present, is the exact invocation join. Of 4,268 direct worker files, 2,263 have
+  enclosing main-session directory proves the owning session of a transcript, not
+  of a sidecar: a forked session's directory holds unmarked copies of its origin's
+  (2026-12-22: 103 workers have a sidecar in more than one session's directory, 45
+  of them a transcript in only one), so the transcript's first `sessionId` decides.
+- A fork can go on with its origin's worker, and so can the origin. The fork's
+  directory then has its own `agent-<id>.jsonl` with the same id. Of 13,874 workers
+  (2026-12-22) 120 have files in more than one session's directory. In the later
+  directory 58 files (2.1.314 to 2.1.348) open with a copy of what was taken over,
+  whose `sessionId` is the origin's, or with a `fork-context-ref` whose
+  `parentSessionId` is; four (2.1.348) open with a prompt whose `parentUuid` is a
+  record the file does not hold; 62 (2.1.2 to 2.1.5) open with an assistant record
+  and say nothing. Up to 2.1.59 a worker's own first prompt has a `parentUuid` too
+  (257 files), from 2.1.69 none does. A workflow's worker that its own session goes
+  on with has a second file as well (seven), which opens in the middle of a turn.
+  `toolUseId`, when present, is the exact invocation join. Of 4,268 direct worker files, 2,263 have
   no sidecar, so historical linkage cannot depend on the sidecar alone.
 - An ordinary worker is not a write-only one-call/one-result channel. User records
   contain 258 structured `origin.kind=peer` deliveries: 178 worker-to-main and 73
@@ -592,7 +605,8 @@ to Claude Code only where some source reads the whole folder, on the working
 folder each transcript records. A subagent whose parent's transcript is gone is
 still judged on its root: every source of a child names the root (the sidecar
 in the root's folder, the root's own transcript, the `sessionId` of every
-record).
+record). Where they disagree, over a sidecar copied into a fork's folder, the
+child's own transcript is right (§4.1).
 
 POSIX `/Users/me/app` → `-Users-me-app`; Windows `D:\Projects\app` →
 `D--Projects-app` (older builds `D:-Projects-app`). Detection is

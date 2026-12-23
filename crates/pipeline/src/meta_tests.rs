@@ -153,6 +153,24 @@ fn exact_sidecar_parent_outranks_directory_fallback_in_any_order() {
 }
 
 #[test]
+fn a_subagent_belongs_to_its_earliest_transcripts_session_in_any_order() {
+    let transcript = |root, at| session("child", None, Some(root), root, SessionRole::Subagent, at);
+    let (origin, fork) = (transcript("origin", 10), transcript("fork", 20));
+    for order in [[&origin, &fork], [&fork, &origin]] {
+        let mut output = MetaOutput::default();
+        for row in order {
+            output.merge_session(row.clone());
+            output.follow_transcript(row);
+        }
+        // A sidecar's folder says nothing any more.
+        output.merge_session(fork.clone());
+        let child = &output.sessions[0];
+        assert_eq!(child.root_session_id, "origin");
+        assert_eq!(child.parent_session_id.as_deref(), Some("origin"));
+    }
+}
+
+#[test]
 fn child_without_cwd_inherits_only_from_metadata_parent() {
     let mut output = MetaOutput {
         sessions: vec![

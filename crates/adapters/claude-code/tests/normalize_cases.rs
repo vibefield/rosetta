@@ -861,6 +861,35 @@ fn the_final_record_replaces_the_placeholder_with_the_real_output() {
 }
 
 #[test]
+fn a_speed_on_the_first_record_does_not_make_its_output_real() {
+    // Writers from 2.1.299 name the speed on every record of a response, so
+    // only the stop reason says that a record is the last.
+    let served = |output| {
+        let mut usage = usage(100, output, 0);
+        usage["speed"] = json!("standard");
+        Some(usage)
+    };
+    let first = streamed(assistant_record(
+        "msg_speed",
+        "11111111-1111-1111-1111-111111111404",
+        json!([{"type": "text", "text": "partial"}]),
+        served(3),
+    ));
+    let (ops, _) = run(std::slice::from_ref(&first));
+    assert_eq!(usage_ops(&ops)[0].1.output, None);
+
+    let last = assistant_record(
+        "msg_speed",
+        "11111111-1111-1111-1111-111111111405",
+        tool_use("toolu_speed"),
+        served(640),
+    );
+    let (ops, _) = run(&[first, last]);
+    let outputs: Vec<_> = usage_ops(&ops).iter().map(|fact| fact.1.output).collect();
+    assert_eq!(outputs, [None, Some(640)]);
+}
+
+#[test]
 fn an_old_writer_keeps_its_recorded_output() {
     // Through 2.1.7 the writer wrote a progressive count whose last record is
     // the real output, with `stop_reason` null on every record.
@@ -1131,11 +1160,10 @@ fn fast_mode_residency_and_web_searches_are_usage_facts() {
     fast["speed"] = json!("fast");
     fast["inference_geo"] = json!("us");
     fast["server_tool_use"] = json!({"web_search_requests": 3, "web_fetch_requests": 2});
-    // `stop_reason` null: the `speed` key alone marks the final record.
-    let (ops, _) = run(&[streamed(assistant(
+    let (ops, _) = run(&[assistant(
         json!([{"type": "text", "text": "answer"}]),
         Some(fast),
-    ))]);
+    )]);
     let rows = messages(&ops);
     let tokens = row_usage(&ops, &rows[0].timeline_id).unwrap();
     assert_eq!(tokens.service_tier, Some(ServiceTier::Fast));

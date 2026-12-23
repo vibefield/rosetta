@@ -125,6 +125,7 @@ impl AgentAdapter for PiAdapter {
             parent_session_id: parent.clone(),
             delegation: None,
             root_session_id: parent,
+            own_part: false,
             role: Some(SessionRole::Main),
             cwd: (!header.cwd.is_empty()).then_some(header.cwd),
             project: None,

@@ -29,7 +29,9 @@ const ID_B: &str = "msg_B:req_B";
 const ID_C: &str = "msg_C:req_C";
 const ID_D: &str = "msg_D:req_D";
 const ID_E: &str = "msg_E:req_E";
-const IDENTITIES: [&str; 5] = [ID_A, ID_B, ID_C, ID_D, ID_E];
+const ID_F: &str = "msg_F:req_F";
+const ID_G: &str = "msg_G:req_G";
+const IDENTITIES: [&str; 7] = [ID_A, ID_B, ID_C, ID_D, ID_E, ID_F, ID_G];
 
 fn runtime() -> RuntimeRow {
     RuntimeRow {
@@ -130,6 +132,23 @@ fn row(
     IngestOp::project_message(row).pop().unwrap()
 }
 
+fn tool(session_id: &str, name: &str, ordinal: i64, ts: i64, model: Option<&str>) -> IngestOp {
+    let row: MessageRow = serde_json::from_value(serde_json::json!({
+        "timeline_id": format!("{session_id}-{name}"), "session_id": session_id,
+        "ordinal": ordinal, "kind": "tool_use", "ts": ts, "model": model,
+        "attachments": [], "citations": [], "src_offset": ordinal,
+        "tool": {
+            "correlation": {"key": name, "derivation": "native_id"},
+            "native": {"id": name, "name": "Bash"},
+            "status": {"value": "pending", "basis": "request_observed"},
+            "action": {"type": "shell", "command": {"type": "inline", "text": "true"},
+                "source_truncated": false, "background": false}
+        }
+    }))
+    .unwrap();
+    IngestOp::project_message(row).pop().unwrap()
+}
+
 fn usage(
     session_id: &str,
     name: &str,
@@ -212,6 +231,12 @@ fn session_ops(session_id: &str, scale: i64) -> Vec<IngestOp> {
         row(s, "d", 3, Some(T + 1_500), None),
         usage(s, "d", T + 1_500, Some(OPUS), io(70 * scale, 7), ID_D),
         row(s, "d", 3, Some(T + 1_600), Some(SONNET)),
+        // F and G: tool rows, which a cold build writes once with their
+        // usage already on them. G names no model; the usage fills it in.
+        tool(s, "f", 6, T + 1_700, Some(OPUS)),
+        usage(s, "f", T + 1_700, Some(OPUS), io(85 * scale, 8), ID_F),
+        tool(s, "g", 7, T + 1_750, None),
+        usage(s, "g", T + 1_750, Some(SONNET), io(90 * scale, 9), ID_G),
         // Usage no other session copies.
         usage(
             s,
@@ -241,6 +266,7 @@ fn session_ops(session_id: &str, scale: i64) -> Vec<IngestOp> {
         // member's recorded requests: a displacement moves that difference.
         ops.push(IngestOp::SessionUsageTotals(SessionUsageTotals {
             session_id: s.into(),
+            since: T,
             ts: T + 2_000,
             models: vec![ModelUsageTotal {
                 model: OPUS.into(),
@@ -251,6 +277,8 @@ fn session_ops(session_id: &str, scale: i64) -> Vec<IngestOp> {
                 cache_write: 0,
                 web_searches: 0,
                 estimated_pico_usd: None,
+                billed_pico_usd: None,
+                own_requests: None,
             }],
         }));
     }
@@ -437,6 +465,8 @@ fn dropped_on_arrival() -> Dump {
             Some(ORIGIN.into()),
             Some(ORIGIN.into()),
             Some(FORK.into()),
+            Some(ORIGIN.into()),
+            Some(ORIGIN.into()),
         ]
     );
     expected
@@ -497,13 +527,15 @@ fn the_converged_copies_hold_no_usage_and_their_own_stamps() {
         assert_eq!(b[3], Value::Null, "a NULL-time copy stays undated");
         let c = message(&format!("{copy}-c"));
         assert_eq!(c[4], Value::Null, "a model-less copy stays model-less");
+        let g = message(&format!("{copy}-g"));
+        assert_eq!(g[4], Value::Null, "a model-less tool copy stays so");
         let d = message(&format!("{copy}-d"));
         assert_eq!(
             (&d[3], &d[4]),
             (&Value::Integer(T + 1_600), &Value::Text(SONNET.into())),
             "the re-upserted copy keeps the re-upsert's stamp"
         );
-        for name in ["a", "b", "c", "d"] {
+        for name in ["a", "b", "c", "d", "f", "g"] {
             let row = message(&format!("{copy}-{name}"));
             assert!(
                 row[5..].iter().all(|value| *value == Value::Null),
@@ -591,16 +623,16 @@ fn a_copy_landing_first_reports_the_sessions_it_displaced() {
         .flat_map(|&list| lists[list].iter().cloned())
         .collect();
     let (_, stats) = live(&copy_first, StreamState::Streaming);
-    // sub owned A–E first; the fork displaced it, then the origin the fork.
+    // sub owned A–G first; the fork displaced it, then the origin the fork.
     assert_eq!(
         stats.usage_displaced_sessions,
         [FORK, SUB].into_iter().map(str::to_owned).collect()
     );
-    assert_eq!(stats.usage_copies_displaced, 9);
+    assert_eq!(stats.usage_copies_displaced, 13);
     // Every displaced session was readable, so each displacement counts as
-    // visible, and so does each undone row (A–D twice, E once).
-    assert_eq!(stats.usage_displaced_visible, 9);
-    assert_eq!(stats.usage_displaced_visible_rows, 9);
+    // visible, and so does each undone row (E once, the others twice).
+    assert_eq!(stats.usage_displaced_visible, 13);
+    assert_eq!(stats.usage_displaced_visible_rows, 13);
     assert!(stats.usage_owner_bytes > 0);
     // Pending sessions are not readable yet: nothing visible changed.
     let (_, pending) = live(&copy_first, StreamState::Pending);
@@ -799,6 +831,8 @@ fn closed_sources_folded_one_by_one_converge_in_every_source_order() {
             Some(ORIGIN.into()),
             Some(ORIGIN.into()),
             Some(FORK.into()),
+            Some(ORIGIN.into()),
+            Some(ORIGIN.into()),
         ]
     );
 }

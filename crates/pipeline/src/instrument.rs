@@ -99,7 +99,6 @@ pub enum Metric {
     UsageIdentitiesOwned,
     UsageCopiesDropped,
     UsageCopiesDisplaced,
-    UsageIdentitiesUnclaimed,
     UsageVisibleDisplaced,
     UsageOwnerBytes,
     MessageLookupNanos,
@@ -159,7 +158,7 @@ pub enum Metric {
     SqliteFullscanSteps,
 }
 
-const METRIC_COUNT: usize = 110;
+const METRIC_COUNT: usize = 109;
 
 const ALL: [(Metric, &str); METRIC_COUNT] = [
     (Metric::FilesWalked, "files walked"),
@@ -243,10 +242,6 @@ const ALL: [(Metric, &str); METRIC_COUNT] = [
     (Metric::UsageIdentitiesOwned, "usage identities owned"),
     (Metric::UsageCopiesDropped, "usage copies dropped"),
     (Metric::UsageCopiesDisplaced, "usage owners displaced"),
-    (
-        Metric::UsageIdentitiesUnclaimed,
-        "folded tool-row usage records unclaimed",
-    ),
     (Metric::UsageVisibleDisplaced, "visible owners displaced"),
     (Metric::UsageOwnerBytes, "usage owner index peak bytes"),
     (Metric::MessageLookupNanos, "message lookup time"),
@@ -681,10 +676,6 @@ impl Instrument {
         self.add(Metric::UsageIdentitiesOwned, stats.usage_identities_owned);
         self.add(Metric::UsageCopiesDropped, stats.usage_copies_dropped);
         self.add(Metric::UsageCopiesDisplaced, stats.usage_copies_displaced);
-        self.add(
-            Metric::UsageIdentitiesUnclaimed,
-            stats.usage_identities_unclaimed,
-        );
         self.add(Metric::UsageVisibleDisplaced, stats.usage_displaced_visible);
         self.raise(Metric::UsageOwnerBytes, stats.usage_owner_bytes);
         let profile = &stats.profile;

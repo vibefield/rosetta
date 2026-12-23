@@ -32,8 +32,8 @@
 //! - every source the staged ledger left unsealed (`replay.rs`'s unsealed
 //!   map) is settled: the published ledger seals it at or past that
 //!   generation, and no raw generation is left unsealed;
-//! - the published archive rebuilds (`rosettad rebuild`, strict) into the
-//!   clean projection.
+//! - the published archive rebuilds (`rosettad rebuild`) into the clean
+//!   projection.
 //!
 //! A kill that skips the staged ledger's fsync is not observable here: the
 //! sources are unchanged, so the resume's catch-up rereads whatever the
@@ -373,8 +373,8 @@ fn kill_and_resume(corpus: &Corpus, home: &Path, temp: &Path, clean: &Dump) -> O
                 "{}: the published ledger leaves a source unsealed",
                 corpus.name
             );
-            // The archive the resume published rebuilds, strictly, into the
-            // projection it published (`rosettad rebuild`).
+            // The archive the resume published rebuilds into the projection
+            // it published (`rosettad rebuild`).
             let rebuilt = run_dir.join("rebuilt/rosetta.db");
             crate::cmd_rebuild(&[
                 "--db".to_string(),

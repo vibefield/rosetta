@@ -10,9 +10,11 @@ use rosetta_adapter_support::{
 use rosetta_core::rows::{Ms, SessionDelegation, SessionRole, TitleKind};
 use serde_json::Value;
 
+use crate::names::subagent_root;
 use crate::normalize::{self, ClaudeCodeState};
 use crate::spec;
 use crate::time::rfc3339_ms;
+use crate::usage::parse_version;
 
 pub struct ClaudeCodeAdapter;
 
@@ -91,7 +93,10 @@ impl AgentAdapter for ClaudeCodeAdapter {
         // older `favicon` where it names no `icon`. Schema 31 already rebuilds
         // every projection from its ledger, so the bump re-streams nothing
         // more than that rebuild does.
-        41
+        // 42: a copy of another session's reply carries no usage; the line
+        // names the session that made it. Only a stop reason marks a
+        // response's last record, no longer the `speed` key.
+        42
     }
 
     /// Every file a session writes names its tree's root and its own session
@@ -169,6 +174,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
         if stream_id == spec::WORKFLOW_JOURNAL {
             return crate::workflow::skim_journal(stat);
         }
+        // Whose subagent this is, its first record says: until that record is
+        // whole, nothing is said of the file.
+        let own_part = match stream_id {
+            spec::SUBAGENT_TRANSCRIPT => match began_elsewhere(stat, head) {
+                Some(began_elsewhere) => began_elsewhere,
+                None => return SkimResult::default(),
+            },
+            _ => false,
+        };
         let mut skim = Skim::default();
         // The head begins at byte 0, so its first stamped record is the one
         // that OPENED the session — the only honest source for `started_at`.
@@ -205,14 +219,14 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 None,
             ),
             spec::SUBAGENT_TRANSCRIPT => {
-                let parent = skim
-                    .session_id
-                    .or_else(|| parent_from_path(&stat.relative_path).map(str::to_owned));
+                let root = subagent_root(&stat.relative_path)
+                    .map(str::to_owned)
+                    .or(skim.session_id);
                 (
                     skim.agent_id
                         .or_else(|| subagent_file_stem(&stat.relative_path).map(str::to_owned)),
-                    parent.clone(),
-                    parent,
+                    root.clone(),
+                    root,
                     Some(SessionRole::Subagent),
                     crate::workflow::run_id_from_path(&stat.relative_path).map(|run_id| {
                         SessionDelegation {
@@ -239,6 +253,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             parent_session_id,
             delegation,
             root_session_id,
+            own_part,
             role,
             cwd: skim.cwd,
             project: None,
@@ -419,12 +434,39 @@ fn subagent_metadata_stem(relative_path: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-fn parent_from_path(relative_path: &str) -> Option<&str> {
-    let mut parts = relative_path.split('/');
-    (parts.next()? == "projects").then_some(())?;
-    let _project = parts.next()?;
-    let session = parts.next()?;
-    (parts.next()? == "subagents").then_some(session)
+/// The first writer whose subagents' own first prompt follows no record.
+const FIRST_PROMPT_FOLLOWS_NOTHING: (u64, u64, u64) = (2, 1, 69);
+
+/// Whether a subagent's transcript began under another session than the one
+/// whose folder holds it: a fork's folder has its origin's subagents, and the
+/// fork goes on in them. `None` while the first record, which says so, is cut
+/// by the window or still being written.
+///
+/// That record names the session that made it (or whose context it takes over),
+/// or it is a prompt that follows a record this file does not hold. A
+/// workflow's agent that its own session goes on with has a second file too,
+/// but that one opens in the middle of a turn.
+fn began_elsewhere(stat: &FileStat, head: &[u8]) -> Option<bool> {
+    let end = head.iter().position(|byte| *byte == b'\n');
+    let line = &head[..end.unwrap_or(head.len())];
+    let Ok(first) = serde_json::from_slice::<Value>(line) else {
+        // A line that ended and is no record says nothing, now or later.
+        return end.filter(|end| (*end as u64) < stat.size).map(|_| false);
+    };
+    let maker = [&first["sessionId"], &first["parentSessionId"]]
+        .into_iter()
+        .find_map(Value::as_str);
+    if maker.is_some_and(|maker| subagent_root(&stat.relative_path) != Some(maker)) {
+        return Some(true);
+    }
+    let answers_a_tool = first["message"]["content"][0]["type"] == "tool_result";
+    let prompt = first["type"] == "user" && !answers_a_tool;
+    let writer = first["version"].as_str().and_then(parse_version);
+    Some(
+        prompt
+            && first["parentUuid"].is_string()
+            && writer.is_some_and(|writer| writer >= FIRST_PROMPT_FOLLOWS_NOTHING),
+    )
 }
 
 /// Claude's worktree path is a lifecycle/isolation marker, not necessarily
@@ -440,7 +482,7 @@ fn skim_subagent_metadata(stat: &FileStat, document: &[u8]) -> SkimResult {
     let Some(child) = subagent_metadata_stem(&stat.relative_path).map(str::to_owned) else {
         return SkimResult::default();
     };
-    let Some(root) = parent_from_path(&stat.relative_path).map(str::to_owned) else {
+    let Some(root) = subagent_root(&stat.relative_path).map(str::to_owned) else {
         return SkimResult::default();
     };
     let project = meta
@@ -483,6 +525,7 @@ fn skim_subagent_metadata(stat: &FileStat, document: &[u8]) -> SkimResult {
         parent_session_id: Some(parent),
         delegation: Some(delegation),
         root_session_id: Some(root),
+        own_part: false,
         role: Some(role),
         cwd: None,
         project,
@@ -641,6 +684,52 @@ mod tests {
         assert_eq!(result.root_session_id.as_deref(), Some("parent-1"));
         assert_eq!(result.role, Some(SessionRole::Subagent));
         assert_eq!(result.delegation, None);
+    }
+
+    /// Whether the first record of a subagent's file in `fork`'s folder makes
+    /// the file the fork's own part of its origin's subagent. `None`: nothing
+    /// is said of the file yet.
+    fn own_part(head: &str) -> Option<bool> {
+        let stat = FileStat {
+            size: head.len() as u64,
+            ..stat("projects/p/fork/subagents/agent-a1.jsonl")
+        };
+        let skim = ClaudeCodeAdapter.skim(spec::SUBAGENT_TRANSCRIPT, &stat, head.as_bytes(), b"");
+        skim.session_id.as_ref()?;
+        assert_eq!(skim.session_id.as_deref(), Some("a1"));
+        assert_eq!(skim.root_session_id.as_deref(), Some("fork"));
+        Some(skim.own_part)
+    }
+
+    #[test]
+    fn a_subagent_that_began_under_another_session_is_its_folders_own_part() {
+        for first in [
+            // The copy of what the fork took over names its maker.
+            r#"{"type":"user","sessionId":"origin","agentId":"a1"}"#,
+            // An agent that begins with its parent's context names whose.
+            r#"{"type":"fork-context-ref","agentId":"a1","parentSessionId":"origin"}"#,
+            // A prompt that follows a record this file doesn't hold.
+            r#"{"type":"user","sessionId":"fork","version":"2.1.348","parentUuid":"u1"}"#,
+        ] {
+            assert_eq!(own_part(&format!("{first}\n")), Some(true), "{first}");
+        }
+        for first in [
+            r#"{"type":"user","sessionId":"fork","version":"2.1.348","parentUuid":null}"#,
+            r#"{"type":"fork-context-ref","agentId":"a1","parentSessionId":"fork"}"#,
+            // Before 2.1.69 a subagent's own first prompt followed one too.
+            r#"{"type":"user","sessionId":"fork","version":"2.1.59","parentUuid":"u1"}"#,
+            // A workflow's agent, gone on with by its own session mid-turn.
+            r#"{"type":"user","sessionId":"fork","version":"2.1.348","parentUuid":"u1","message":{"content":[{"type":"tool_result"}]}}"#,
+            "not a record",
+        ] {
+            assert_eq!(own_part(&format!("{first}\n")), Some(false), "{first}");
+        }
+    }
+
+    #[test]
+    fn a_subagents_file_waits_for_its_first_record() {
+        assert_eq!(own_part(r#"{"type":"user","sessionId":"ori"#), None);
+        assert_eq!(own_part(""), None);
     }
 
     #[test]

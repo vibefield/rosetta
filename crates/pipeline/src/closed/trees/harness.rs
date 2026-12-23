@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{SessionLink, TreeMap};
-use crate::closed::tests::{adapters, copy_tree, fixture_roots};
+use crate::closed::tests::{adapters, copy_tree, date_a_minute_back, fixture_roots};
 use crate::closed::{
     BlockingEmit, ClosedSource, ColdWalkOptions, stream_closed_sources_into, streamed_setup_for,
 };
@@ -216,7 +216,8 @@ fn merge_tree(from: &Path, to: &Path) {
             kept_earlier.insert(name);
             continue;
         }
-        std::fs::copy(source, destination).unwrap();
+        std::fs::copy(source, &destination).unwrap();
+        date_a_minute_back(&destination);
     }
 }
 
@@ -812,7 +813,8 @@ fn codex_family(root: &Path) {
             ),
         ],
     );
-    let state = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+    let database = root.join("state_5.sqlite");
+    let state = rusqlite::Connection::open(&database).unwrap();
     state
         .execute_batch(
             "CREATE TABLE threads(id TEXT PRIMARY KEY, source TEXT, thread_source TEXT, \
@@ -849,4 +851,6 @@ fn codex_family(root: &Path) {
             )
             .unwrap();
     }
+    drop(state);
+    date_a_minute_back(&database);
 }

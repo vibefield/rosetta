@@ -42,7 +42,7 @@ use crate::spec;
 use crate::time::rfc3339_ms;
 use crate::usage::{
     ClaudeResponseUsage, ClaudeUsageTarget, SYNTHETIC_MODEL, USAGE_SUBSET_EXCEEDS_TOTAL, UsageRank,
-    iteration_samples, plan_response_usage, response_identity, snapshot,
+    is_copy, iteration_samples, plan_response_usage, response_identity, snapshot,
     streams_placeholder_output,
 };
 
@@ -1113,6 +1113,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
         .unwrap_or_default();
     let response =
         emit.response_projection(&line.message.id, &block_identities, fallback_first_block);
+    let copied = is_copy(line, emit.ctx.source_identity.as_deref());
     for ((row, _), block_index) in rows.iter_mut().zip(&response.block_indices) {
         row.group = Some(TimelineGroup {
             id: line.message.id.clone(),
@@ -1121,7 +1122,11 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
         });
         row.response = Some(ResponseGroup {
             id: line.message.id.clone(),
-            derivation: GroupDerivation::Native,
+            derivation: if copied {
+                GroupDerivation::Copied
+            } else {
+                GroupDerivation::Native
+            },
         });
         row.block_index = Some(*block_index);
     }
@@ -1131,7 +1136,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
     // its owning row — never inside it — so every copy of the response
     // carries the same transient identity, and a real correction replaces
     // it on the same target ([`plan_response_usage`]). `<synthetic>` error
-    // records are no request.
+    // records are no request, and a copy is another session's ([`is_copy`]).
     let identity = response_identity(&line.message.id, line.request_id.as_deref());
     let mut plan = None;
     let mut iteration_ops = Vec::new();
@@ -1140,6 +1145,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
         .usage
         .as_ref()
         .filter(|_| line.message.model != SYNTHETIC_MODEL)
+        .filter(|_| !copied)
         .map(|usage| (usage, snapshot(usage)));
     if let Some((_, (_, true))) = recorded {
         emit.drift(
@@ -1152,7 +1158,7 @@ fn assistant_line(emit: &mut Emit, line: &AssistantLine) {
     }
     if let Some((usage, (mut tokens, _))) = recorded.filter(|(_, (tokens, _))| !tokens.is_empty()) {
         let rank = UsageRank {
-            final_record: line.message.stop_reason.is_some() || usage.speed.is_some(),
+            final_record: line.message.stop_reason.is_some(),
             output: tokens.output.unwrap_or(0) + tokens.thinking.unwrap_or(0),
         };
         // A streaming writer's non-final records carry the `message_start`

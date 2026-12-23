@@ -181,6 +181,25 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
+impl StoreError {
+    /// Whether the store turned something down for what a file says, so that
+    /// reading it again can only end the same: a row or an update that isn't
+    /// valid, a second row for a reply's block or for a tool. A row's ordinal
+    /// is no file's doing, nor is a lock, a full disk or a missing session.
+    pub(crate) fn is_refusal(&self) -> bool {
+        match self {
+            Self::ProjectionInvalid { .. } => true,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(failure, Some(columns))) => {
+                failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                    && ["message.response_id", "message.tool_correlation_key"]
+                        .iter()
+                        .any(|column| columns.contains(column))
+            }
+            _ => false,
+        }
+    }
+}
+
 impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
         lock_order::note(&err);

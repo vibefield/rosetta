@@ -37,7 +37,7 @@ fn cumulative_totals_are_not_requests_or_billed_money() {
     let [IngestOp::SessionUsageTotals(total)] = ops.as_slice() else {
         panic!("{ops:?}")
     };
-    assert_eq!(total.ts, 1000);
+    assert_eq!((total.since, total.ts), (1000, 1000));
     assert_eq!(total.models.len(), 1);
     let model = &total.models[0];
     assert_eq!(
@@ -83,7 +83,7 @@ fn timestamp_attribution_survives_a_checkpoint_and_has_no_wall_clock_dependency(
     let IngestOp::SessionUsageTotals(total) = &after[0] else {
         panic!()
     };
-    assert_eq!(total.ts, 1_788_224_400_000);
+    assert_eq!((total.since, total.ts), (1000, 1_788_224_400_000));
 }
 
 #[test]

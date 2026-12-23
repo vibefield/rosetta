@@ -102,7 +102,7 @@ use rosetta_store::{Store, queries};
 use crate::cold_stage::{ColdEnrollment, ColdGeneration, ServeColdStage};
 use crate::engine::{BackfillRuntime, absorb_effects, acknowledge_search, now_ms};
 use crate::enroll::{Enrollment, RuntimeTarget, discovered_by_kind, runtime_name};
-use crate::runtime_ledger::{ledger_dir, open_runtime_ledger};
+use crate::runtime_ledger::{ledger_dir, note_unread, open_runtime_ledger};
 use crate::{
     AppliedColdRuntime, ColdCaptureRequest, Flags, identity_name, install_rebuilt_projection,
     ledger_root, make_single_file, parse_flags, record_fresh_failures, registry, selected,
@@ -699,26 +699,15 @@ fn run_resumed_fresh_serve(
                 instrument,
                 RebuildOptions {
                     flush_reconciliation: false,
-                    allow_unsealed_sources: true,
                     cancel: Some(cold_cancel.clone()),
                     withhold_session_health: true,
+                    restore_prefixes: true,
                     ..RebuildOptions::default()
                 },
             )
             .map_err(|error| format!("replaying {name} staged ledger: {error}"))?;
+            note_unread(&name, &report);
             withheld.replayed(report.session_health);
-            if report.hard_errors != 0 {
-                // Recovery is the same private build as fresh capture. Replay
-                // retains the raw evidence and holds affected sessions
-                // Streaming; a per-record parse failure must not prevent the
-                // remaining sources from catching up and publishing. Structural
-                // replay errors still propagate above, and finite rebuild keeps
-                // its strict normalization gate.
-                println!(
-                    "{name}: tolerated staged ledger normalization errors (hard_errors={}); raw records retained and affected sessions stay Streaming",
-                    report.hard_errors
-                );
-            }
             if report.torn_segments != 0 {
                 println!(
                     "{name}: recovered {} sealed ledger segments ({} torn tail ignored)",

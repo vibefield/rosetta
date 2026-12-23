@@ -1,4 +1,4 @@
-//! Cumulative usage is a floor over a session tree, never another request.
+//! What a cumulative reading adds to its session tree: never another request.
 use rosetta_core::{
     IngestOp, ModelUsageTotal, RuntimeRow, SessionRole, SessionRow, SessionUsageRow,
     SessionUsageTotals, StreamState, TokenSnapshot,
@@ -94,12 +94,15 @@ fn total(input: i64, output: i64, cost: Option<i64>) -> ModelUsageTotal {
         cache_write: 0,
         web_searches: 0,
         estimated_pico_usd: cost,
+        billed_pico_usd: None,
+        own_requests: None,
     }
 }
 
 fn report(session: &str, models: Vec<ModelUsageTotal>) -> IngestOp {
     IngestOp::SessionUsageTotals(SessionUsageTotals {
         session_id: session.into(),
+        since: AT,
         ts: AT,
         models,
     })
@@ -177,7 +180,7 @@ fn duplicates_and_late_children_never_add_the_cumulative_total_twice() {
 }
 
 #[test]
-fn the_calculated_estimate_can_win_and_a_stale_report_is_only_a_floor() {
+fn a_reading_below_what_was_recorded_adds_nothing() {
     let mut store = Store::open_in_memory().unwrap();
     setup(&mut store);
     apply(
@@ -277,6 +280,38 @@ fn an_unpriced_native_total_retains_tokens_and_coverage() {
     assert_eq!(sum(&store, "unpriced_tokens"), 300);
     let spend = &queries::contribution_for_scope(store.conn(), None).unwrap()[0].spend;
     assert_eq!(spend.cost_micro_usd, None);
+}
+
+#[test]
+fn a_reading_without_an_estimate_is_priced_and_billed_for_its_own_part() {
+    // 900,000 tokens and $5 in all, of which a child's own records hold
+    // 600,000 and $4. The three requests left over have 100,000 tokens each:
+    // below the long-context line, which one request of 300,000 would pass.
+    let mut store = Store::open_in_memory().unwrap();
+    setup(&mut store);
+    let mut model = total(900_000, 0, None);
+    model.model = "grok-4.6-build".into();
+    model.billed_pico_usd = Some(5 * DOLLAR);
+    model.own_requests = Some(3);
+    let IngestOp::SessionUsage(mut child) = request("child", "r", io(600_000, 0)) else {
+        panic!()
+    };
+    child.model = Some("grok-4.6-build".into());
+    child.tokens.billed_pico_usd = Some(4 * DOLLAR);
+    apply(
+        &mut store,
+        vec![IngestOp::SessionUsage(child), report("root", vec![model])],
+    );
+    let added: (i64, i64, i64, i64) = store
+        .conn()
+        .query_row(
+            "SELECT in_tokens, cost_pusd, billed_pusd, unpriced_tokens
+             FROM usage_bucket WHERE source = 'reported'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(added, (300_000, 300_000 * 2_000_000, DOLLAR, 0));
 }
 
 #[test]

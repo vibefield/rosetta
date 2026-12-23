@@ -234,8 +234,8 @@ timing.
 > scoped), appends its seal to the staged ledger (clean or not, as it normalized), and activates it
 > at the generation it was captured under; it counts as `missing=` in that runtime's tolerated
 > line and in the profile, and its session publishes `Streaming` with the rows that were read. The
-> seal is what keeps the published archive rebuildable — `rebuild` refuses a raw-only source it
-> cannot prove retired — and a rebuild projects the same rows, reading that session `Indexed` when
+> seal is what keeps those rows through a rebuild, which leaves a source without one out: with it
+> a rebuild projects the same rows, reading that session `Indexed` when
 > the prefix was clean, exactly as after a fresh build's cut-short source. The live runner admits
 > the file if it returns. One whose identity changed still refuses.
 > A start still refuses what no later read can repair: a truncated discovery or metadata walk
@@ -536,8 +536,8 @@ timing.
 > - `milestone: memory-peak`: peak footprint (including the kernel's lifetime high-water mark),
 >   peak resident and swap, and the host's swap-outs and pageouts since serve start, or `na` where
 >   the platform cannot tell;
-> - `usage-copies: dropped=… displaced=… owned=… unclaimed_usage=… displaced_visible=…
->   owner_bytes=…` (§4.1.3, counting rule 2). The streamed-writer stage profile carries the same
+> - `usage-copies: dropped=… displaced=… owned=… displaced_visible=… owner_bytes=…`
+>   (§4.1.3, counting rule 2). The streamed-writer stage profile carries the same
 >   counters, `usageDisplacedVisible` and `usageOwnerBytes` included.
 >
 > The footprint also counts freed memory the allocator still holds. On macOS the system allocator
@@ -1290,8 +1290,27 @@ timing.
 > unsliced, or rebuilt, with rebuild electing latest seals for only-dirty paths — while a dirty
 > REPLACEMENT still abandons to protect the active clean generation (a private build, with no
 > generation published yet, activates it, 2026-09-28), and a raw-incomplete source
-> (one holding a record past the capture limit, §3.5) still abandons. An idle daemon appends
-> NOTHING to the raw ledger
+> (one holding a record past the capture limit, §3.5) still abandons.
+>
+> A part of a ledger that can't be replayed does not refuse a finite `rebuild` (2026-12-22): the
+> ledger keeps the part for good, so refusing it kept a projection on another schema closed at every
+> start, with every session in it. The part is left out, and the log says how much of each kind:
+>
+> - a record no reader understands: the readable rows publish and the session holds Streaming, as
+>   after a first build. That holds too where another normalizer version sealed the generation: a
+>   rebuild is a private build, so an unclean one activates;
+> - a source with raw records and no seal (its first read was interrupted, or it holds a record past
+>   the capture limit): nothing of it shows, its generation is reserved, and the next start reads
+>   its file from the first byte. If the file is gone, the ledger still keeps those records;
+> - the torn end of a segment: every record before it is replayed, and the next start reads the rest
+>   from the file. A torn segment is never written to again, so every later rebuild meets it.
+>
+> A rebuild still refuses where it would replace the only copy with nothing (no ledger, no runtime
+> ledger, or an empty one of a runtime the old projection holds a session of), where it can't tell
+> what it reads (a ledger directory it can't name, a metadata batch of a version it doesn't know),
+> and where a read fails.
+>
+> An idle daemon appends NOTHING to the raw ledger
 > (fixed 2026-08-31, found by visual QA): the rotating audit re-reads a quiet file against the
 > tail checkpoint's committed content chain (checkpoint v2 — a resumable byte fold over
 > `0..committed`; v1 blobs still decode and the first audit establishes their chain in place) and
@@ -1549,6 +1568,16 @@ capture contract explicit.
   never waits for the walk; the poll then judges those sources against the cursors that settle
   committed, and settles what it finds with the rotating audit. The startup catch-up keeps one
   pass (2026-11-28).
+  macOS names a written file only once its writer closes it, and an agent can keep its transcript
+  (Codex) or its conversation's database (Antigravity) open for as long as it runs: such a write
+  waited for the poll, up to 30 seconds. So every second tick, at most twice a second, also stats
+  the roster's sources that moved within the last day, at most the 256 that moved last
+  (`live/open.rs`, 2026-12-22): a transcript itself, and a database that is one session's own
+  together with its write-ahead log, which is then read without an admission, as its membership
+  cannot change. A shared database stays with the watcher and the poll. A look costs about 4 µs a
+  file. SQLite syncs a commit to its log before any reader can see it, so a read in between finds
+  the old content under the new size and time. A database's stamp therefore proves nothing until
+  its last write is a second old, and then the database is read once more (`settled_ms`).
   A poll compares each walked roster file with its cursor's committed evidence — the
   checkpoint's normalizer version and tail-observed length — which the runner holds in RAM
   instead of re-reading and re-decoding every checkpoint (77–94 MB of JSON, mostly adapter
@@ -1793,10 +1822,15 @@ in the raw ledger's source definition so a fresh-ledger replay cannot recreate a
 placeholder. On rebuild, the election pass also asks the current adapter to skim
 archived opening records. Only elected generations can exclude a session; the
 result suppresses its old metadata/title batches and placeholder creation across
-all sibling sources, including empty metadata snapshots. The normalizer-versioned
-election cache retains those session ids for parallel replay. Raw source definitions
-remain unchanged, while the new projection receives ownerless capture cursors that
-agree with the next metadata skim. Codex's internal guardian approval reviews use
+all sibling sources, including empty metadata snapshots. The same skim tells apart
+two sessions an older ledger has as one: a source that is a fork's own part of its
+origin's subagent is replayed as that part, with the origin's archived row and title
+under the fork, where the ledger holds the fork ("Each agent under a take-in"). And an
+archived row that has a child under another root than its earliest transcript names, as
+an older pass left a subagent under a fork, goes under that root. The
+normalizer-versioned election cache retains these answers for parallel replay. Raw
+source definitions remain unchanged, while the new projection receives ownerless
+capture cursors that agree with the next metadata skim. Codex's internal guardian approval reviews use
 this policy; ordinary delegated work and code-review subagents remain visible.
 Rescanning an older projection without rebuilding retains its existing cursor/source
 binding while capturing subsequent raw records. Reclassification happens only in a
@@ -1840,7 +1874,8 @@ user-facing semantic projection. These are deliberately different jobs:
 - Every entry belongs to a deterministic causal group classified as a human turn, agent cycle,
   parent invocation, system cycle, or synthetic group. Group and optional response derivation
   (`native`, `parent_linked`, `ordered`, or `synthetic`) prevents clients from presenting an
-  inferred boundary as exact source evidence.
+  inferred boundary as exact source evidence. A response can also be `copied`: another session
+  made it and this one holds a copy (counting rule 2, §4.1.3).
 
 Claude's single-block assistant records use their native `apiBlockIndex` when present
 (normalizer 36). One response can continue from a workflow transcript into an ordinary
@@ -1848,6 +1883,14 @@ subagent transcript for the same session; a counter restarted per file cannot id
 response slots. Native positions retain gaps for hidden or absent blocks and survive
 checkpoint resume. Older unstamped records keep the identity-based ordered fallback,
 allocated after known positions; the unique response-block constraint remains enforced.
+
+What the store refuses is set aside, and the rest goes on: a row whose place is taken (a
+reply of older records that continues in a second file), a tool's update the tool can't hold
+(a result stamped before its call, after the clock was set back). A file says the same at
+every start, so an error there would keep the daemon down for good. The daemon's log names
+the row or the tool and the reason, and the raw ledger keeps the record whole. Everything
+else that fails (a lock, a full disk, a session that is gone, a row's ordinal) still ends the
+pass.
 
 A tool opener, progressive snapshots, and terminal update fold into one `ToolInteraction`
 with a deterministic adapter correlation key, optional native id, namespace/name/provider,
@@ -2489,7 +2532,10 @@ text member rather than presenting the saved preview as the full message.
 
 ### 4.1.3 Usage accounting and list-price USD (2026-09-22)
 
-**Status (2026-09-30): schema 25 / protocol v24 adds reported session totals.** James decided the four
+**Status (2026-12-22): schema 32, Claude Code normalizer 42 and Grok normalizer 14 count a reply
+once, for the session that made it, and hold each cumulative counter against its own span
+(rule 2 and "Reported cumulative totals" below). Schema 25 / protocol v24 added reported session
+totals (2026-09-30).** James decided the four
 product questions on 2026-09-22: exclusive buckets, the five new usage fields, a list-price
 headline, and genai-prices plus an overlay. On 2026-09-23 he set the basis: the figure is an
 estimate at each model's official per-token list price, as the provider publishes it and
@@ -2504,15 +2550,13 @@ serving of a listed model prices at that model's list price. Still open:
 
 - native fixture captures of the mock's `[usage]` scenario, and re-pins of the writers that
   moved during the audit (Kimi Code 2.0.2, Hermes 0.21.4, Pi 0.87.1, Copilot 1.0.88,
-  OpenCode 2.x, Codex 0.155);
-- Grok parent turns that fold finished children's spend (RESEARCH_PLAN §5.13).
+  OpenCode 2.x, Codex 0.155).
 
 The frozen before/after pair is under **Performance budget** below. Per-agent bucket rules
 and their evidence, including rebuilds of the real ledger, are in
 [RESEARCH_PLAN.md §5.13](groundtruth/RESEARCH_PLAN.md#513-usage-accounting-audit-2026-09-22).
 The concrete DDL is in [`canonical-model.html`](canonical-model.html). This section owns the
-usage contract. Claude Code normalizer 32, projection schema 25, protocol v24 and the
-generated TypeScript types change together; the price catalog is unchanged.
+usage contract.
 
 **What a usage record is.** One usage record describes one model request as the agent
 recorded it. It rides on the response's timeline row, on a replacement `Usage` op for that
@@ -2578,9 +2622,24 @@ its request count, when the agent reports one: Grok's `modelCalls`, Copilot's in
    there is no per-component reset (the pre-2026-09-22 Codex fold re-added a component's
    whole running total after any dip).
 2. *Replayed history is not usage.* A row that a child, forked or resumed file copies from
-   another session keeps its timeline role and drops its usage. Within one file the adapter
-   decides (Codex subagent rollouts before `subagent_history_start_ordinal`, Pi and Kimi
-   Code forks, OpenCode fork copies). Across files the adapter stamps every usage op of a
+   another session keeps its timeline role and drops its usage: a reply counts for the session
+   that made it, and a fork counts its own replies only. The adapter decides from the record
+   itself wherever the agent says enough there (Codex subagent rollouts before
+   `subagent_history_start_ordinal`, Pi and Kimi Code forks, OpenCode fork copies, and Claude Code
+   and Grok copies since 2026-12-22). A copied Claude reply names its maker: `requestSessionId`,
+   else `forkedFrom.sessionId`, and in a subagent's file the line's own `sessionId`, which is
+   otherwise the root whose folder holds the file. When the maker is another session the line
+   carries no usage, no iteration sample and no unrecorded output, whichever file lands first and
+   after any restart. Its rows say so (`response_derivation = 'copied'`), because its time is not
+   the fork's either: a fork's file opens with its origin's turns, so a session's own work begins
+   after its last copied reply, with the first prompt or reply of its own. (17 forks of 30 days,
+   2026-12-22: 3.3 times the time that each line says with the copied turns, 0.2% over it by this rule.
+   The rest is copied turns that ended without a reply: nothing marks those.) A resumed Grok
+   subagent's file opens with the earlier one's turns, restamped and under its own session id; only
+   their event id, `<session id>-<n>`, still names the maker. What is left for the store is one
+   response twice inside a session tree, which
+   no line says (older Claude Code subagent transcripts replay their parent's history): the
+   adapter stamps every usage op of a
    response with the response's native identity (Claude Code: `message.id:requestId`) and
    the store keeps one owner per identity — the earliest-started session, then the lower
    session id (`apply::UsageOwners`) — dropping later copies on arrival. The verdict is
@@ -2608,13 +2667,11 @@ its request count, when the agent reports one: Grok's `modelCalls`, Copilot's in
    had already left `Pending`; a displaced owner whose records never matched anything is left out.
    A fresh build resyncs such a session when it is readable (decision U-1; status checkpoint,
    "Newest trees first"). `usage_owner_bytes` gauges the owner index's resident bytes (merging
-   keeps the larger). It also counts
-   `usage_identities_unclaimed`: identity-bearing usage records the cold fold merges straight
-   onto their dated tool row (`FoldState::finish`), so they never reach the owner index. A cold
-   build neither registers nor drops such a copy, while live ingest claims it. The count is of
-   records, not rows: each of a row's successive snapshots counts. It only sizes that known
-   cold/live gap and changes nothing. All four, plus `usage_displaced_visible` and
-   `usage_owner_bytes`, reach the profiler and the `usage-copies:` line at canonical readiness.
+   keeps the larger). A cold build claims as live ingest does: usage with an identity is never
+   folded into its dated tool row (`FoldState::finish`) but applied behind it on the ordinary
+   path. Until 2026-12-22 it was folded in unclaimed, so a cold build neither registered nor
+   dropped a copy that stood on a tool row. All these counters reach the profiler and the
+   `usage-copies:` line at canonical readiness.
 3. *Extra attempts are separate records.* A fallback, compaction or advisor call inside one
    response (Claude `usage.iterations`) becomes its own `session_usage` sample with its own
    model.
@@ -2649,35 +2706,49 @@ partial when priced and unpriced records mix, and unavailable when `cost_pusd` i
 tokens present. The transcript's per-response cost is computed at read time from the stored
 facts, at tens of nanoseconds per row; it is never stored per message.
 
-**Reported cumulative totals (James's product decision, 2026-09-30).** Consume Claude Code's
-`cost-state` alongside the request facts and use the higher reported/calculated estimate
-per model over the session tree. `SessionUsageTotals` replaces the selected per-model
-totals in `session_usage_total`; repeated snapshots never become additive samples.
-This is the user-visible cumulative reading, not a journal of native snapshots. The
-adapter checks the native session identity, ignores copies in child transcripts, and
-emits facts without consulting prices. It uses the latest preceding transcript timestamp
-(checkpointed), or the native start time, for attribution because the snapshot is undated.
+**Reported cumulative totals (James's product decision, 2026-09-30; per counter since
+2026-12-22).** Consume Claude Code's `cost-state` alongside the request facts and use the higher
+reported/calculated estimate per model. That choice is made for each counter over its own span,
+not once for a session's whole life. A counter is a session and the time the counter started
+(`startTime`): each run of the CLI counts from zero, and may write its count more than once.
+`SessionUsageTotals` is one *reading* of one counter, over the session and everything beneath
+it, from `since` to `ts`; `session_usage_total` keeps every reading. The adapter checks the
+native session identity, ignores copies in child transcripts, and emits facts without consulting
+prices. A `cost-state` line is undated: the reading's time is the latest transcript timestamp
+before it (checkpointed), or the native start time. A Grok turn that took finished subagents in
+is a reading too, of a counter that ran from the turn's first line to its end: its sum holds
+calls the subagents' own files record, and says how many of them are the session's own
+(`numTurns` below `modelCalls`).
 
-The ordinary `usage_bucket` rows have `source = recorded` and still price each request
-independently. After those rows change, the store compares the selected totals with all
-requests in the session's subtree and writes only positive differences as `source = reported`
-rows on the reporting session. Nested totals reconcile from descendants toward ancestors.
-Model aliases resolve through the same catalog identity used for pricing. Cost takes the
-maximum per model; input, inclusive output, cache reads, combined cache writes, and search
-counts each take their maximum. Thinking fills only the missing inclusive output, never
-adds another copy of those tokens. Known 1-hour writes retain their TTL; additional writes
-with no TTL use the general cache-write bucket and are not independently re-priced.
-The original request facts and per-response costs remain untouched.
+The ordinary `usage_bucket` rows have `source = recorded` and price each request independently.
+For each reading, in order, the store takes what the counter says, less what the session's
+subtree recorded in the counter's span up to that moment, less what the same counter's earlier
+readings already added. Only the positive rest is written, as `source = reported` rows on the
+reporting session in the hour of the reading. So nothing recorded is ever replaced, and work
+after a reading, or in another run, takes nothing back. Nested sessions' readings reconcile from
+descendants toward ancestors. A model is one model under each of its names: catalog aliases,
+and a name with its context window behind it (`claude-opus-5-5[1m]`). Cost, input, inclusive
+output, cache reads, combined cache writes and search counts each follow the rule by themselves.
+Thinking fills only the missing inclusive output, never adds another copy of those tokens. Known
+1-hour writes retain their TTL; additional writes with no TTL use the general cache-write bucket.
+A reading without an estimate of its own (Grok) has its addition priced from the catalog, as that
+many equal requests; the provider's own charge follows the same rule as the tokens. The original
+request facts and per-response costs remain untouched.
+
+Until 2026-12-22 the store kept only a session's last reading and held it against everything the
+session had ever recorded. A second run's small count then hid the first run's missing requests,
+and every new request ate into a total that had already been shown. In the 744 sessions with a
+counter measured that day it added half of what their counters know of.
 
 Live updates (including later-arriving children), source replacement, cold folding and
-catalog re-pricing all rebuild the differences. Provenance retracts a replaced source's
-selected total. `reported_cost_adjustment_micro_usd` exposes the added estimate separately
-from list-price request cost and provider billing; the app describes both parts. Unknown
-prices and missing per-response output retain their coverage markers: a cumulative reading
-does not prove every response complete. A stale snapshot is a floor, not an increment to
-new requests, so the total may hold at that floor until request accounting exceeds it or
-a newer snapshot arrives. Corrections have coarse timestamp attribution; they cannot
-reconstruct when the missing requests occurred or their cache TTLs.
+catalog re-pricing all rebuild the differences; a change after a tree's last reading leaves them
+alone. Only an hour that a start or a reading falls into is read request by request; elsewhere
+the hourly rows say the same. Provenance retracts a replaced source's readings.
+`reported_cost_adjustment_micro_usd` exposes the added estimate separately from list-price
+request cost and provider billing; the app describes both parts. Unknown prices and missing
+per-response output retain their coverage markers: a cumulative reading does not prove every
+response complete. An addition is dated at its reading; it cannot say when the missing requests
+occurred or their cache TTLs.
 
 **Money is an integer.** Inside Rosetta every amount is integer pico-USD (10⁻¹² USD; Langfuse
 stores the same unit, Helicone 10⁻⁹). Catalog rates are integer pico-USD per token, which is
@@ -2699,7 +2770,8 @@ every price change is a reviewable diff.
   would price `claude-opus-5-5` as Opus 5.
 - *Dated:* each model carries effective-dated price periods (genai-prices' `start_date` and
   time-of-day windows). A record prices at the period in force at its own UTC timestamp:
-  `gpt-5.6-sol` is $5/$30 before 2026-08-21 and $4/$20 from then on.
+  `gpt-5.6-sol` is $5/$30 before 2026-08-21, $4/$20 until 2026-11-30 and $5/$30 again from
+  2026-12-01.
 - *Long-context tiers* reprice the whole request when its prompt size exceeds the tier start.
   The comparison is strictly greater-than, genai-prices' convention, which encodes xAI's
   inclusive 200K boundary as 199,999.
@@ -2707,11 +2779,11 @@ every price change is a reviewable diff.
   of a catalog model (`k3` → `kimi-k3`; the dotted `claude-fable-5.1` and `claude-opus-5.5`
   that Copilot, OpenRouter and Hermes record; Kimi Code's plan ids); an alias may re-point an
   upstream spelling only by naming what it displaces. `[[model]]` adds a model genai-prices
-  lacks (grok-4.7, and Grok 4.7 Fast as its own price table), with dated periods where the
-  price changed. `[[patch]]` corrects or completes an upstream model's rates in every period
-  (Moonshot's K3 cache writes), because a same-id `[[model]]` would be shadowed and is
-  rejected. `[[tier]]` and `[[route]]` carry multipliers, optionally dated (`from`/`until`),
-  and a tier entry may name both spellings a provider accepts. A cache rate is never derived
+  lacks (Grok 4.7 Fast as its own price table), with dated periods where the price changed.
+  `[[patch]]` corrects or completes an upstream model's rates (Moonshot's K3 cache writes),
+  because a same-id `[[model]]` would be shadowed and is rejected. `[[tier]]` and `[[route]]`
+  carry multipliers, optionally dated (`from`/`until`), and a tier entry may name both
+  spellings a provider accepts. A cache rate is never derived
   from the input rate unless the provider documents the multiplier. Free or discounted
   servings of a listed model alias the listed model — Grok Build's `grok-4.x-build` (xAI's
   charge equals list to the tick until a mid-August 2026 discount), OpenCode Zen's `*-free`
@@ -2720,11 +2792,12 @@ every price change is a reviewable diff.
   any billed amount is still shown.
 - *Multipliers scale tokens only:* service-tier and residency rules multiply the token cost,
   as their sources cite. Per-call search fees and per-request fees stay flat. Anthropic fast
-  mode is 2× on Opus 5.5 (from 2026-09-22), Opus 5 and Opus 4.8 (from 2026-05-28), and
-  standard on Opus 4.6 from 2026-05-29 (its earlier research-preview premium is uncited, so
+  mode is 2× on Fable 5.2 (from 2026-11-09), Opus 5.5 (from 2026-09-22), Opus 5 and Opus 4.8
+  (from 2026-05-28), and standard on Opus 4.6 from 2026-05-29 (its earlier research-preview premium is uncited, so
   those records stay unpriced); `inference_geo: "us"` is 1.1× on every Claude 4.6+ model as
   the route `anthropic/us` (from 2026-02-05). OpenAI Fast mode (Priority until 2026-07-30,
-  both spellings accepted) is per model: 2× on gpt-6-astra/sol/luna, gpt-5.6-sol/terra/luna,
+  both spellings accepted) is per model: 2× on gpt-6.3-astra, gpt-6.2-astra/sol,
+  gpt-6.1-sol/terra, gpt-6-astra/sol/luna, gpt-5.6-sol/terra/luna,
   gpt-5.4, gpt-5.4-mini, gpt-5.2 and gpt-5.3-codex, 2.5× on gpt-5.5; Flex and Batch are 0.5×.
   Gemini's Priority tier is 1.8× and Batch/Flex 0.5× provider-wide. A model-specific rule
   beats a provider-wide one; a dated rule needs the record's timestamp, so an undated record
@@ -3210,13 +3283,11 @@ now does too, through a start-time **enrollment file**:
   New sources and changed source identities still use full metadata admission. A caller
   handing over only an admitted roster bootstraps the missing dependency index once.
 
-  Rebuild retains retired history. Pass the same `--enroll` file when rebuilding an
-  archive whose excluded first capture was interrupted: only those proven excluded
-  unsealed sources may remain unfinished. Their raw prefix is never sealed as complete;
+  Rebuild retains retired history. The raw prefix of an excluded first capture that was
+  interrupted is never sealed as complete;
   a payload-free checkpoint reserves its generation so re-admission allocates a newer
-  one, including after a rebuild. Other incomplete sources still refuse publication (a resumed
-  build seals the staged prefix of an interrupted source whose file is gone, so its archive never
-  carries one).
+  one, including after a rebuild, whatever its `--enroll` file excludes (until 2026-12-22 a
+  rebuild refused every unsealed source its own file did not exclude).
   A legacy disk cold load may already have a staged cursor when the rule is added.
   Its rows and generation watermark remain intact; a process-local set of explicitly
   retired cursor ids removes only that work from the publication gate. Capturing the
@@ -3399,7 +3470,7 @@ now does too, through a start-time **enrollment file**:
   drift, cursors, generation staging, and the proposed search revision/repair set each
   need a named consumer; a new table without one is not justified.
 - Two optional indexes are built at cold finalization or the next writer open of a
-  completed schema 31 projection. `message_session_source` checks for another cursor
+  completed schema 32 projection. `message_session_source` checks for another cursor
   on either side of the appending source before a session renumber. `message_turn_end`
   holds just the recorded turn ends. Readers and writers retain the same answers
   without either index while a progressive build is underway.
@@ -4930,7 +5001,24 @@ folder the source does not leave out; an id whose folder the source leaves out i
   each transcript records: the project folder's name is a slug that cannot be read back. The
   pruned-parent case reads as KEPT: every source of a child names its root (the sidecar in the
   root's folder, the root's own transcript, the `sessionId` of every record), so the child is
-  judged on the root its own content names.
+  judged on the root its own content names. Where they disagree the child's transcript is right,
+  the earliest when it has several: a fork's folder holds copies of its origin's sidecars. A
+  sidecar's folder decides only for a child without a transcript, and never against what a
+  transcript said in an earlier pass (`MetaOutput::follow_transcript`). A later pass over the
+  files corrects a root the store holds, and the reported totals of both trees with it.
+  Both sides of a fork can go on with one subagent. The fork's part of it is then a session of
+  its own under the same native id, its canonical id made from its root and the agent's
+  (`SkimResult::own_part`, `meta::session_of`); the origin's part keeps the plain id, which every
+  copied tool call opens. The first record of the fork's file says so: it names another session
+  than the folder's (`sessionId`, or a `fork-context-ref`'s `parentSessionId`), or, from 2.1.69,
+  it is a prompt that follows a record the file doesn't hold. The sidecar beside that file goes
+  with it. An older ledger has both parts under the origin's session: its rebuild reads the same
+  first record and tells them apart, whether the files still stand or not. A source that belongs
+  to another session than the one it was read for, as that sidecar's copy does until the fork goes
+  on, is moved by the next pass that reads it (`stream::moved_source`): in one transaction its
+  rows leave the old session and its cursor starts again for the new one, so the ledger gets the
+  file once more under the right session and later rebuilds take that. Files of 2.1.2 to 2.1.5
+  (62 on the measured Mac) don't say it and stay in the origin's part.
 - **Codex.** A thread's rollouts are found by their names in every form (active or archived,
   plain or `.zst`): `named_path` answers the same name for a rollout's logical path and each
   physical form. Its row, its children and its folder are read from the state database in
@@ -5021,8 +5109,8 @@ At a resumed cold build, a source left unsealed that this start's pass did not c
 store that takes in chosen sessions did not pick it, or picked it and refused it as a mismatch)
 is retired, not closed as vanished: its file is still there, its staged prefix stays unsealed,
 its generation is reserved, its session keeps what the replay gave it and is not held streaming
-for it. A store's rebuild accepts such a raw-only source when the store reads that runtime under
-a selection; under no selection a raw-only source still refuses the rebuild.
+for it. A store's rebuild leaves such a raw-only source out too, and reserves its generation again
+(until 2026-12-22 only under a selection; under none it refused the rebuild).
 
 ### Where a store lives, and one engine per store
 
@@ -5173,13 +5261,16 @@ projected into any session, its usage buckets, and each project left with no ses
 ledger keeps the bytes. A store whose projection is on another schema is rebuilt from its own
 ledger by its engine before it opens, in the daemon's one build turn, while the other stores serve
 (it lists `rebuilding`, then joins); `rosettad rebuild --db P --enroll F --store N` does the same
-with the daemon down (`crates/rosettad/src/stores/rebuild.rs`). After the replay, a session the
+with the daemon down (`crates/rosettad/src/stores/rebuild.rs`). It is built in a private file
+beside the store, `.rosetta-rebuild-*`. A rebuild that was killed leaves that file, as large as the
+store, and the next one clears it before it makes its own. After the replay, a session the
 store no longer takes, which another store takes and holds, is purged again, so a moved session
 never returns. The rebuild gives each cursor its file's native tail wherever the file still holds
 exactly what the ledger replayed (where the store's source walks the files, the kind's own root
 over the home included; a transcript its adapter locates, such as an archived Codex rollout, is
 read through the input the adapter names), so the warm start after it reads no source again; a
-file that changed is read again, and one that is gone keeps its session from the ledger.
+file that changed, or that it could not open, is read again, and one that is gone keeps its
+session from the ledger.
 `rosettad rebuild` in format 1 does not yet reattach tails.
 
 Every projection member kind is collected now, not images alone. After a reload's purge of a
@@ -5253,7 +5344,9 @@ a daemon, access an enrolled agent root or apply deletion requests.
    Names are top-level, relative and owned by History. Leave unrelated profile
    data and daemon credentials in place. The report excludes the home lock.
    SQLite `store.db.lock` files under named stores have no durable state and
-   may be omitted. Do not drop archives, retired stores or media.
+   may be omitted. The journal a killed daemon leaves of a lock is an entry
+   like any other, and the next daemon clears it. Do not drop archives,
+   retired stores or media.
 3. Verify the source again and require the same `digest` before cutover.
    A cold-control receipt binds absolute paths. Once the private destination
    has its final pathname, run `rosettad rebind-family --db /new/data/rosetta.db
@@ -5274,13 +5367,32 @@ sequence of length-delimited relative entry names, types and BLAKE3 file
 hashes. `contentDigest` normalizes the binding of each live cold-control
 record. Every other file, including archives and the search index, retains
 its exact bytes. The verifier checks present writer lock databases without
-creating any. It verifies the active projection schema, canonical readiness,
-SQLite integrity and foreign keys, member hashes, ledger frames and evidence
-for committed cursor generations. An optional enrollment names active stores.
-Other retained stores are checked too. Missing projections, pending recovery,
-split or deletion, a nonempty SQLite WAL or rollback journal, a torn segment,
-unsupported entries and an observed change during verification all block
-handoff. Recover on the original compatible owner before retrying.
+creating any. It verifies canonical readiness, SQLite integrity and foreign
+keys, member hashes, ledger frames and evidence for committed cursor
+generations. An optional enrollment names active stores. Other retained
+stores are checked too. A ledger without its projection, pending recovery,
+split or deletion, a nonempty SQLite WAL or rollback journal, a missing
+segment, rows of a runtime the ledger holds nothing of, unsupported entries
+and an observed change during verification all block handoff. Recover on the
+original compatible owner before retrying. A segment that a kill cut short
+does not block it: the cursor evidence shows whether anything committed was
+lost.
+
+A projection on another schema is no evidence, because it is rebuilt from its
+ledger after the move: a named store by the daemon's next start, the one index
+of a format-1 record by `rosettad rebuild`. So its files and its ledger are
+verified alone: every segment is there, and the ledger holds something of each
+runtime the projection has rows of. Its pending journal blocks nothing, and
+its report has no row counts. The archived index of a split is never rebuilt,
+and is checked the same way.
+
+A first index that has not ended has no projection yet. Its staged ledger is
+verified in the same way, and its control is rebound, so the daemon goes on
+with it at the new place. An index that is in place has ended, also where a
+kill came before its control said so. Before a daemon has any agent to read
+there is only that control: such a History passes with no store. The control
+stays beside the stores a later record names, because a split takes nothing
+from it.
 
 A fresh family can be empty. A verifier cannot prove a never-observed store
 once existed. Compare against the host's protected catalog and any previous

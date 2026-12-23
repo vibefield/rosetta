@@ -195,6 +195,9 @@ pub struct SkimResult {
     pub delegation: Option<SessionDelegation>,
     /// Native root session id when it differs from the immediate parent.
     pub root_session_id: Option<String>,
+    /// Another root holds a session under this native id too: a fork goes on
+    /// with its origin's subagent. This one is its root's own part of it.
+    pub own_part: bool,
     pub role: Option<rosetta_core::rows::SessionRole>,
     /// One primary working directory proven by bounded native metadata. The
     /// pipeline normalizes it and settles project ownership before streaming.
@@ -527,6 +530,7 @@ pub trait AgentAdapter: Send + Sync {
             parent_session_id: text("parent_native_session_id"),
             delegation: None,
             root_session_id: text("root_native_session_id"),
+            own_part: false,
             role: match text("role").as_deref() {
                 Some("subagent") => Some(SessionRole::Subagent),
                 Some("team") => Some(SessionRole::Team),

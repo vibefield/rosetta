@@ -41,7 +41,90 @@ fn exact_matching_never_uses_a_prefix() {
         Some("claude-opus-5-5")
     );
     assert!(resolve("gpt-5.6-sol-pro").is_none());
-    assert!(resolve("claude-opus-5-6").is_none());
+    assert!(resolve("claude-opus-5-99").is_none());
+}
+
+#[test]
+fn december_2026_models_price_as_their_vendors_list_them() {
+    // Pico-USD per token (USD per MTok times 10^6): input, short cache write, long cache
+    // write, cache read, output, from each vendor's own price page on 2026-12-22.
+    const FABLE_5_2: [i64; 5] = [8_000_000, 10_000_000, 16_000_000, 200_000, 40_000_000];
+    const OPUS_5_6: [i64; 5] = [4_000_000, 5_000_000, 8_000_000, 200_000, 20_000_000];
+    const SONNET_5_6: [i64; 5] = [2_000_000, 2_500_000, 4_000_000, 100_000, 10_000_000];
+    const HAIKU_5_5: [i64; 5] = [100_000, 125_000, 200_000, 10_000, 500_000];
+    const ASTRA_6_3: [i64; 5] = [8_000_000, 10_000_000, 20_000_000, 400_000, 40_000_000];
+    const SOL_6_2: [i64; 5] = [2_000_000, 2_500_000, 5_000_000, 100_000, 10_000_000];
+    let each = |model, tokens: i64, tier| {
+        let mut usage = request(model, "2026-12-22");
+        usage.input = tokens;
+        usage.cache_write = tokens;
+        usage.cache_write_1h = tokens;
+        usage.cache_read = tokens;
+        usage.output = tokens;
+        usage.service_tier = tier;
+        list_cost(&usage)
+    };
+    for (model, rates) in [
+        ("claude-fable-5-2", FABLE_5_2),
+        ("claude-opus-5-6", OPUS_5_6),
+        ("claude-sonnet-5-6", SONNET_5_6),
+        ("claude-sonnet-5-5", SONNET_5_6),
+        ("claude-haiku-5-5", HAIKU_5_5),
+        ("gpt-6.3-astra", ASTRA_6_3),
+        ("gpt-6.2-astra", ASTRA_6_3),
+        ("gpt-6.2-sol", SOL_6_2),
+    ] {
+        let sum: i64 = rates.iter().sum();
+        assert_eq!(each(model, 1_000, None), Ok(1_000 * sum), "{model}");
+    }
+    // Fast mode doubles every token rate.
+    for (model, rates) in [
+        ("claude-fable-5-2", FABLE_5_2),
+        ("gpt-6.3-astra", ASTRA_6_3),
+        ("gpt-6.2-astra", ASTRA_6_3),
+        ("gpt-6.2-sol", SOL_6_2),
+    ] {
+        let sum: i64 = rates.iter().sum();
+        assert_eq!(
+            each(model, 1_000, Some(ServiceTier::Fast)),
+            Ok(2 * 1_000 * sum),
+            "{model}"
+        );
+    }
+    // A long prompt reprices the whole request: Haiku 5.5 is 5x over 100K; OpenAI's Astra
+    // is 2x over 272K, 1.5x for output.
+    let haiku: i64 = HAIKU_5_5.iter().sum();
+    assert_eq!(
+        each("claude-haiku-5-5", 30_000, None),
+        Ok(30_000 * 5 * haiku)
+    );
+    let [input, write, long_write, read, output] = ASTRA_6_3;
+    assert_eq!(
+        each("gpt-6.3-astra", 70_000, None),
+        Ok(70_000 * (2 * (input + write + long_write + read) + output * 3 / 2))
+    );
+    let mut neon = request("gemini-4-neon", "2026-12-22");
+    neon.input = 1_000;
+    neon.cache_read = 1_000;
+    neon.output = 1_000;
+    assert_eq!(
+        list_cost(&neon),
+        Ok(1_000 * (3_000_000 + 150_000 + 15_000_000))
+    );
+}
+
+#[test]
+fn a_promotion_ends_on_its_day_and_the_days_before_keep_their_price() {
+    // gpt-5.6-sol: $4 from 2026-08-21, and $5 again from 2026-12-01.
+    for (day, rate) in [
+        ("2026-08-20", 5_000_000),
+        ("2026-11-30", 4_000_000),
+        ("2026-12-01", 5_000_000),
+    ] {
+        let mut usage = request("gpt-5.6-sol", day);
+        usage.input = 1_000;
+        assert_eq!(list_cost(&usage), Ok(1_000 * rate), "{day}");
+    }
 }
 
 #[test]
@@ -172,21 +255,22 @@ fn a_record_prices_at_the_period_in_force_on_its_own_day() {
 
 #[test]
 fn long_context_tiers_reprice_the_whole_request_strictly_above_the_start() {
-    // genai-prices encodes OpenAI's "< 272K" rate as a tier starting at 271,999.
+    // OpenAI: "use Short for requests with up to 272,000 input tokens, including cached
+    // input" (https://developers.openai.com/api/docs/pricing, 2026-12-22).
     let mut at_limit = request("gpt-5.5", "2026-09-01");
-    at_limit.input = 271_999;
+    at_limit.input = 272_000;
     let mut above = at_limit;
-    above.input = 272_000;
-    assert_eq!(list_cost(&at_limit), Ok(271_999 * 5_000_000));
+    above.input = 272_001;
+    assert_eq!(list_cost(&at_limit), Ok(272_000 * 5_000_000));
     // Every token, not only those past the threshold, moves to $10/MTok.
-    assert_eq!(list_cost(&above), Ok(272_000 * 10_000_000));
+    assert_eq!(list_cost(&above), Ok(272_001 * 10_000_000));
     // Cached tokens count toward the prompt size that selects the tier.
     let mut cached = at_limit;
     cached.input = 1;
-    cached.cache_read = 271_999;
+    cached.cache_read = 272_000;
     let quote = quote(&cached).unwrap();
     assert!(quote.long_context);
-    assert_eq!(quote.pico_usd, 10_000_000 + 271_999 * 1_000_000);
+    assert_eq!(quote.pico_usd, 10_000_000 + 272_000 * 1_000_000);
 }
 
 #[test]
@@ -387,11 +471,11 @@ fn counted_aggregates_price_as_equal_requests_at_the_average_prompt() {
     total.requests = 3;
     assert_eq!(list_cost(&total), Ok(900_000 * 5_000_000));
     assert!(quote(&total).unwrap().long_context);
-    // The boundary is exact: 3 x 271,999 stays at the base rate.
-    total.input = 3 * 271_999;
-    assert_eq!(list_cost(&total), Ok(3 * 271_999 * 2_500_000));
+    // The boundary is exact: 3 x 272,000 stays at the base rate.
+    total.input = 3 * 272_000;
+    assert_eq!(list_cost(&total), Ok(3 * 272_000 * 2_500_000));
     total.input += 1;
-    assert_eq!(list_cost(&total), Ok((3 * 271_999 + 1) * 5_000_000));
+    assert_eq!(list_cost(&total), Ok((3 * 272_000 + 1) * 5_000_000));
     // A negative count is malformed, never a guess.
     total.requests = -1;
     assert_eq!(list_cost(&total), Err(Unpriced::NegativeCount));

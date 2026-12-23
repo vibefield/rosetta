@@ -58,7 +58,9 @@ use rosetta_server::RuntimeIdentity;
 use rosetta_store::Store;
 
 use crate::enroll::{Enrollment, RuntimeTarget, resolve_targets};
-use crate::runtime_ledger::{LedgerRuntime, ledger_runtimes, open_runtime_ledger};
+use crate::runtime_ledger::{
+    LedgerRuntime, ledger_runtimes, open_runtime_ledger, settle_unreplayed,
+};
 
 /// Normal stdout is a report (the ready line, milestones, census, profiles).
 /// An opt-in capacity channel sends separate, strictly framed control records.
@@ -327,9 +329,6 @@ struct Flags {
     force: bool,
     /// `ledger compact` only: report what a pass would do and write nothing.
     dry_run: bool,
-    /// Rebuild experiments only: trust the ordinary election/replay scans to
-    /// detect corrupt tails instead of first reading the whole ledger once.
-    experiment_skip_ledger_preflight: bool,
     /// Rebuild experiments only: discard the private projection immediately
     /// after ledger replay, before global finalization and publication.
     experiment_stop_after_replay: bool,
@@ -468,7 +467,6 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         long_window: false,
         force: false,
         dry_run: false,
-        experiment_skip_ledger_preflight: false,
         experiment_stop_after_replay: false,
         experiment_skip_search: false,
         experiment_election_only: false,
@@ -577,10 +575,6 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             }
             "--dry-run" => {
                 flags.dry_run = true;
-                at += 1;
-            }
-            "--experiment-skip-ledger-preflight" => {
-                flags.experiment_skip_ledger_preflight = true;
                 at += 1;
             }
             "--experiment-stop-after-replay" => {
@@ -2303,8 +2297,8 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
 /// kind; `--enroll` only names a stamp-less enrolled directory.
 fn rebuild_runtimes(
     flags: &Flags,
+    db: &std::path::Path,
     ledgers: &std::path::Path,
-    preflight: bool,
     enrollment: Option<&Enrollment>,
 ) -> Result<Vec<LedgerRuntime>, String> {
     let requested = selected(flags)?;
@@ -2350,32 +2344,23 @@ fn rebuild_runtimes(
         return Err(format!("no runtime ledgers at {}", ledgers.display()));
     }
 
-    if preflight {
-        for entry in &chosen {
-            preflight_runtime_ledger(&entry.dir, true)?;
-        }
+    for entry in &chosen {
+        preflight_runtime_ledger(db, entry)?;
     }
     Ok(chosen)
 }
 
-/// Whether the runtime ledger at `dir` may stand in for a projection a
-/// rebuild replaces: it is read end to end, and a torn or corrupt tail is
-/// refused. With `must_hold` a ledger that holds no entry is refused too: a
-/// projection that holds sessions is never replaced from nothing.
-fn preflight_runtime_ledger(dir: &std::path::Path, must_hold: bool) -> Result<(), String> {
-    let scan = rosetta_capture::visit_ledger::<rosetta_capture::CaptureError, _>(dir, |_| Ok(()))
-        .map_err(|error| error.to_string())?;
-    if must_hold && scan.entries == 0 {
-        return Err(format!("{} ledger is empty", dir.display()));
+/// Refuse a runtime ledger that holds no entry where the projection at `db`
+/// holds a session of that runtime: what a rebuild replaces would be its only
+/// copy. The first entry of a ledger answers.
+fn preflight_runtime_ledger(db: &std::path::Path, entry: &LedgerRuntime) -> Result<(), String> {
+    use rosetta_capture::CaptureError;
+    match rosetta_capture::visit_ledger::<Option<CaptureError>, _>(&entry.dir, |_| Err(None)) {
+        Err(None) => Ok(()),
+        Err(Some(error)) => Err(error.to_string()),
+        Ok(_) if !stores::rebuild::holds_a_session(db, Some(&entry.runtime.id))? => Ok(()),
+        Ok(_) => Err(format!("{} ledger is empty", entry.dir.display())),
     }
-    if scan.torn_segments > 0 {
-        return Err(format!(
-            "{} has {} torn/corrupt segment tails; refusing to replace the projection",
-            dir.display(),
-            scan.torn_segments
-        ));
-    }
-    Ok(())
 }
 
 fn projection_parent(db: &std::path::Path) -> &std::path::Path {
@@ -2443,8 +2428,13 @@ fn publish_private_projection(
                 .map_err(|error| format!("backing up in-memory projection: {error}"))?;
         }
         drop(store);
-        let finished = rusqlite::Connection::open(&*temp)
-            .map_err(|error| format!("reopening private projection: {error}"))?;
+        // Never created here: a file that vanished meanwhile would come back
+        // empty and be installed so.
+        let finished = rusqlite::Connection::open_with_flags(
+            &*temp,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|error| format!("reopening private projection: {error}"))?;
         make_single_file(&finished, "private projection")?;
         drop(finished);
         if let Ok(permissions) = std::fs::metadata(db).map(|metadata| metadata.permissions()) {
@@ -2524,7 +2514,7 @@ fn install_rebuilt_projection(db: &std::path::Path, temp: &std::path::Path) -> R
 }
 
 /// Rebuild into a private sibling database and atomically install it only
-/// after every runtime replays cleanly. The live projection is never the work
+/// after every runtime replayed. The live projection is never the work
 /// surface, so validation or replay failure leaves it byte-for-byte usable.
 fn cmd_rebuild(args: &[String]) -> Result<(), String> {
     let flags = parse_flags(args)?;
@@ -2539,16 +2529,9 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
     }
     let enrollment = load_enrollment(&flags)?;
     let instrument = Instrument::new();
-    let policy = Enrollment::ingest_options(enrollment.as_ref()).exclude_cwds;
-    let allow_retired_unsealed = !policy.is_empty() && !flags.experiment_election_only;
     let stage_started = Instant::now();
     let stage_before = instrument.snapshot();
-    let runtimes = rebuild_runtimes(
-        &flags,
-        &ledgers,
-        !flags.experiment_skip_ledger_preflight,
-        enrollment.as_ref(),
-    )?;
+    let runtimes = rebuild_runtimes(&flags, &db, &ledgers, enrollment.as_ref())?;
     if flags.json && flags.profile {
         bench::emit_command_stage_profile(
             "rebuild",
@@ -2561,15 +2544,7 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
     }
     let _projection_lock = projection_lock(&db)?;
 
-    let parent = projection_parent(&db);
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("creating {}: {error}", parent.display()))?;
-    let named = tempfile::Builder::new()
-        .prefix(".rosetta-rebuild-")
-        .suffix(".sqlite")
-        .tempfile_in(parent)
-        .map_err(|error| format!("creating rebuild database in {}: {error}", parent.display()))?;
-    let temp = named.into_temp_path();
+    let temp = publication::rebuild_copy(&db)?;
 
     let mut store = Store::open_for_rebuild_with_assets(temp.as_ref(), &db)
         .map_err(|error| format!("opening rebuild database {}: {error:?}", temp.display()))?;
@@ -2622,7 +2597,6 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
                             election_only: false,
                             election_cache: Some(cache),
                             prefetch_ledger,
-                            allow_unsealed_sources: allow_retired_unsealed,
                             cancel: None,
                             withhold_session_health: false,
                             restore_prefixes: false,
@@ -2673,8 +2647,8 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
                 apply_prepared_runtime(adapter, &runtime, prepared, &mut store, &instrument)
                     .map_err(|error| error.to_string())?;
             if !flags.experiment_election_only {
-                Enrollment::validate_rebuild_sources(
-                    &policy,
+                settle_unreplayed(
+                    adapter.kind(),
                     &mut store,
                     adapter,
                     &runtime,
@@ -2717,7 +2691,6 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
                         .as_ref()
                         .map(|root| root.join(format!("{dir_name}.json"))),
                     prefetch_ledger: flags.experiment_prefetch_ledger,
-                    allow_unsealed_sources: allow_retired_unsealed,
                     cancel: None,
                     withhold_session_health: false,
                     restore_prefixes: false,
@@ -2725,27 +2698,14 @@ fn cmd_rebuild(args: &[String]) -> Result<(), String> {
             )
             .map_err(|error| error.to_string())?;
             if !flags.experiment_election_only {
-                Enrollment::validate_rebuild_sources(
-                    &policy,
+                settle_unreplayed(
+                    adapter.kind(),
                     &mut store,
                     adapter,
                     &runtime,
                     &report,
                     &instrument,
                 )?;
-            }
-            if report.hard_errors > 0 {
-                return Err(format!(
-                    "{}: {} hard errors during replay",
-                    adapter.kind(),
-                    report.hard_errors
-                ));
-            }
-            if report.torn_segments > 0 {
-                return Err(format!(
-                    "{}: ledger changed or tore during replay",
-                    adapter.kind()
-                ));
             }
             let profile = instrument.snapshot().delta_since(&profile_before);
             if flags.json && flags.profile {

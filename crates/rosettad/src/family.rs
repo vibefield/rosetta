@@ -142,8 +142,15 @@ fn inspect(
     let ledger = split::legacy_ledger(db);
     let legacy = LegacyPaths::of(db, &ledger);
     let home = legacy.moves.iter().any(|(from, _)| tree.present(from));
+    // With no agent to read, a daemon leaves only the control of a first
+    // index that never began. A split takes nothing from that, and it stays.
+    let control = crate::sidecar(db, ".ingestion.json");
+    let begun = legacy
+        .moves
+        .iter()
+        .any(|(from, _)| *from != control && tree.present(from));
     let named = tree.present(&stores_root);
-    if home && (named || record.is_some_and(|r| r.format == 2)) {
+    if begun && (named || record.is_some_and(|r| r.format == 2)) {
         return Err("finish the one-way History split on the original machine".into());
     }
     if named && record.is_some_and(|r| r.format == 1) {
@@ -181,7 +188,7 @@ fn inspect(
         let archived = legacy.folder.join(tree::name(db)?);
         let paths = StorePaths::home(&archived, split::legacy_ledger(&archived));
         // The archived control is historical evidence and never activated.
-        stores.push(projection::check(&paths, tree, record, paths::LEGACY)?);
+        stores.extend(projection::check(&paths, tree, record, paths::LEGACY)?);
     }
     for name in &tree.store_names {
         let store = StorePaths::of(db, name);
@@ -211,7 +218,7 @@ fn inspect(
                 allow_rebind,
             )?);
         }
-        stores.push(store);
+        stores.extend(store);
     }
     let digests = tree.hash(&controls, enrollment.as_deref())?;
     if &Tree::scan(db)? != tree || read_record(enroll)? != enrollment {

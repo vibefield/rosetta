@@ -146,6 +146,7 @@ impl AgentAdapter for AntigravityAdapter {
             parent_session_id: None,
             delegation: None,
             root_session_id: None,
+            own_part: false,
             role: Some(SessionRole::Main),
             cwd: None,
             project: None,

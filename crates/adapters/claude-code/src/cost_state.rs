@@ -39,6 +39,8 @@ pub(crate) fn totals(
                 } else {
                     Some(pico_usd(usage.cost_usd)?)
                 },
+                billed_pico_usd: None,
+                own_requests: None,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -46,6 +48,7 @@ pub(crate) fn totals(
     pico_usd(line.total_cost_usd)?;
     Some(SessionUsageTotals {
         session_id: session_id.to_owned(),
+        since: line.start_time,
         ts,
         models,
     })

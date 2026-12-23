@@ -41,8 +41,8 @@ PROFILE_KEYS = [
     "read time", "apply time", "canonical apply time", "ledger write time", "ledger compression time",
     "bulk finalization time", "publication time", "records framed", "lines parsed", "ops emitted",
     "batches applied", "bytes read", "payload bytes processed", "usage identities owned",
-    "usage copies dropped", "usage owners displaced", "folded tool-row usage records unclaimed",
-    "ledger frames", "ledger frame bytes", "ledger disk bytes",
+    "usage copies dropped", "usage owners displaced", "ledger frames", "ledger frame bytes",
+    "ledger disk bytes",
 ]
 RECENCY = [
     "first-readable", "recent-ready:24h@newest", "recent-ready:7d@newest", "newest-trees-ready",

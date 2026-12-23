@@ -188,7 +188,6 @@ pub struct ResolvedSession {
     matched_updates: u64,
     unmatched_updates: u64,
     folded_usage: u64,
-    unclaimed_usage: u64,
     /// Rows before this index are written ([`ResolvedSession::write_slice`]).
     next_row: usize,
     /// Σ bytes of the rows not written yet.
@@ -249,7 +248,6 @@ impl ResolvedSession {
             session_touches,
             tool_activity,
             folded_usage,
-            unclaimed_usage,
             ..
         } = plan;
         debug_assert!(
@@ -298,7 +296,6 @@ impl ResolvedSession {
             matched_updates,
             unmatched_updates,
             folded_usage,
-            unclaimed_usage,
             next_row: 0,
             rows_left_bytes,
         })
@@ -421,7 +418,6 @@ impl ResolvedSession {
         stats.tool_results_merged = self.matched_updates;
         stats.tool_results_unmatched = self.unmatched_updates;
         stats.usage_applied = self.folded_usage;
-        stats.usage_identities_unclaimed = self.unclaimed_usage;
         stats.profile.bulk_tool_rows_reconciled = self.tool_rows();
         let mut dirty_buckets = BTreeSet::<BucketKey>::new();
         while self.next_row < self.rows.len() {

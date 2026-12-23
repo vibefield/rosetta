@@ -451,6 +451,14 @@ impl ClosedReceipt {
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
         let record: Record = serde_json::from_slice(&bytes).map_err(|_| "invalid cold control")?;
         let binding = control_binding(db, ledger)?;
+        // As a daemon starts by it: an index that is in place has ended, also
+        // where a kill came before its control said so.
+        let ended = record.state == IngestionState::Succeeded;
+        let agrees = if db.is_file() {
+            ended || record.phase == Some(IngestionPhase::Publishing)
+        } else {
+            !ended
+        };
         if record.format != 1
             || record.receipts.len() > CAPACITY
             || record.revision == 0
@@ -460,11 +468,9 @@ impl ClosedReceipt {
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
             || (!allow_rebind && record.binding != binding)
+            || !agrees
         {
             return Err("cold control does not match the closed projection".into());
-        }
-        if record.state != IngestionState::Succeeded {
-            return Err("finish cold ingestion before moving this store".into());
         }
         // Keep unknown fields, including future receipt extensions.
         let value = serde_json::from_slice(&bytes).map_err(|_| "invalid cold control")?;

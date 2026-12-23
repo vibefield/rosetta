@@ -133,3 +133,38 @@ pub(crate) static FOLD_ALL: LazyLock<String> = LazyLock::new(|| {
         sample = record_columns("scope"),
     )
 });
+
+/// What a cumulative reading can be held against, in its own terms: input,
+/// output with its thinking, cache reads, cache writes of either lifetime,
+/// thinking, web searches, list price, provider charge.
+const COMPARED: &str =
+    "COALESCE(in_tokens, 0), COALESCE(out_tokens, 0) + COALESCE(think_tokens, 0),
+    COALESCE(cache_r_tokens, 0), COALESCE(cache_w_tokens, 0) + COALESCE(cache_w1h_tokens, 0),
+    COALESCE(think_tokens, 0), COALESCE(web_searches, 0), cost_pusd, billed_pusd";
+
+/// One session's recorded hours with usage (`?1` session, from `?2` to `?3`).
+pub(crate) static SPAN_HOURS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT hour_ts, model, {COMPARED} FROM usage_bucket
+         WHERE session_id = ?1 AND hour_ts >= ?2 AND hour_ts <= ?3
+           AND source = 'recorded' AND {HAS_USAGE}"
+    )
+});
+
+/// The same span, request by request.
+pub(crate) static SPAN_RECORDS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT at, model_key, {COMPARED} FROM (
+           SELECT COALESCE(ts, 0) AS at, COALESCE(model, 'unknown') AS model_key, {message}
+           FROM message
+           WHERE session_id = ?1 AND COALESCE(ts, 0) >= ?2 AND COALESCE(ts, 0) <= ?3
+             AND {HAS_USAGE}
+           UNION ALL
+           SELECT ts AS at, COALESCE(model, 'unknown') AS model_key, {sample}
+           FROM session_usage
+           WHERE session_id = ?1 AND ts >= ?2 AND ts <= ?3 AND {HAS_USAGE}
+         ) ORDER BY at, model_key",
+        message = record_columns("usage_scope"),
+        sample = record_columns("scope"),
+    )
+});

@@ -64,6 +64,34 @@ pub(crate) fn cold_copy(db: &Path) -> Result<tempfile::TempPath, String> {
         .map_err(|e| format!("creating private projection for {}: {e}", db.display()))
 }
 
+/// How the names of a rebuild's private files begin.
+const REBUILD: &str = ".rosetta-rebuild-";
+
+/// An empty private file beside `db`, for a rebuild to build in. A rebuild
+/// that was killed leaves its file, as large as the projection, so every one
+/// that is there goes first; one that can't go is only disk space. The caller
+/// holds this projection's lock. Another one rebuilt in the same folder at
+/// that moment loses its file, fails and stays as it was: a store of the
+/// daemon has a folder of its own.
+pub(crate) fn rebuild_copy(db: &Path) -> Result<tempfile::TempPath, String> {
+    let parent = crate::projection_parent(db);
+    std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(REBUILD.as_bytes())
+            && let Err(e) = std::fs::remove_file(entry.path())
+        {
+            eprintln!("rebuild: {} stays: {e}", entry.path().display());
+        }
+    }
+    tempfile::Builder::new()
+        .prefix(REBUILD)
+        .suffix(".sqlite")
+        .tempfile_in(parent)
+        .map(|file| file.into_temp_path())
+        .map_err(|e| format!("creating rebuild database in {}: {e}", parent.display()))
+}
+
 /// Pages copied per backup step. A step holds the source's shared-cache lock,
 /// so readers of the RAM projection wait at most one step; steps this large
 /// cost nothing measurable over a single whole-database step.
@@ -131,6 +159,24 @@ mod tests {
         assert_eq!(std::fs::metadata(&restarted).unwrap().len(), 0);
         assert!(!journal.exists());
         assert_eq!(std::fs::read(&other).unwrap(), b"other writer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rebuild_whose_file_vanished_installs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("projection.sqlite");
+        drop(rosetta_store::Store::open(&db).unwrap());
+        let installed = std::fs::read(&db).unwrap();
+        let copy = super::rebuild_copy(&db).unwrap();
+        let store = rosetta_store::Store::open_for_rebuild_with_assets(&copy, &db).unwrap();
+        drop(super::rebuild_copy(&db).unwrap());
+        assert!(!copy.exists());
+
+        let instrument = rosetta_pipeline::Instrument::new();
+        crate::publish_private_projection(store, copy, &db, &instrument, |_| Ok(()), || Ok(()))
+            .unwrap_err();
+        assert_eq!(std::fs::read(&db).unwrap(), installed);
     }
 
     #[test]

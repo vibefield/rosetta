@@ -156,6 +156,7 @@ impl AgentAdapter for CopilotAdapter {
             // distinct root id. Until it does, that parent is the best native
             // root fact available for a detached child.
             root_session_id: skim.parent_session_id,
+            own_part: false,
             role: Some(role),
             cwd: skim.cwd,
             project: None,
@@ -288,6 +289,7 @@ fn workspace_skim(stat: &FileStat, document: &[u8]) -> SkimResult {
         parent_session_id: None,
         delegation: None,
         root_session_id: None,
+        own_part: false,
         role: Some(SessionRole::Main),
         cwd: workspace.cwd.and_then(nonempty),
         project: None,

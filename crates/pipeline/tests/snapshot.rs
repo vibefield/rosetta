@@ -175,6 +175,10 @@ fn harness() -> Harness {
     std::fs::create_dir_all(&root).unwrap();
     let db = root.join("agent.db");
     drop(seed_db(&db));
+    // Written a while ago, not in the last second.
+    let written = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let file = std::fs::File::options().write(true).open(&db).unwrap();
+    file.set_modified(written).unwrap();
 
     let opts = IngestOptions::default();
     let instrument = Instrument::new();
