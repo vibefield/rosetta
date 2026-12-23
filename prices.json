@@ -1,7 +1,7 @@
 {
   "format": 1,
   "date": "2026-12-23T19:08:43Z",
-  "hash": "373172ea2732076fc6a4bd5ecbcc094e9e44662af8ef83ac1eb5bbdf8b0e7576",
+  "hash": "69917c51663d84af45c373649b12ec177877b1fa2bab9550f3258903702d571e",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -1026,6 +1026,9 @@
     ]},
     {"provider": "alibaba", "id": "qwen3.8-max", "name": "Qwen3.8 Max", "names": ["qwen3.8-max"], "periods": [
       {"input": 2000000, "output": 6000000, "cache_read": 250000}
+    ]},
+    {"provider": "alibaba", "id": "qwen-max", "name": "qwen-max", "names": ["qwen-max"], "periods": [
+      {"input": 1600000, "output": 6400000, "cache_read": 320000}
     ]}
   ],
   "tiers": [
