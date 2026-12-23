@@ -1,7 +1,7 @@
 {
   "format": 1,
   "date": "2026-12-23T19:08:43Z",
-  "hash": "bea750334f869bed6f99e30960214a20e82655108dcdd5a54a13087d4cd9c909",
+  "hash": "c273eaca19ddb6e5e8a995e5f3fb6f147d071c6a24a463fe54d1f0e026196ad1",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -1056,6 +1056,9 @@
     ]},
     {"provider": "openai", "id": "gpt-daybreak-blue-latest", "name": "gpt-daybreak-blue-latest", "names": ["gpt-daybreak-blue-latest"], "periods": [
       {"input": {"base": 5000000, "above": [[272000, 10000000]]}, "output": {"base": 30000000, "above": [[272000, 45000000]]}, "cache_read": {"base": 500000, "above": [[272000, 1000000]]}, "cache_write": {"base": 6250000, "above": [[272000, 12500000]]}}
+    ]},
+    {"provider": "zai", "id": "glm-5v-turbo", "name": "glm-5v-turbo", "names": ["glm-5v-turbo"], "periods": [
+      {"input": 1200000, "output": 4000000, "cache_read": 240000}
     ]}
   ],
   "tiers": [
