@@ -1,7 +1,7 @@
 {
   "format": 1,
   "date": "2026-12-23T19:08:43Z",
-  "hash": "30c523c815bac8cfa430c61e0bcae6081ba491c6a94d9354ba47a215d90e0b3d",
+  "hash": "9cf1cc6b2e090c23dffd6f28106e81b74d0dfd91ed7b4a533eb2841ec78dc70a",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -822,7 +822,7 @@
       {"input": 250000, "output": 250000}
     ]},
     {"provider": "mistral", "id": "mistral-embed", "name": "Mistral Embed", "names": ["mistral-embed", "mistral-embed-2312"], "periods": [
-      {"input": 100000, "output": 100000}
+      {"input": 100000, "output": 100000, "cache_read": 10000}
     ]},
     {"provider": "mistral", "id": "mistral-large", "name": "Mistral Large", "names": ["mistral-large", "mistral-large-2407", "mistral-large-2411"], "periods": [
       {"input": 2000000, "output": 6000000, "cache_read": 200000}
