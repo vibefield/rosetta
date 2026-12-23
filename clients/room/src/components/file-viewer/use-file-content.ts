@@ -133,6 +133,11 @@ export function useFileContent(
       try {
         const bytes = await source.read(handle, controller.signal);
         if (controller.signal.aborted) return;
+        // Empty after all: nobody knew the size before the read.
+        if (bytes.byteLength === 0) {
+          publish({ status: "empty" });
+          return;
+        }
 
         // The name said text and the bytes disagree. The bytes win: this is
         // the one place a file's kind is decided by what is in it, and it can

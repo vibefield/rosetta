@@ -83,7 +83,8 @@
 .tr-conv .tr-prose p { margin: 0; }
 .tr-conv .tr-prose p + p, .tr-conv .tr-prose p + ul, .tr-conv .tr-prose p + ol,
 .tr-conv .tr-prose ul + p, .tr-conv .tr-prose ol + p { margin-top: 10px; }
-.tr-conv .tr-prose ul, .tr-conv .tr-prose ol { margin: 0; padding-left: 22px; }
+/* The browser's own marks, on a host's page that resets them too. */
+.tr-conv .tr-prose ul, .tr-conv .tr-prose ol { margin: 0; padding-left: 22px; list-style: revert; }
 .tr-conv .tr-prose li { margin-bottom: 4px; }
 .tr-conv .tr-prose li::marker { color: var(--vf-text-tertiary); }
 .tr-conv .tr-prose strong { font-weight: 600; }

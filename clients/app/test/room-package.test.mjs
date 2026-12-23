@@ -33,7 +33,7 @@ test("every export the manifest names is there, and the css is a side effect", (
 
 test("the entry loads and names the room, its helper and the parts a shell reuses", async () => {
   const room = await import("@vibefield/rosetta-room");
-  for (const name of ["HistoryRoom", "catalogStatusOf", "AgentMark", "agentLabel", "lastActive", "hasPrimaryModifier", "shortcutLabel", "MoonGlyph", "SunGlyph"]) {
+  for (const name of ["HistoryRoom", "FileViewerDialog", "catalogStatusOf", "AgentMark", "agentLabel", "lastActive", "hasPrimaryModifier", "shortcutLabel", "MoonGlyph", "SunGlyph"]) {
     assert.ok(room[name], name);
   }
   assert.equal(room.DEFAULT_STORAGE_PREFIX, "ah.");

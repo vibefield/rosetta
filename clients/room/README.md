@@ -373,6 +373,20 @@ address, and draws the room's own document with nothing around it.
   `--vf-fill-hover` wash at 500, a `--vf-text-tertiary` edge — and never the
   select hue the room's landing ring wears for a moment.
 
+## The file viewer (`FileViewerDialog`)
+
+The popup the room opens a file in, for a host with a file to show and no room
+around it. The host gives a `handle` (`FileHandle`: a key, the name, the path
+and the size, negative while nobody knows it), a `source` that stays the same
+object (`FileSource`: `read(handle, signal)` answers the bytes, and what it
+throws is what the reader is told) and `onClose`, which puts `handle` back to
+null; `copyText` is its copy door, for a page that may not write the clipboard.
+It gets the whole popup: the view the name asks for (Markdown drawn or as its
+source, highlighted code, an image, a hex page), Copy path, full screen, Escape,
+and the focus kept inside, then given back to what had it. It stands on the
+document's body, or in the host's own layer when it is given one
+(`portalContainer`), and `styles/room.css` is the one sheet it needs.
+
 ## The conversation view (`@vibefield/rosetta-room/conversation`)
 
 One conversation read by turns, over an ordered chain of sessions: each

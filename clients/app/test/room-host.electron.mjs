@@ -57,6 +57,8 @@ async function run() {
     assert.deepEqual(await check(() => window.roomFixture.log.opened), ['s0'], 'one open for the session being read');
     assert.deepEqual(await check(() => window.roomFixture.log.selections), [null,
       { sessionId: 's0', nativeSessionId: 'native-claude-0', folder: '/Users/demo/Projects/vibe-field' }], 'the host hears the selection');
+    assert.deepEqual(await check(() => [...document.querySelectorAll('.tr-prose :is(ul, ol)')].map(list => getComputedStyle(list).listStyleType)),
+      ['disc', 'decimal'], 'a reply\'s lists have their marks on a page that resets them');
     await pause(300);
     writeFileSync(path.join(temporary, 'plain.png'), (await win.webContents.capturePage()).toPNG());
 

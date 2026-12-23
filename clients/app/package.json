@@ -27,6 +27,7 @@
     "test:worktree-actions": "electron test/worktree-actions.electron.mjs",
     "test:worktree-ledger": "electron test/worktree-ledger.electron.mjs",
     "test:file-viewer-browsers": "electron test/file-viewer-browsers.electron.mjs",
+    "test:file-viewer-alone": "electron test/file-viewer-alone.electron.mjs",
     "test:diff-wrap": "electron test/diff-wrap.electron.mjs",
     "test:artifacts": "electron test/artifacts.electron.mjs",
     "test:ingestion": "electron test/ingestion.electron.mjs",

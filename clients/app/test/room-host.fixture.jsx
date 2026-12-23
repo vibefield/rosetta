@@ -18,6 +18,8 @@ import "../../room/src/styles/host-inputs.css";
 
 const demo = createRoomDemo();
 const firstPrompt = demo.timelines.get("s0")[0];
+// Its last reply ends in a list, for the marks the page takes away.
+demo.timelines.get("s0").findLast((row) => row.body.type === "agent").body.text.text += "\n\n- the head\n- the stage\n\n1. first";
 const [imageA, imageB] = firstPrompt.body.attachments.map((attachment) => attachment.source.asset.digest.slice(0, 4));
 
 export const log = { opened: [], closed: [], images: [], attachments: [], favicons: [], selections: [] };

@@ -38,6 +38,12 @@ export interface FileViewerDialogProps {
   readonly onClose: () => void;
   /** The room's receipt line, so an act is never silent. */
   readonly onReceipt?: (text: string) => void;
+  /** The host's copy door, for a shell whose page may not write the clipboard.
+   * Absent: the room's own, and with no room around it the page's clipboard. */
+  readonly copyText?: HostPort["copyText"] | undefined;
+  /** The host's own layer to stand in, over what the host draws. Absent: the
+   * room's, and with no room around it the document's body. */
+  readonly portalContainer?: HTMLElement | null | undefined;
   /** Desktop browser capabilities, absent in a plain browser tab. */
   readonly openInBrowser: HostPort["openInBrowser"] | null;
   readonly listBrowsers?: HostPort["browsers"] | undefined;
@@ -62,13 +68,16 @@ export function FileViewerDialog({
   homeDirectory,
   onClose,
   onReceipt,
+  copyText,
+  portalContainer,
   openInBrowser,
   listBrowsers,
   asDiff = false,
   renderMarkdown,
   gallery,
 }: FileViewerDialogProps) {
-  const copy = useCopyText();
+  const roomCopy = useCopyText();
+  const copy = copyText ?? roomCopy;
   const [attempt, setAttempt] = useState(0);
   const content = useFileContent(handle, source, asDiff, attempt, Boolean(gallery));
   const retry = () => { gallery?.onRetry(); setAttempt(value => value + 1); };
@@ -137,6 +146,7 @@ export function FileViewerDialog({
       fullscreen={fullscreen}
       onExitFullscreen={() => setFullscreen(false)}
       onKeyDown={gallery?.onKeyDown}
+      portalContainer={portalContainer}
     >
           <FileViewerHeader
             handle={handle.size < 0 && content.status === "ready" && !content.file.image ? { ...handle, size: content.file.bytes.byteLength } : handle}
@@ -162,7 +172,7 @@ export function FileViewerDialog({
               // never flashes this.
               <div className="ah-fileview__state" data-waiting>
                 <b>{gallery ? "Loading image…" : "Reading"}</b>
-                {!gallery && <span>{fmtBytes(handle.size)} from the worktree engine.</span>}
+                {!gallery && handle.size > 0 && <span>{fmtBytes(handle.size)}</span>}
               </div>
             ) : content.status === "empty" ? (
               <div className="ah-fileview__state">
@@ -173,7 +183,7 @@ export function FileViewerDialog({
               <div className="ah-fileview__state">
                 <b>Too large to open here</b>
                 <span>
-                  {handle.size < 0 ? "The image exceeds" : `${fmtBytes(handle.size)}, against`} a {fmtBytes(content.limit)} limit for a{" "}
+                  {handle.size < 0 ? "This file exceeds" : `${fmtBytes(handle.size)}, against`} a {fmtBytes(content.limit)} limit for a{" "}
                   {kind.label} file. The limit is here so the window stays answerable.
                 </span>
               </div>
