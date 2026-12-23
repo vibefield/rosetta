@@ -1,7 +1,7 @@
 {
   "format": 1,
   "date": "2026-12-23T19:08:43Z",
-  "hash": "df739032a718c7977690b4a5b5efd48e0ddb320552bdc1a59e0f8725052814c6",
+  "hash": "03a966cc939af333080d6ff56b46fceeb8341eda94cbf33f8528c3ac5dcf13b1",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -1035,6 +1035,9 @@
     ]},
     {"provider": "alibaba", "id": "qwen3.8-omni-flash", "name": "qwen3.8-omni-flash", "names": ["qwen3.8-omni-flash"], "periods": [
       {"input": 150000, "output": 470000, "cache_read": 16000}
+    ]},
+    {"provider": "mistral", "id": "magistral-medium-latest", "name": "magistral-medium-latest", "names": ["magistral-medium-latest"], "periods": [
+      {"input": 1500000, "output": 7500000, "cache_read": 150000}
     ]}
   ],
   "tiers": [
