@@ -4,6 +4,8 @@
 //   1. It opens at the end, mounts a bounded number of rows, and tells the host the newest turn.
 //   2. At the foot, a new turn keeps the foot in view. Away from it, a new turn moves nothing and the host hears it
 //      is away with one unseen; back at the foot, it hears it is not.
+//   2a. A scroll up in the moment the list settles, before the scroll's own event, is still the reader's: the view does
+//      not go back to the foot, the host hears it is away, and a new turn moves nothing.
 //   2b. At the foot of a chain of three sessions, only the newest is opened and read, whatever rows are in view: its
 //      last turns above a short tail, or only a tail taller than the view (a reply still being written). Earlier
 //      sessions are read as the reader reaches them.
@@ -134,8 +136,8 @@ async function run() {
         document.querySelector(".tr-conv__scroll").clientHeight <= 4 &&
       [...document.querySelectorAll("[data-conv-row]")].some((row) => row.textContent.includes("One more question.")),
     "a new turn at the foot keeps the foot in view");
-    // The new turn's row is measured in the frames after it is drawn, and a scroll that a script sets while that goes on
-    // can be written over by it: wait until the turn has settled, as step 1 does.
+    // The new turn's row is measured in the frames after it is drawn: wait until it has settled, as step 1 does. A
+    // scroll in the moment it settles is step 2a's.
     await frames(10);
     await check(noteScrolls);
     await check(scrollBy, -900);
@@ -150,6 +152,46 @@ async function run() {
     await check(() => { window.convFixture.handle.current.scrollToLatest(); return true; });
     await until(() => window.convFixture.log.away.at(-1)?.[0] === false, "back at the foot, the host hears it");
     console.log("window: follows at the foot, holds away, and the host heard both");
+
+    // 2a. The reader scrolls up in the moment the list settles. The virtualizer reads the scroll by a timer then (150 ms
+    // after it last moved), draws the rows above and corrects the scroll for their heights, all before the event of the
+    // reader's scroll. The timer is held here and let go right after the scroll, so that moment is met every time.
+    await check(() => {
+      const real = window.setTimeout;
+      window.convTimers = { real, settle: null };
+      window.setTimeout = (fn, ms, ...rest) => {
+        if (ms !== 150) return real(fn, ms, ...rest);
+        window.convTimers.settle = fn;
+        return real(() => {}, 0);
+      };
+      window.convFixture.mount({ turns: 300 });
+      return true;
+    });
+    await until(() => {
+      const scroller = document.querySelector(".tr-conv__scroll");
+      const last = [...document.querySelectorAll('[data-conv-row="turn"]')].at(-1);
+      return document.querySelector('.tr-conv[data-conv-state="ready"]') !== null && last?.querySelector(".tr-conv__turn") != null &&
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 4;
+    }, "a fresh view at its foot");
+    await frames(10);
+    assert.ok(await check(() => {
+      const { real, settle } = window.convTimers;
+      window.setTimeout = real;
+      if (settle === null) return false;
+      document.querySelector(".tr-conv__scroll").scrollTop -= 900;
+      settle();
+      return true;
+    }), "the list's settling timer was armed");
+    await frames(12);
+    const settling = await check(view);
+    assert.ok(settling.fromFoot > 600, `a scroll up as the list settles is the reader's (${settling.fromFoot} from the foot)`);
+    await until(() => window.convFixture.log.away.at(-1)?.join() === "true,0", "the host hears it is away");
+    await check(() => { window.convFixture.demo.append("A third."); return true; });
+    await frames(12);
+    const kept = await check(topOf, settling.first.key);
+    assert.ok(Math.abs(kept - settling.first.top) <= 1, `the place holds (${settling.first.top} → ${kept})`);
+    await until(() => window.convFixture.log.away.at(-1)?.join() === "true,1", "the host hears of one unseen");
+    console.log(`window: a scroll up as the list settles is the reader's (${Math.round(settling.fromFoot)} px from the foot)`);
 
     // 2b. At the foot of a chain, nothing earlier is opened or read. Both cases are read first, then held to it.
     const atFoot = async (config) => {
@@ -308,7 +350,7 @@ async function run() {
 
     // 6. Every state and its slot; every open closed.
     const balances = await check(() => window.convFixture.unmount());
-    assert.equal(balances.length, 6);
+    assert.equal(balances.length, 7);
     for (const [at, { opens, closes }] of balances.entries()) {
       assert.ok(opens > 0 && opens === closes, `view ${at + 1}: opens ${opens}, closes ${closes}`);
     }
@@ -326,7 +368,7 @@ async function run() {
     await check(() => { window.convFixture.mount({ turns: 0 }); return true; });
     await until(() => document.querySelector('.tr-conv[data-conv-state="ready"] [data-slot="empty"]') !== null, "an empty chain draws its slot");
     const states = await check(() => window.convFixture.unmount());
-    for (const { opens, closes } of states.slice(6)) assert.equal(opens, closes, `opens ${opens}, closes ${closes}`);
+    for (const { opens, closes } of states.slice(7)) assert.equal(opens, closes, `opens ${opens}, closes ${closes}`);
     console.log(`window: reading, unavailable (unsupported, refused), catching up and empty each drew their slot; ` +
       `every view closed what it opened (${states.map(({ opens }) => opens).join(", ")} opens)`);
 
