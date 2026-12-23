@@ -1,7 +1,7 @@
 {
   "format": 1,
   "date": "2026-12-23T19:08:43Z",
-  "hash": "5f383921c723e58c3a060730a910bca16c53a4036d1dc37d421f05ef415f51ad",
+  "hash": "7b55de41029471d11f35ed006284d89e47ceeccdb0388df1880b1f4b08043735",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -1047,6 +1047,9 @@
     ]},
     {"provider": "openai", "id": "gpt-6-luna-healthcare", "name": "gpt-6-luna-healthcare", "names": ["gpt-6-luna-healthcare"], "periods": [
       {"input": {"base": 100000, "above": [[272000, 200000]]}, "output": {"base": 500000, "above": [[272000, 750000]]}, "cache_read": {"base": 10000, "above": [[272000, 20000]]}, "cache_write": {"base": 125000, "above": [[272000, 250000]]}}
+    ]},
+    {"provider": "openai", "id": "gpt-6.1-terra-healthcare", "name": "gpt-6.1-terra-healthcare", "names": ["gpt-6.1-terra-healthcare"], "periods": [
+      {"input": {"base": 1000000, "above": [[272000, 2000000]]}, "output": {"base": 5000000, "above": [[272000, 7500000]]}, "cache_read": {"base": 50000, "above": [[272000, 100000]]}, "cache_write": {"base": 1250000, "above": [[272000, 2500000]]}}
     ]}
   ],
   "tiers": [
