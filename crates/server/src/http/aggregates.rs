@@ -1,5 +1,5 @@
 //! The aggregates: a project's heatmap, its usage by model and by hour, one
-//! day's usage, its contribution rows, and the price catalog's coverage.
+//! day's usage, its contribution rows, and the price book's coverage.
 //!
 //! Each is a fold over a store's derived rollups. A daemon of one store
 //! answers from it exactly as before. Over several stores each store is read
@@ -17,11 +17,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::response::Json;
 use rosetta_protocol::{
-    ContributionResponse, DayUsageResponse, HeatmapResponse, PricingResponse, PricingSource,
-    UnpricedModel, UsageResponse,
+    ContributionResponse, DayUsageResponse, HeatmapResponse, PriceBook, PricingResponse,
+    PricingSource, UnpricedModel, UsageResponse,
 };
 use rosetta_store::queries::{self, HeatmapDay, HourTotal, ModelDay, ModelHour, Spend};
 
@@ -265,8 +266,8 @@ pub(super) async fn day_usage(
     }))
 }
 
-/// The price catalog behind every cost figure, and the pricing version the
-/// open projection's rollup was priced with. Its coverage report reads the
+/// The price book behind every cost figure, and the pricing version the open
+/// projection's rollup was priced with. Its coverage report reads the
 /// same `usage_bucket` rollup the other aggregates do, which an unpublished
 /// RAM build has not folded yet, so it shares their gate.
 ///
@@ -286,7 +287,8 @@ pub(super) async fn pricing(
         Ok((version, unpriced))
     })
     .await?;
-    let catalog_version = rosetta_pricing::pricing_version().to_owned();
+    let book = rosetta_pricing::current();
+    let catalog_version = book.version().to_owned();
     let versions: Vec<Option<String>> = answers
         .iter()
         .map(|(_, (version, _))| version.clone())
@@ -312,7 +314,7 @@ pub(super) async fn pricing(
         .into_iter()
         .map(
             |(model, (tokens, first_hour_ms, last_hour_ms))| UnpricedModel {
-                reason: if rosetta_pricing::resolve(&model).is_none() {
+                reason: if book.resolve(&model).is_none() {
                     "unknown_model".to_owned()
                 } else {
                     "unpriced".to_owned()
@@ -330,19 +332,46 @@ pub(super) async fn pricing(
         basis: "list_price_equivalent".to_owned(),
         catalog_version,
         projection_version,
-        models: u32::try_from(rosetta_pricing::models().len()).unwrap_or(u32::MAX),
+        book: Some(said(book)),
+        models: u32::try_from(book.models.len()).unwrap_or(u32::MAX),
         unpriced,
-        sources: rosetta_pricing::sources()
+        sources: book
+            .sources
             .iter()
             .map(|source| PricingSource {
-                name: source.name.to_owned(),
-                url: source.url.to_owned(),
-                revision: source.revision.to_owned(),
-                sha256: source.sha256.to_owned(),
-                license: source.license.to_owned(),
+                name: source.name.to_string(),
+                url: source.url.to_string(),
+                revision: source.revision.to_string(),
+                sha256: source.sha256.to_string(),
+                license: source.license.to_string(),
             })
             .collect(),
     }))
+}
+
+fn said(book: &rosetta_pricing::Book) -> PriceBook {
+    PriceBook {
+        version: book.version().to_owned(),
+        date: book.date.to_string(),
+        built_in: book.is_built_in(),
+    }
+}
+
+/// `POST /api/pricing`, its body a price file. Once taken, it prices every
+/// answer, and the stored rows as soon as their writers have priced them
+/// again. A refused file changes nothing, and the answer says why.
+pub(super) async fn adopt_prices(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<PriceBook>, Failure> {
+    let Some(daemon) = state.control.clone() else {
+        return Err(Failure::bad_request("no daemon runs here to keep prices"));
+    };
+    super::stores::control(daemon, move |control| {
+        control.adopt_prices(&String::from_utf8_lossy(&body))
+    })
+    .await?;
+    Ok(Json(said(rosetta_pricing::current())))
 }
 
 /// One row per top-level session of the project. Over several stores a row

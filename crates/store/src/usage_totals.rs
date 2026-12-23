@@ -190,7 +190,7 @@ struct Reading {
 /// One model under each of its names: dated, aliased, or with its context
 /// window behind it.
 fn model_key(model: &str) -> &str {
-    resolve(model).map_or_else(|| strip_context_tag(model), |model| model.id)
+    resolve(model).map_or_else(|| strip_context_tag(model), |model| &*model.id)
 }
 
 /// Whether the tree's readings now add something else than they did.

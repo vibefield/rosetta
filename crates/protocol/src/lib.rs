@@ -739,10 +739,10 @@ pub struct ContributionResponse {
     pub rows: Vec<ContributionRow>,
 }
 
-/// The price catalog behind every cost figure (ARCHITECTURE §4.1.3): one
-/// list-price-equivalent basis for every agent, the compiled pricing version
-/// (catalog plus calculator revision), and the version the projection's
-/// rollup was priced with (the daemon re-prices on open when they differ).
+/// The price book behind every cost figure (ARCHITECTURE §4.1.3): one
+/// list-price-equivalent basis for every agent, the pricing version in use
+/// (the book plus the calculator revision), and the version the projection's
+/// rollup was priced with (the daemon prices it again when they differ).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 pub struct PricingResponse {
@@ -751,12 +751,29 @@ pub struct PricingResponse {
     pub basis: String,
     pub catalog_version: String,
     pub projection_version: Option<String>,
+    /// The book in use; older daemons, whose book is always their own, omit
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub book: Option<PriceBook>,
     pub models: u32,
     pub sources: Vec<PricingSource>,
     /// Coverage: every model in the open projection with usage the catalog
     /// could not price, largest first. A new model shows up here the day it
     /// is first used, before anyone notices a low figure.
     pub unpriced: Vec<UnpricedModel>,
+}
+
+/// Which prices are in use.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+pub struct PriceBook {
+    /// The same text as `catalog_version`.
+    pub version: String,
+    /// When the book last changed, an RFC 3339 instant.
+    pub date: String,
+    /// Whether it is the daemon's own table, no newer price file being in use.
+    pub built_in: bool,
 }
 
 /// One model's unpriced usage in the open projection.

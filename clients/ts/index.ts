@@ -156,6 +156,7 @@ export type * from "./generated/SessionSourcesResponse";
 export type * from "./generated/SessionSource";
 export type * from "./generated/StoreStatus";
 export type * from "./generated/UsageScope";
+export type * from "./generated/PriceBook";
 export type * from "./generated/PricingResponse";
 export type * from "./generated/PricingSource";
 export type * from "./generated/ServiceTier";

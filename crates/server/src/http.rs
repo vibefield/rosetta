@@ -527,6 +527,12 @@ pub fn router(state: AppState) -> Router {
             get(aggregates::contribution),
         )
         .route("/api/pricing", get(aggregates::pricing))
+        // A newer price file is a write, and under the origin guard like
+        // every write.
+        .route(
+            "/api/pricing",
+            axum::routing::post(aggregates::adopt_prices).route_layer(origin_guard()),
+        )
         .route("/api/activity", get(activity::activity))
         .route("/api/spend", get(spend::spend))
         .route("/api/sessions", get(sessions))
@@ -570,8 +576,8 @@ pub fn router(state: AppState) -> Router {
             "/api/sessions/{id}/artifacts/{publication_id}/content",
             get(artifacts::content),
         )
-        // The one write that reaches the disk (RO-32): it places one capture
-        // by its digest below --export-root. Bearer only, since no grant
+        // The one write outside the daemon's own folder (RO-32): it places one
+        // capture by its digest below --export-root. Bearer only, since no grant
         // opens a POST, and under the origin guard like every write.
         .route(
             "/api/sessions/{id}/artifacts/{publication_id}/export",

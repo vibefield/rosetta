@@ -1,14 +1,34 @@
 from __future__ import annotations
 
+import hashlib
 import unittest
 from decimal import Decimal
+from unittest import mock
 
-from tools.pricing import generate
+from tools.pricing import book, generate
+
+NOW = "2099-01-01T00:00:00Z"
 
 
 class GenerateTests(unittest.TestCase):
-    def test_committed_catalog_is_current(self) -> None:
-        self.assertEqual(generate.GENERATED.read_text(), generate.build())
+    def test_committed_files_are_current(self) -> None:
+        for path, text in generate.build(NOW).items():
+            self.assertTrue(path.read_text() == text, f"{path.name} is stale")
+
+    def test_the_book_is_dated_when_it_changes_and_only_then(self) -> None:
+        committed = book.load(generate.BOOK.read_text())
+        catalog = generate.load()
+        catalog.models[0].periods[0].prices["input"] = generate.Rate(1)
+        with mock.patch.object(generate, "load", return_value=catalog):
+            changed = generate.build(NOW)
+        self.assertEqual(book.load(changed[generate.BOOK])["date"], NOW)
+        self.assertIn(f'DATE: &str = "{NOW}"', changed[generate.GENERATED])
+        self.assertNotEqual(committed["date"], NOW)
+
+    def test_the_file_carries_the_hash_of_its_own_text(self) -> None:
+        text = generate.BOOK.read_text()
+        digest = book.load(text)["hash"]
+        self.assertEqual(hashlib.sha256(text.replace(digest, "").encode()).hexdigest(), digest)
 
     def test_prices_convert_exactly_or_fail(self) -> None:
         self.assertEqual(generate._exact(Decimal("3.75"), generate.MTOK, "t"), 3_750_000)
@@ -17,6 +37,9 @@ class GenerateTests(unittest.TestCase):
             generate._exact(Decimal("0.0000001"), generate.MTOK, "t")
         with self.assertRaises(generate.PricingError):
             generate._exact(0.075, generate.MTOK, "t")
+        # A zero is a price nobody knows, never a free one.
+        with self.assertRaises(generate.PricingError):
+            generate._exact(Decimal(0), generate.MTOK, "t")
 
     def test_prefix_literals_are_exact_aliases_only(self) -> None:
         clause = {"or": [{"starts_with": "claude-opus-5"}, {"regex": "^x$"}, {"contains": "opus"}]}
@@ -48,8 +71,6 @@ class GenerateTests(unittest.TestCase):
         # Vertex's partner-model Claude entries never shadow Anthropic's own.
         self.assertEqual(by_alias["claude-opus-4-6"].provider, "anthropic")
         self.assertTrue(all(rule["source"] for rule in catalog.tier_rules))
-        self.assertTrue(catalog.version.startswith("genai-prices@"))
-        self.assertIn("+data@", catalog.version)
         # A [[patch]] completes an upstream model's rates in every period.
         kimi = by_alias["kimi-k3"]
         for period in kimi.periods:
@@ -65,18 +86,6 @@ class GenerateTests(unittest.TestCase):
         route = next(rule for rule in catalog.route_rules if rule["route"] == "anthropic/us")
         self.assertIn("claude-opus-5-5", route["models"])
         self.assertNotIn("claude-haiku-4-5", route["models"])
-
-    def test_rendered_version_digests_the_tables(self) -> None:
-        rendered = generate.build()
-        version = next(line for line in rendered.splitlines() if "CATALOG_VERSION" in line)
-        self.assertRegex(version, r"\+tables@[0-9a-f]{12}\"")
-        # Any change to the tables changes the digest, so the projection re-prices.
-        catalog = generate.load()
-        catalog.tier_rules.pop()
-        other = next(
-            line for line in generate.render(catalog).splitlines() if "CATALOG_VERSION" in line
-        )
-        self.assertNotEqual(version, other)
 
     def test_rule_windows_and_days(self) -> None:
         self.assertEqual(generate._day("1970-01-11", "t"), 10)

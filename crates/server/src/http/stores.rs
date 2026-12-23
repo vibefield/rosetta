@@ -70,7 +70,7 @@ impl From<ControlError> for Failure {
 
 /// Run one call of the daemon's control off the async pool: a reload waits
 /// for its sessions, a delete for its engine to stop.
-async fn control<T, F>(control: Arc<dyn StoreControl>, call: F) -> Result<T, Failure>
+pub(super) async fn control<T, F>(control: Arc<dyn StoreControl>, call: F) -> Result<T, Failure>
 where
     T: Send + 'static,
     F: FnOnce(&dyn StoreControl) -> Result<T, ControlError> + Send + 'static,

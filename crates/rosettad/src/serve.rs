@@ -293,6 +293,7 @@ pub(crate) fn serve(flags: Flags, started: Instant) -> Result<(), String> {
     // Both single-store and format-2 service pass through here, before
     // discovery, startup recovery, database creation and listener readiness.
     flags.configure_scratch(&db)?;
+    crate::prices::load(&db);
     // The starter-slice budget is the tunable under sweep: unset = the
     // blessed default, `--slice-budget 0` = whole files, anything else = a
     // byte target with the default record floor.
@@ -1631,6 +1632,9 @@ fn drive_live_runners(
                 .iter_mut()
                 .map(|(identity, runner)| (&*identity, runner));
             crate::stores::reselect::answer(request, runners, store, instrument, health, hub)?;
+        }
+        if store.reprice().map_err(|error| error.to_string())? {
+            hub.usage_moved_all();
         }
         for (identity, runner) in runners.iter_mut() {
             if stop.load(Ordering::SeqCst) {

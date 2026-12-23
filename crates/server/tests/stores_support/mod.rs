@@ -255,6 +255,16 @@ pub struct Reply {
 }
 
 pub async fn call(app: &Router, method: &str, uri: &str, authorization: &str) -> Reply {
+    send(app, method, uri, authorization, "").await
+}
+
+pub async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    authorization: &str,
+    body: &'static str,
+) -> Reply {
     let response = app
         .clone()
         .oneshot(
@@ -262,7 +272,7 @@ pub async fn call(app: &Router, method: &str, uri: &str, authorization: &str) ->
                 .method(method)
                 .uri(uri)
                 .header("authorization", authorization)
-                .body(Body::empty())
+                .body(Body::from(body))
                 .unwrap(),
         )
         .await

@@ -131,6 +131,7 @@ pub(super) async fn spend(
         );
     }
     sessions.sort_by_key(|(at, _)| *at);
+    let book = rosetta_pricing::current();
     // A named session that was not found can be in a store still being built.
     let all_named = named.is_some_and(|ids| ids.len() == sessions.len());
     Ok(Json(SpendResponse {
@@ -139,8 +140,8 @@ pub(super) async fn spend(
         until_ms: until,
         step_ms: ask.step,
         prices: SpendPrices {
-            name: rosetta_pricing::pricing_version().to_owned(),
-            date: rosetta_pricing::CATALOG_DATE.to_owned(),
+            name: book.version().to_owned(),
+            date: book.date[..10].to_owned(),
         },
         truncated: cut || !(whole || all_named),
         sessions: sessions.into_iter().map(|(_, spend)| spend).collect(),

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 
 fn at(day: &str) -> Option<i64> {
@@ -31,13 +33,13 @@ fn request<'a>(model: &'a str, day: &str) -> Request<'a> {
 #[test]
 fn exact_matching_never_uses_a_prefix() {
     assert_eq!(
-        resolve("claude-opus-5").map(|m| m.id),
+        resolve("claude-opus-5").map(|m| &*m.id),
         Some("claude-opus-5")
     );
     // genai-prices' old `starts_with: claude-opus-5` would have priced this
     // as Opus 5 (2.06x too high); it is its own catalog model.
     assert_eq!(
-        resolve("claude-opus-5-5").map(|m| m.id),
+        resolve("claude-opus-5-5").map(|m| &*m.id),
         Some("claude-opus-5-5")
     );
     assert!(resolve("gpt-5.6-sol-pro").is_none());
@@ -131,23 +133,23 @@ fn a_promotion_ends_on_its_day_and_the_days_before_keep_their_price() {
 fn reseller_spellings_resolve_only_through_cited_aliases() {
     // Copilot, OpenRouter and Hermes spell Claude versions with a dot.
     assert_eq!(
-        resolve("claude-fable-5.1").map(|m| m.id),
+        resolve("claude-fable-5.1").map(|m| &*m.id),
         Some("claude-fable-5-1")
     );
     assert_eq!(
-        resolve("anthropic/claude-opus-5.5").map(|m| m.id),
+        resolve("anthropic/claude-opus-5.5").map(|m| &*m.id),
         Some("claude-opus-5-5")
     );
     // Kimi Code plan ids.
-    assert_eq!(resolve("k3-256k").map(|m| m.id), Some("kimi-k3"));
+    assert_eq!(resolve("k3-256k").map(|m| &*m.id), Some("kimi-k3"));
     assert_eq!(
-        resolve("kimi-code/kimi-for-coding-highspeed").map(|m| m.id),
+        resolve("kimi-code/kimi-for-coding-highspeed").map(|m| &*m.id),
         Some("kimi-k2.7-code-highspeed")
     );
     // Grok Build's spellings of the listed models, including 4.7's Fast serving.
-    assert_eq!(resolve("grok-4.7-build").map(|m| m.id), Some("grok-4.7"));
+    assert_eq!(resolve("grok-4.7-build").map(|m| &*m.id), Some("grok-4.7"));
     assert_eq!(
-        resolve("grok-4.7-build-fast").map(|m| m.id),
+        resolve("grok-4.7-build-fast").map(|m| &*m.id),
         Some("grok-4.7-fast")
     );
     assert!(resolve("grok-4.8-build").is_none());
@@ -168,46 +170,50 @@ fn bedrock_and_cloudflare_ids_name_the_creators_models() {
         ("eu.anthropic.claude-sonnet-4-6-v1:0", "claude-sonnet-4-6"),
         ("openai.gpt-6-sol-v1", "gpt-6-sol"),
     ] {
-        assert_eq!(resolve(bedrock).map(|m| m.id), Some(expected), "{bedrock}");
+        assert_eq!(
+            resolve(bedrock).map(|m| &*m.id),
+            Some(expected),
+            "{bedrock}"
+        );
     }
     // Dots inside a plain id are not a vendor segment.
     assert_eq!(
-        resolve("gemini-2.5-flash").map(|m| m.id),
+        resolve("gemini-2.5-flash").map(|m| &*m.id),
         Some("gemini-2.5-flash")
     );
     assert!(resolve("us.unknownvendor.claude-opus-4-6-v1").is_none());
     // A leading `@` (Cloudflare Workers AI) is a prefix, not a version suffix.
     assert_eq!(
-        resolve("@cf/moonshotai/kimi-k3").map(|m| m.id),
+        resolve("@cf/moonshotai/kimi-k3").map(|m| &*m.id),
         Some("kimi-k3")
     );
     assert_eq!(
-        resolve("claude-opus-4-6@20260301").map(|m| m.id),
+        resolve("claude-opus-4-6@20260301").map(|m| &*m.id),
         Some("claude-opus-4-6")
     );
 }
 
 #[test]
 fn stamps_tags_and_vendor_prefixes_are_removed_before_the_exact_lookup() {
-    let haiku = resolve("claude-haiku-4-5-20251001").map(|m| m.id);
+    let haiku = resolve("claude-haiku-4-5-20251001").map(|m| &*m.id);
     assert_eq!(haiku, Some("claude-haiku-4-5"));
     assert_eq!(
-        resolve("claude-opus-4-6[1m]").map(|m| m.id),
+        resolve("claude-opus-4-6[1m]").map(|m| &*m.id),
         Some("claude-opus-4-6")
     );
     assert_eq!(
-        resolve("Claude-Opus-4-6").map(|m| m.id),
+        resolve("Claude-Opus-4-6").map(|m| &*m.id),
         Some("claude-opus-4-6")
     );
     assert_eq!(
-        resolve("gpt-5.6-sol-2026-07-10").map(|m| m.id),
+        resolve("gpt-5.6-sol-2026-07-10").map(|m| &*m.id),
         Some("gpt-5.6-sol")
     );
-    assert_eq!(resolve("x-ai/grok-4.6").map(|m| m.id), Some("grok-4.6"));
-    assert_eq!(resolve("k3").map(|m| m.id), Some("kimi-k3"));
+    assert_eq!(resolve("x-ai/grok-4.6").map(|m| &*m.id), Some("grok-4.6"));
+    assert_eq!(resolve("k3").map(|m| &*m.id), Some("kimi-k3"));
     // Grok Build's spellings are cited aliases of the listed models.
-    assert_eq!(resolve("grok-4.6-build").map(|m| m.id), Some("grok-4.6"));
-    assert_eq!(resolve("grok-4.5-build").map(|m| m.id), Some("grok-4.5"));
+    assert_eq!(resolve("grok-4.6-build").map(|m| &*m.id), Some("grok-4.6"));
+    assert_eq!(resolve("grok-4.5-build").map(|m| &*m.id), Some("grok-4.5"));
     assert!(resolve("<synthetic>").is_none());
 }
 
@@ -230,8 +236,8 @@ fn remembered_resolutions_equal_fresh_ones() {
         for index in 0..ids.len() {
             let id = ids[(index * (round + 1)) % ids.len()];
             assert_eq!(
-                resolve(id).map(|m| m.id),
-                resolve_uncached(id).map(|m| m.id),
+                resolve(id).map(|m| &*m.id),
+                current().resolve_uncached(id).map(|m| &*m.id),
                 "{id}"
             );
         }
@@ -514,40 +520,25 @@ fn wire_conversion_rounds_once_half_away_from_zero() {
 
 #[test]
 fn the_catalog_is_well_formed() {
-    let aliases = generated::ALIASES;
-    assert!(
-        aliases.windows(2).all(|pair| pair[0].0 < pair[1].0),
-        "aliases sorted and unique"
-    );
-    for model in models() {
+    let mut names = BTreeSet::new();
+    for model in current().models.iter() {
         assert!(!model.periods.is_empty(), "{} has a price", model.id);
-        for period in model.periods {
-            for rate in [
-                period.prices.input,
-                period.prices.output,
-                period.prices.cache_read,
-                period.prices.cache_write,
-                period.prices.cache_write_1h,
-                period.prices.output_reasoning,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                assert!(rate.base >= 0);
-                assert!(
-                    rate.tiers
-                        .windows(2)
-                        .all(|pair| pair[0].start < pair[1].start)
-                );
-            }
+        for name in model.names.iter() {
+            assert!(names.insert(name), "{name} finds one model");
+        }
+        for (_, rate) in model
+            .periods
+            .iter()
+            .flat_map(|period| period.prices.rates())
+        {
+            let steps = rate.tiers.windows(2);
+            assert!(steps.into_iter().all(|pair| pair[0].start < pair[1].start));
         }
     }
-    assert!(CATALOG_VERSION.starts_with("genai-prices@"));
-    assert_eq!(
-        pricing_version(),
-        format!("{CATALOG_VERSION}+calc{CALCULATOR_REVISION}")
-    );
-    assert!(tier_rules().iter().all(|rule| !rule.source.is_empty()));
+    let rules = current().tier_rules.iter();
+    assert!(rules.into_iter().all(|rule| !rule.source.is_empty()));
+    assert!(pricing_version().starts_with(&format!("prices@{}+", current().date)));
+    assert!(pricing_version().ends_with(&format!("+calc{CALCULATOR_REVISION}")));
 }
 
 #[test]

@@ -1017,6 +1017,10 @@ impl StoreControl for NoControl {
     fn delete(&self, _: &str) -> Result<rosetta_protocol::DeleteStoreResponse, ControlError> {
         Err(ControlError::Internal("not under test".into()))
     }
+
+    fn adopt_prices(&self, _: &str) -> Result<(), ControlError> {
+        Err(ControlError::Internal("not under test".into()))
+    }
 }
 
 /// Under a control, the state keeps nothing of its first store: once the set

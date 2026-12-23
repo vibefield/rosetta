@@ -1,0 +1,49 @@
+{
+  "format": 1,
+  "date": "2026-12-22T05:12:37Z",
+  "hash": "0a2e1441420e3d1b1795e961ac5b19757699565f8eaec6a06f9557782b73d851",
+  "sources": [
+    {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"}
+  ],
+  "models": [
+    {"provider": "anthropic", "id": "claude-haiku-4-5", "name": "Claude Haiku 4.5", "names": ["claude-4-5-haiku", "claude-4.5-haiku", "claude-haiku-4-5", "claude-haiku-4.5"], "periods": [
+      {"input": 1000000, "output": 5000000, "cache_read": 100000, "cache_write": 1250000, "cache_write_1h": 2000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "anthropic", "id": "claude-opus-5-5", "name": "Claude Opus 5.5", "names": ["claude-5-5-opus", "claude-5.5-opus", "claude-opus-5-5", "claude-opus-5.5"], "periods": [
+      {"input": 4000000, "output": 20000000, "cache_read": 200000, "cache_write": 5000000, "cache_write_1h": 8000000, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.6-cyber", "name": "gpt-5.6-cyber", "names": ["gpt-5.6-cyber"], "periods": [
+      {"input": 12500000, "output": 75000000, "cache_read": 1250000, "cache_write": 15625000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.6-luna", "name": "GPT-5.6 Luna", "names": ["gpt-5-6-luna", "gpt-5.6-luna", "gpt-5.6-luna-900k"], "periods": [
+      {"input": {"base": 1000000, "above": [[272000, 2000000]]}, "output": {"base": 6000000, "above": [[272000, 9000000]]}, "cache_read": {"base": 100000, "above": [[272000, 200000]]}, "cache_write": {"base": 1250000, "above": [[272000, 2500000]]}, "cache_write_1h": {"base": 500000, "above": [[272000, 1000000]]}, "web_search_call": 10000000000},
+      {"from": "2026-07-30", "input": {"base": 200000, "above": [[272000, 400000]]}, "output": {"base": 1200000, "above": [[272000, 1800000]]}, "cache_read": {"base": 20000, "above": [[272000, 40000]]}, "cache_write": {"base": 250000, "above": [[272000, 500000]]}, "cache_write_1h": {"base": 500000, "above": [[272000, 1000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "openai", "id": "gpt-5.6-sol", "name": "GPT-5.6 Sol", "names": ["gpt-5-6", "gpt-5-6-sol", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-sol-900k"], "periods": [
+      {"input": {"base": 5000000, "above": [[272000, 10000000]]}, "output": {"base": 30000000, "above": [[272000, 45000000]]}, "cache_read": {"base": 500000, "above": [[272000, 1000000]]}, "cache_write": {"base": 6250000, "above": [[272000, 12500000]]}, "web_search_call": 10000000000},
+      {"from": "2026-08-21", "input": {"base": 4000000, "above": [[272000, 8000000]]}, "output": {"base": 20000000, "above": [[272000, 30000000]]}, "cache_read": {"base": 400000, "above": [[272000, 800000]]}, "cache_write": {"base": 5000000, "above": [[272000, 10000000]]}, "cache_write_1h": {"base": 10000000, "above": [[272000, 20000000]]}, "web_search_call": 10000000000},
+      {"from": "2026-12-01", "input": {"base": 5000000, "above": [[272000, 10000000]]}, "output": {"base": 30000000, "above": [[272000, 45000000]]}, "cache_read": {"base": 500000, "above": [[272000, 1000000]]}, "cache_write": {"base": 6250000, "above": [[272000, 12500000]]}, "cache_write_1h": {"base": 12500000, "above": [[272000, 25000000]]}, "web_search_call": 10000000000}
+    ]},
+    {"provider": "x-ai", "id": "grok-4.6", "name": "Grok 4.6", "names": ["grok-4.6", "grok-4.6-build", "grok-4.6-latest", "x-ai/grok-4.6"], "periods": [
+      {"input": {"base": 2000000, "above": [[199999, 4000000]]}, "output": {"base": 6000000, "above": [[199999, 12000000]]}, "cache_read": {"base": 500000, "above": [[199999, 1000000]]}, "web_search_call": 5000000000}
+    ]},
+    {"provider": "google", "id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "names": ["gemini-3.8-flash", "gemini-flash-latest"], "periods": [
+      {"input": 750000, "output": 3750000, "cache_read": 75000, "web_search_call": 14000000000},
+      {"from": "2027-01-01", "input": 1500000, "output": 7500000, "cache_read": 150000, "web_search_call": 14000000000}
+    ]},
+    {"provider": "deepseek", "id": "deepseek-flash", "name": "DeepSeek V4.1 Flash", "names": ["deepseek-flash", "deepseek-v4.1-flash"], "periods": [
+      {"input": 150000, "output": 600000, "cache_read": 3000},
+      {"daily_s": [3600, 14400], "input": 300000, "output": 1200000, "cache_read": 6000},
+      {"daily_s": [21600, 36000], "input": 300000, "output": 1200000, "cache_read": 6000}
+    ]},
+    {"provider": "alibaba", "id": "qwen3.8-max", "name": "Qwen3.8 Max", "names": ["qwen3.8-max"], "periods": [
+      {"input": 2000000, "output": 6000000}
+    ]}
+  ],
+  "tiers": [
+
+  ],
+  "routes": [
+
+  ]
+}

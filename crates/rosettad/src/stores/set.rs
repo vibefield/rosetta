@@ -1040,6 +1040,10 @@ impl StoreControl for Stores {
         }
         crate::stores::delete::delete(self, name)
     }
+
+    fn adopt_prices(&self, file: &str) -> Result<(), ControlError> {
+        crate::prices::adopt(&self.db, file)
+    }
 }
 
 /// A sessions cursor: this prefix, then the last session id answered.

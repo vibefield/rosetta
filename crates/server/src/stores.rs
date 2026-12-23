@@ -58,6 +58,9 @@ pub trait StoreControl: Send + Sync {
     fn reload(&self, wait: Duration) -> Result<ReloadResponse, ControlError>;
     /// `POST /api/stores/{name}/delete`: delete one store and its folder.
     fn delete(&self, name: &str) -> Result<DeleteStoreResponse, ControlError>;
+    /// `POST /api/pricing`: put a price file in use and keep it for the next
+    /// start.
+    fn adopt_prices(&self, file: &str) -> Result<(), ControlError>;
 }
 
 /// Why a store call was refused. The transport maps each variant to the

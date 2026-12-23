@@ -281,6 +281,11 @@ impl Daemon {
         request(&self.origin, "POST", path, Some(body))
     }
 
+    /// [`Daemon::post`] of a body of an exact text.
+    pub fn post_text(&self, path: &str, body: &str) -> (u16, serde_json::Value) {
+        exchange(&self.origin, "POST", path, Some(body))
+    }
+
     /// Stop the daemon where it stands (`STOP`), or let it run again
     /// (`CONT`). A stopped daemon writes nothing more, and what it had
     /// written still reaches its readers.
@@ -401,10 +406,21 @@ pub fn request(
     path: &str,
     body: Option<&serde_json::Value>,
 ) -> (u16, serde_json::Value) {
+    let text = body.map(ToString::to_string);
+    exchange(origin, method, path, text.as_deref())
+}
+
+/// [`request`] with a body of an exact text.
+pub fn exchange(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, serde_json::Value) {
     let address = origin.strip_prefix("http://").unwrap();
     let mut stream = TcpStream::connect(address).unwrap();
     stream.set_read_timeout(Some(CEILING)).unwrap();
-    let payload = body.map(ToString::to_string).unwrap_or_default();
+    let payload = body.unwrap_or_default();
     let content = if body.is_some() {
         format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",

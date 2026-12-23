@@ -1,0 +1,62 @@
+name: Prices
+
+# Brings the price file on the branch `prices` to what two of three public
+# lists agree on (tools/pricing/update.py). Each changed price is a commit of
+# its own, and what no two lists agree on becomes an issue.
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prices
+
+jobs:
+  update:
+    name: Update the price file
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - uses: ./.github/actions/rust
+      - name: Fetch the three lists
+        run: |
+          mkdir lists
+          fetch() { curl --fail --silent --show-error --location --retry 3 --output "lists/$1.json" "$2"; }
+          fetch genai-prices https://raw.githubusercontent.com/pydantic/genai-prices/main/prices/new_data/v2/data.json
+          fetch models.dev https://models.dev/api.json
+          fetch LiteLLM https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json
+      # The first run begins the branch, with this checkout's own book.
+      - name: Fetch the published file
+        run: |
+          git clone --quiet --depth 1 --branch prices "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" published \
+            || git init --quiet --initial-branch prices published
+          git -C published config user.name 'github-actions[bot]'
+          git -C published config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          cp published/prices.json held.json || cp crates/pricing/src/prices.json held.json
+      - name: Bring it up to date
+        run: python -m tools.pricing update lists published > questions.md
+      - name: Ask the daemon's own check whether it is taken
+        run: cargo run --locked --package rosetta-pricing --example takes -- published/prices.json held.json
+      - name: Publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: git -C published push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" HEAD:prices
+      - name: Ask about what no two lists agree on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -s questions.md ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title 'Prices the lists do not agree on' --body-file questions.md
+          fi

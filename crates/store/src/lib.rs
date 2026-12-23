@@ -936,6 +936,13 @@ impl Store {
         Ok(u64::try_from(changed_ids.len()).unwrap_or(u64::MAX))
     }
 
+    /// Price the stored usage again when another price book has come into use
+    /// since it was last priced. The live loop asks on every tick; `true` says
+    /// that every cost in the rollup may have changed.
+    pub fn reprice(&mut self) -> Result<bool, StoreError> {
+        pricing::ensure_current(&mut self.conn)
+    }
+
     /// Apply a search worker acknowledgement through the canonical single
     /// writer. A stale projection epoch is rejected without deleting repairs.
     pub fn acknowledge_search(

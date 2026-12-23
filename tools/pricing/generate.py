@@ -1,5 +1,6 @@
 """Compile the vendored genai-prices data plus Rosetta's cited overlay into the
-static Rust catalog `crates/pricing/src/generated.rs`.
+price book: the static Rust table `crates/pricing/src/generated.rs`, and the
+same book as a file, `crates/pricing/src/prices.json`.
 
 Everything here is exact: prices are parsed as decimals and converted to
 integer pico-USD per token (or per call), and a price that does not convert
@@ -14,11 +15,13 @@ import json
 import re
 import tomllib
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
+
+from . import book
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / "crates" / "pricing" / "catalog"
@@ -26,10 +29,10 @@ UPSTREAM = CATALOG / "genai-prices" / "data.json"
 UPSTREAM_SOURCE = CATALOG / "genai-prices" / "SOURCE.toml"
 OVERLAY = CATALOG / "overlay.toml"
 GENERATED = ROOT / "crates" / "pricing" / "src" / "generated.rs"
+BOOK = ROOT / "crates" / "pricing" / "src" / "prices.json"
 
-# Bumped with any change to how the tables are derived. The catalog version
-# also carries a digest of the rendered tables, so a derivation change that
-# alters them re-prices projections even if this constant is forgotten.
+# Bumped with any change to how the tables are derived; named beside the
+# overlay's hash in the book's sources.
 GENERATOR_VERSION = 2
 
 # First-party model creators whose list prices define "API-equivalent" cost,
@@ -121,8 +124,8 @@ def _exact(value: Any, scale: Decimal, where: str) -> int:
     if isinstance(value, float):
         raise PricingError(f"{where}: float price {value!r}; prices must parse as decimals")
     scaled = Decimal(str(value)) * scale
-    if scaled != scaled.to_integral_value() or scaled < 0:
-        raise PricingError(f"{where}: {value} does not convert to a non-negative integer pico-USD rate")
+    if scaled != scaled.to_integral_value() or scaled <= 0:
+        raise PricingError(f"{where}: {value} does not convert to a positive integer pico-USD rate")
     return int(scaled)
 
 
@@ -263,7 +266,6 @@ class Catalog:
     tier_rules: list[dict[str, Any]]
     route_rules: list[dict[str, Any]]
     sources: list[dict[str, str]]
-    version: str
 
 
 def load() -> Catalog:
@@ -432,15 +434,7 @@ def load() -> Catalog:
             "license": "rosetta",
         },
     ]
-    # The tables' own digest is appended by `build`, so the version changes
-    # whenever anything a stored cost depends on changes.
-    version = (
-        f"genai-prices@{source['revision'][:12]}+data@{source['sha256'][:12]}"
-        f"+overlay@{overlay_sha[:12]}+gen{GENERATOR_VERSION}"
-    )
-    if len(models) > 65_535:
-        raise PricingError("too many models for a u16 alias index")
-    return Catalog(models, aliases, tier_rules, route_rules, sources, version)
+    return Catalog(models, aliases, tier_rules, route_rules, sources)
 
 
 def _decimal_tree(value: Any) -> Any:
@@ -461,14 +455,14 @@ def _int(value: int) -> str:
 
 
 def _str(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)
+    return f"Borrowed({json.dumps(value, ensure_ascii=False)})"
 
 
 def _rust_rate(rate: Rate | None) -> str:
     if rate is None:
         return "None"
     tiers = ", ".join(f"TierStep {{ start: {_int(start)}, rate: {_int(value)} }}" for start, value in rate.tiers)
-    return f"Some(Rate {{ base: {_int(rate.base)}, tiers: &[{tiers}] }})"
+    return f"Some(Rate {{ base: {_int(rate.base)}, tiers: Borrowed(&[{tiers}]) }})"
 
 
 def _rust_constraint(constraint: tuple[str, Any]) -> str:
@@ -489,16 +483,69 @@ def _rust_day(value: int | None) -> str:
     return "None" if value is None else f"Some({value})"
 
 
-def render(catalog: Catalog) -> str:
-    """The generated module. The version line is rendered last: it carries a
-    digest of every table below it."""
-    tables = render_tables(catalog)
-    digest = hashlib.sha256(tables.encode()).hexdigest()[:12]
-    version = f"{catalog.version}+tables@{digest}"
+def _iso(day: int) -> str:
+    return (date(1970, 1, 1) + timedelta(days=day)).isoformat()
+
+
+def _file_period(period: Period) -> dict[str, Any]:
+    kind, value = period.constraint
+    row: dict[str, Any] = {}
+    if kind == "from_day":
+        row["from"] = _iso(value)
+    elif kind == "time_of_day":
+        row["daily_s"] = list(value)
+    for name in (*TOKEN_FIELDS, "web_search_call", "request"):
+        rate = period.prices.get(name)
+        if isinstance(rate, Rate):
+            row[name] = {"base": rate.base, "above": [list(step) for step in rate.tiers]} if rate.tiers else rate.base
+        elif rate is not None:
+            row[name] = rate
+    return row
+
+
+def _file_rule(rule: dict[str, Any]) -> dict[str, Any]:
+    row = {key: value for key, value in rule.items() if value is not None and key not in ("from_day", "until_day")}
+    for key in ("from", "until"):
+        if rule[f"{key}_day"] is not None:
+            row[key] = _iso(rule[f"{key}_day"])
+    return row
+
+
+def _names(catalog: Catalog) -> list[list[str]]:
+    """The names each model is found by, in the models' order."""
+    names: list[list[str]] = [[] for _ in catalog.models]
+    for alias in sorted(catalog.aliases):
+        names[catalog.aliases[alias]].append(alias)
+    return names
+
+
+def document(catalog: Catalog) -> dict[str, Any]:
+    """The catalog as the price file says it: the same tables `render` compiles."""
+    return {
+        "sources": catalog.sources,
+        "models": [
+            {
+                "provider": model.provider,
+                "id": model.id,
+                "name": model.name,
+                "names": names,
+                "periods": [_file_period(period) for period in model.periods],
+            }
+            for model, names in zip(catalog.models, _names(catalog))
+        ],
+        "tiers": [_file_rule(rule) for rule in catalog.tier_rules],
+        "routes": [_file_rule(rule) for rule in catalog.route_rules],
+    }
+
+
+def render(catalog: Catalog, file: dict[str, Any]) -> str:
+    """The generated module: the tables, and the date and hash of the file that says the same."""
     head = [
         "// @generated by `python3 -m tools.pricing generate` from",
         "// crates/pricing/catalog/ (vendored genai-prices data + the Rosetta overlay).",
         "// Do not edit by hand; edit the overlay or re-vendor upstream and regenerate.",
+        "",
+        "use std::borrow::Cow::Borrowed;",
         "",
         "use rosetta_core::ServiceTier;",
         "",
@@ -506,16 +553,12 @@ def render(catalog: Catalog) -> str:
         "    Constraint, Model, Period, Prices, Rate, RouteRule, Source, TierRule, TierStep,",
         "};",
         "",
-        f"pub(crate) const CATALOG_VERSION: &str = {_str(version)};",
+        f'pub(crate) const DATE: &str = "{file["date"]}";',
+        f'pub(crate) const HASH: &str = "{file["hash"]}";',
         "",
-    ]
-    return "\n".join(head) + tables
-
-
-def render_tables(catalog: Catalog) -> str:
-    out = [
         "pub(crate) static SOURCES: &[Source] = &[",
     ]
+    out = head
     for source in catalog.sources:
         out.append(
             "    Source { "
@@ -524,11 +567,9 @@ def render_tables(catalog: Catalog) -> str:
             f"license: {_str(source['license'])} }},"
         )
     out += ["];", "", "pub(crate) static MODELS: &[Model] = &["]
-    for model in catalog.models:
-        out.append(
-            f"    Model {{ provider: {_str(model.provider)}, id: {_str(model.id)}, "
-            f"name: {_str(model.name)}, periods: &["
-        )
+    for model, names in zip(catalog.models, _names(catalog)):
+        out.append(f"    Model {{ provider: {_str(model.provider)}, id: {_str(model.id)}, name: {_str(model.name)},")
+        out.append(f"        names: Borrowed(&[{', '.join(map(_str, names))}]), periods: Borrowed(&[")
         for period in model.periods:
             prices = period.prices
             fields = [f"{name}: {_rust_rate(prices.get(name))}" for name in TOKEN_FIELDS]
@@ -537,11 +578,7 @@ def render_tables(catalog: Catalog) -> str:
             out.append(f"        Period {{ constraint: {_rust_constraint(period.constraint)}, prices: Prices {{")
             out.extend(f"            {field}," for field in fields)
             out.append("        } },")
-        out.append("    ] },")
-    out += ["];", "", "/// Sorted by alias for binary search; the value indexes `MODELS`.",
-            "pub(crate) static ALIASES: &[(&str, u16)] = &["]
-    for alias in sorted(catalog.aliases):
-        out.append(f"    ({_str(alias)}, {catalog.aliases[alias]}),")
+        out.append("    ]) },")
     out += ["];", "", "pub(crate) static TIER_RULES: &[TierRule] = &["]
     for rule in catalog.tier_rules:
         model = "None" if rule["model"] is None else f"Some({_str(rule['model'])})"
@@ -556,7 +593,7 @@ def render_tables(catalog: Catalog) -> str:
         models = ", ".join(_str(model) for model in rule["models"])
         out.append(
             f"    RouteRule {{ route: {_str(rule['route'])}, provider: {_str(rule['provider'])}, "
-            f"models: &[{models}], numerator: {rule['numerator']}, "
+            f"models: Borrowed(&[{models}]), numerator: {rule['numerator']}, "
             f"denominator: {rule['denominator']}, from_day: {_rust_day(rule['from_day'])}, "
             f"until_day: {_rust_day(rule['until_day'])}, source: {_str(rule['source'])} }},"
         )
@@ -564,9 +601,12 @@ def render_tables(catalog: Catalog) -> str:
     return "\n".join(out)
 
 
-def build() -> str:
-    return render(load())
-
-
-def write(source: str) -> None:
-    GENERATED.write_text(source)
+def build(now: str) -> dict[Path, str]:
+    """Both files' texts. The book is dated by its last change: the committed date while it is the committed book,
+    `now` once it is not."""
+    catalog = load()
+    held = BOOK.read_text() if BOOK.exists() else ""
+    text = book.dump(document(catalog), book.load(held)["date"]) if held else ""
+    if text != held or not held:
+        text = book.dump(document(catalog), now)
+    return {GENERATED: render(catalog, book.load(text)), BOOK: text}

@@ -63,6 +63,11 @@ enrollment reload `POST /api/enrollment/reload` and the store delete
 `POST /api/stores/{name}/delete`. Both need the bearer when one is configured
 (§5.4: no grant opens a store route).
 
+*Correction (2026-12-22):* one more write sits under the Origin rule:
+`POST /api/pricing` puts a newer price file in use and keeps it as `prices.json`
+beside the projection. It needs the bearer when one is configured, and no grant
+opens it.
+
 ## 3. Credentials and carriers
 
 | Credential | `Authorization` header | WebSocket subprotocol pair |

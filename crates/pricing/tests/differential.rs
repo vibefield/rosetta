@@ -3,7 +3,7 @@
 //! model, every dated period, cached/1-hour/reasoning/long-context/search
 //! shapes. Rosetta's integer calculator must reproduce each total exactly.
 
-use rosetta_pricing::{Request, Unit, Unpriced, list_cost, resolve, sources};
+use rosetta_pricing::{Request, Unit, Unpriced, current, list_cost, resolve};
 use serde_json::Value;
 
 #[test]
@@ -12,7 +12,7 @@ fn every_reference_vector_prices_identically() {
     let document: Value = serde_json::from_str(raw).expect("vectors parse");
     let revision = document["source"]["revision"].as_str().unwrap();
     assert_eq!(
-        sources()[0].revision,
+        current().sources[0].revision,
         revision,
         "vectors were generated from a different upstream revision; rerun tools.pricing.vectors"
     );
@@ -22,7 +22,7 @@ fn every_reference_vector_prices_identically() {
     for vector in vectors {
         let model = vector["model"].as_str().unwrap();
         assert_eq!(
-            resolve(model).map(|entry| entry.id),
+            resolve(model).map(|entry| &*entry.id),
             Some(model),
             "catalog id {model} resolves to itself"
         );

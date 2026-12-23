@@ -2757,10 +2757,12 @@ exact integer product, and sums never drift. `i64` pico-USD covers $9.2M per sum
 carries aggregates as integer micro-USD, rounded half-up once at the boundary, which
 JavaScript represents exactly up to $9 billion.
 
-**The price catalog.** `crates/pricing` compiles a static table that `tools/pricing`
+**The price book.** `crates/pricing` compiles a static table that `tools/pricing`
 generates. The source is pydantic/genai-prices v2 data (MIT), vendored at a pinned commit
 with its license and SHA-256, plus a repo-owned overlay. The generated table is committed, so
-every price change is a reviewable diff.
+every price change is a reviewable diff. The same run writes the same book as a file,
+`crates/pricing/src/prices.json`, one line for each price period. A book has a date, its last
+change, and a hash.
 
 - *Basis:* the model creator's first-party API list price ("API-equivalent"). Reseller
   tables (OpenRouter, Copilot, Bedrock) never feed the headline figure.
@@ -2788,8 +2790,10 @@ every price change is a reviewable diff.
   servings of a listed model alias the listed model — Grok Build's `grok-4.x-build` (xAI's
   charge equals list to the tick until a mid-August 2026 discount), OpenCode Zen's `*-free`
   ids — because the figure is what the usage would cost at list. A model with no published
-  list price, such as Zen's stealth `big-pickle` or `codex-auto-review`, stays unpriced, and
-  any billed amount is still shown.
+  list price, such as Zen's stealth `big-pickle`, stays unpriced, and any billed amount is
+  still shown. `codex-auto-review` (Codex's automatic reviewer) is a name and not a model:
+  OpenAI says which model answers to it, so it costs what that model lists, GPT-5.4 until
+  2026-07-29 and GPT-5.6 Luna from the 30th, dated like any price.
 - *Multipliers scale tokens only:* service-tier and residency rules multiply the token cost,
   as their sources cite. Per-call search fees and per-request fees stay flat. Anthropic fast
   mode is 2× on Fable 5.2 (from 2026-11-09), Opus 5.5 (from 2026-09-22), Opus 5 and Opus 4.8
@@ -2821,12 +2825,34 @@ every price change is a reviewable diff.
   placeholder and never a guess (decision, 2026-09-24); the record prices for its prompt, and
   `usage_bucket.unrecorded_output` counts these records so every aggregate holding one reads
   as partial, a lower bound. The transcript head marks the reply the same way.
-- *Version:* `rosetta_pricing::CATALOG_VERSION` combines the upstream commit, the data's
-  SHA-256, the overlay's hash, the generator version and a digest of the rendered tables, so a
-  generator change that alters any table re-prices projections whether or not the constant was
-  bumped. `pricing_version()` adds the calculator's revision, bumped with any change to what a
-  record costs under an unchanged catalog (3: dated tier and route rules, Bedrock and `@`
-  spellings).
+- *Version:* `pricing_version()` is the date and hash of the book in use, plus the
+  calculator's revision, bumped with any change to what a record costs under an unchanged book
+  (3: dated tier and route rules, Bedrock and `@` spellings). The hash covers the whole file,
+  so any change to a table re-prices projections.
+- *A newer book while the daemon runs:* `POST /api/pricing` takes a price file as its body. The
+  daemon checks it, puts it in use, and keeps it as `prices.json` beside the projection, where
+  the next start finds it before any store opens. The built-in table is the floor: the newer of
+  the two is used. A file is refused, and the book in use stays, when it does not parse, its
+  hash is not that of its text, it is not newer or is dated more than a day ahead, it has lost
+  a name, or it holds a price of zero, no price where there was one, or a price ten times or a
+  tenth of the one in use, at any moment either book names. The file is not signed: a forged one
+  could show a wrong estimate and nothing more. A true tenfold change therefore reaches people
+  with a release.
+- *Keeping the file current:* every six hours `.github/workflows/prices.yml` runs
+  `tools/pricing/update.py`. It reads three public lists (genai-prices, models.dev, LiteLLM)
+  and changes the file on the branch `prices` where two of them say the same, each changed
+  model in a commit of its own. A price that moved gets a period from that day; a price or a
+  model nobody knew is taken to have been so before. These change nothing and become an issue:
+  what no two lists agree on, a move to ten times or a tenth, and a step this repository dated
+  ahead that the lists still deny in its first week (on 2026-12-01 two of them kept GPT-5.6
+  Sol's old price until 15:49 UTC). Tier and route multipliers, search fees and models priced by
+  the hour stay as this repository has them. When its own book changes, the job starts from
+  that and carries over what it has found since genai-prices was last taken. It never takes a
+  name or a price away, because a daemon refuses a file that has lost one: a wrong price is
+  corrected by stating the right one, not by removing it. Before it publishes, it asks the
+  daemon's own check, for a daemon with the built-in table and for one with the last published
+  file (`crates/pricing/examples/takes.rs`): a daemon that refuses one file refuses every later
+  one that keeps the fault.
 - *Coverage report:* `/api/pricing` lists every model in the open projection with unpriced
   usage — id, tokens, first and last hour, and whether the id is unknown to the catalog — so
   a model launched yesterday shows up the day it is first used, before anyone notices a low
@@ -2837,10 +2863,13 @@ every price change is a reviewable diff.
   complete coverage.
 
 **Re-pricing never replays the ledger.** `projection_state.pricing_version` records the
-pricing version the rollup costs were computed with. A writer opening a complete projection
-compares it with the compiled one. On mismatch, one transaction recomputes the cost
-columns from the stored facts and stamps the new version; this took about 0.65 s for 327,520
-usage rows on the 2026-09-11 corpus (diagnostic). A cold fold stamps the version it used.
+pricing version the rollup costs were computed with. A writer compares it with the book in use
+when it opens a complete projection and on each tick of its live loop. On mismatch, one
+transaction recomputes the cost columns from the stored facts and stamps the new version; this
+took about 0.65 s for 327,520 usage rows on the 2026-09-11 corpus (diagnostic). A connection
+prices by the book it was bound to and stamps that book's version, so no rollup mixes two: a
+cold build that a new book overtakes finishes by its own and is priced again once it is live.
+Until then `/api/spend` prices what it reads beside the hour rows by their book too.
 
 **Pricing runs only for consumers that use it.** The general message decoder reads and
 validates stored facts without computing USD. Transcript pages, exact-row lookups, team
@@ -2934,8 +2963,8 @@ on `/api/pricing`.
 Heatmap days, model days, hour totals
 and contribution rows gain `cost_micro_usd`, `billed_micro_usd` and `unpriced_tokens` beside
 `tokens`, so contribution rows can be ranked by spend. Timeline responses carry each
-response's read-time cost. `GET /api/pricing` reports the catalog version, its sources and
-coverage.
+response's read-time cost. `GET /api/pricing` reports the book in use (its version, its date,
+and whether it is the built-in one), its sources and coverage.
 
 **Performance budget.** Diagnostic measurements on the 2026-09-11 projection, taken on a loaded
 M1 Max: pricing costs 36–39 ns per usage row. The cold fold grows by 68–72 ms, from 545–582 ms,
@@ -4104,7 +4133,8 @@ rosetta/
 │   └── …                     # watch.toml first; evidence added breadth-first
 ├── tools/groundtruth/        # stdlib Python evidence pipeline               (Phase 1)
 ├── clients/                  # generated consumer packages, e.g. typescript/ (Phase 4)
-└── .github/workflows/        # ci.yml; release-watch.yml when automation is enabled
+└── .github/workflows/        # ci.yml; prices.yml (§4.1.3); release-watch.yml when
+                              #   automation is enabled
 ```
 
 Dependency rule (enforced, not aspirational): `adapters → {core, adapter-support}`;
