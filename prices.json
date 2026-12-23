@@ -1,7 +1,7 @@
 {
   "format": 1,
   "date": "2026-12-23T19:08:43Z",
-  "hash": "03a966cc939af333080d6ff56b46fceeb8341eda94cbf33f8528c3ac5dcf13b1",
+  "hash": "6344369b920056767cb31b1862e5dbeaddb76fa5d43ce05acd9b7141a82c8a5b",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -1038,6 +1038,9 @@
     ]},
     {"provider": "mistral", "id": "magistral-medium-latest", "name": "magistral-medium-latest", "names": ["magistral-medium-latest"], "periods": [
       {"input": 1500000, "output": 7500000, "cache_read": 150000}
+    ]},
+    {"provider": "mistral", "id": "ministral-14b-latest", "name": "ministral-14b-latest", "names": ["ministral-14b-latest"], "periods": [
+      {"input": 200000, "output": 200000, "cache_read": 20000}
     ]}
   ],
   "tiers": [
