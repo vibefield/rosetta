@@ -1,7 +1,6 @@
 - `claude-sonnet-4-5`: input ours $3 ($6 above 200,000), genai-prices $3 ($6 above 200,000), LiteLLM $3; output ours $15 ($22.5 above 200,000), genai-prices $15 ($22.5 above 200,000), LiteLLM $15; cache_read ours $0.3 ($0.6 above 200,000), genai-prices $0.3 ($0.6 above 200,000), LiteLLM $0.3; cache_write ours $3.75 ($7.5 above 200,000), genai-prices $3.75 ($7.5 above 200,000), LiteLLM $3.75; cache_write_1h ours $6 ($12 above 200,000), genai-prices $6 ($12 above 200,000), LiteLLM $6
 - `gpt-4o-mini-tts`: output ours $12, genai-prices $12, LiteLLM $10
 - `gpt-5.6-cyber`: input ours $12.5, genai-prices $12.5, LiteLLM $12.5 ($25 above 272,000); output ours $75, genai-prices $75, LiteLLM $75 ($112.5 above 272,000); cache_read ours $1.25, genai-prices $1.25, LiteLLM $1.25 ($2.5 above 272,000); cache_write ours $15.625, genai-prices $15.625, LiteLLM $15.625 ($31.25 above 272,000)
-- `gpt-6-cyber`: cache_write ours $25, genai-prices $25, LiteLLM $25 ($50 above 272,000)
 - `grok-4-0709`: input ours $1.25 ($2.5 above 199,999), genai-prices $3; output ours $2.5 ($5 above 199,999), genai-prices $15; cache_read ours $0.2 ($0.4 above 199,999), genai-prices $0.75
 - `grok-4-1-fast-non-reasoning`: input ours $1.25 ($2.5 above 199,999), genai-prices $0.2; output ours $2.5 ($5 above 199,999), genai-prices $0.5; cache_read ours $0.2 ($0.4 above 199,999), genai-prices $0.05
 - `grok-4-1-fast-reasoning`: input ours $1.25 ($2.5 above 199,999), genai-prices $0.2; output ours $2.5 ($5 above 199,999), genai-prices $0.5; cache_read ours $0.2 ($0.4 above 199,999), genai-prices $0.05
@@ -10,6 +9,7 @@
 - `grok-code-fast-1`: input ours $1.25 ($2.5 above 199,999), genai-prices $0.2, LiteLLM $1 ($2 above 199,999); output ours $2.5 ($5 above 199,999), genai-prices $1.5, LiteLLM $2 ($4 above 199,999); cache_read ours $0.2 ($0.4 above 199,999), genai-prices $0.02, LiteLLM $0.2 ($0.4 above 199,999)
 - `gemini-2.5-pro`: input ours $0.75, genai-prices $0.75, models.dev $1.5, LiteLLM $1.25 ($2.5 above 200,000); output ours $3.75, genai-prices $3.75, models.dev $7.5, LiteLLM $10 ($15 above 200,000); cache_read ours $0.075, genai-prices $0.075, models.dev $0.15, LiteLLM $0.125 ($0.25 above 200,000)
 - `deepseek-v3.2`: input ours $0.2288, genai-prices $0.2288, LiteLLM $0.28; output ours $0.3432, genai-prices $0.3432, LiteLLM $0.4
+- `voxtral-small-24b-2507`: output ours $0.4, genai-prices $0.3
 - `qwen3.6-plus`: cache_read ours $0.1 ($0.4 above 256,000), models.dev $0.05 ($0.2 above 256,000)
 - `qwen3.7-plus`: input ours $0.4 ($1.2 above 256,000), models.dev $0.276 ($0.826 above 256,000); output ours $1.6 ($4.8 above 256,000), models.dev $1.101 ($3.301 above 256,000); cache_read ours $0.08 ($0.24 above 256,000), models.dev $0.056 ($0.166 above 256,000); cache_write ours $0.5 ($1.5 above 256,000), models.dev $0.344 ($1.032 above 256,000)
 - `qwen3.6-flash`: cache_read ours $0.05 ($0.2 above 256,000), models.dev $0.025 ($0.1 above 256,000)
