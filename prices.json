@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "date": "2026-12-23T19:08:43Z",
-  "hash": "c273eaca19ddb6e5e8a995e5f3fb6f147d071c6a24a463fe54d1f0e026196ad1",
+  "date": "2026-12-24T18:56:26Z",
+  "hash": "2ec255c24f0f0735b87de264d045b030b3f0f3fd33748469cb9697a3345790ba",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -309,7 +309,8 @@
     ]},
     {"provider": "openai", "id": "gpt-6-cyber", "name": "gpt-6-cyber", "names": ["gpt-6-cyber"], "periods": [
       {"input": 20000000, "output": 100000000, "cache_read": 2000000, "cache_write": 25000000},
-      {"from": "2026-11-24", "input": {"base": 20000000, "above": [[272000, 40000000]]}, "output": {"base": 100000000, "above": [[272000, 150000000]]}, "cache_read": {"base": 2000000, "above": [[272000, 4000000]]}, "cache_write": 25000000}
+      {"from": "2026-11-24", "input": {"base": 20000000, "above": [[272000, 40000000]]}, "output": {"base": 100000000, "above": [[272000, 150000000]]}, "cache_read": {"base": 2000000, "above": [[272000, 4000000]]}, "cache_write": 25000000},
+      {"from": "2026-12-24", "input": {"base": 20000000, "above": [[272000, 40000000]]}, "output": {"base": 100000000, "above": [[272000, 150000000]]}, "cache_read": {"base": 2000000, "above": [[272000, 4000000]]}, "cache_write": {"base": 25000000, "above": [[272000, 50000000]]}}
     ]},
     {"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "names": ["gpt-6-luna", "gpt-6-luna-900k"], "periods": [
       {"input": {"base": 100000, "above": [[272000, 200000]]}, "output": {"base": 500000, "above": [[272000, 750000]]}, "cache_read": {"base": 10000, "above": [[272000, 20000]]}, "cache_write": {"base": 125000, "above": [[272000, 250000]]}, "cache_write_1h": {"base": 250000, "above": [[272000, 500000]]}, "web_search_call": 10000000000}
