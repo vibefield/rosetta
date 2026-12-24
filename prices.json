@@ -1,7 +1,7 @@
 {
   "format": 1,
   "date": "2026-12-24T18:56:26Z",
-  "hash": "1bb703aafeca0bb3467d0e1806ee44f5c52a5f1889203b36c33456f4af9da791",
+  "hash": "fff005a06a7edc65ffa75ca8185fe03b3baba154ee7a19a90f6df2d557d6bae8",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -1063,6 +1063,9 @@
     ]},
     {"provider": "openai", "id": "gpt-6.2-cyber", "name": "gpt-6.2-cyber", "names": ["gpt-6.2-cyber"], "periods": [
       {"input": {"base": 40000000, "above": [[272000, 80000000]]}, "output": {"base": 200000000, "above": [[272000, 300000000]]}, "cache_read": {"base": 2000000, "above": [[272000, 4000000]]}, "cache_write": {"base": 50000000, "above": [[272000, 100000000]]}}
+    ]},
+    {"provider": "openai", "id": "gpt-6.3-astra-law", "name": "gpt-6.3-astra-law", "names": ["gpt-6.3-astra-law"], "periods": [
+      {"input": {"base": 8000000, "above": [[272000, 16000000]]}, "output": {"base": 40000000, "above": [[272000, 60000000]]}, "cache_read": {"base": 400000, "above": [[272000, 800000]]}, "cache_write": {"base": 10000000, "above": [[272000, 20000000]]}}
     ]}
   ],
   "tiers": [
