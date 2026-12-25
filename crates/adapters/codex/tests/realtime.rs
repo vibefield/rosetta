@@ -244,6 +244,13 @@ fn a_call_reads_as_what_was_said_with_the_work_between() {
             "turn ended",
         ]
     );
+    // Codex's own id for each spoken line.
+    let ids: Vec<_> = messages(&ops)
+        .into_iter()
+        .filter_map(|row| row.native_id.as_deref())
+        .filter(|id| id.starts_with("rt-"))
+        .collect();
+    assert_eq!(ids, ["rt-2", "rt-3", "rt-6", "rt-8", "rt-12", "rt-13"]);
     assert!(
         !ops.iter().any(|op| matches!(op, IngestOp::Drift(_))),
         "{ops:#?}"
