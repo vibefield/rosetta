@@ -211,8 +211,9 @@ def summarize(run_dir):
         }
     out["prepare"] = prep
     out["streamPrepared"] = {e.get("agent"): {k: e.get(k) for k in ("records", "parsed", "unknown", "hardErrors", "oversized",
-                                                                      "quarantined", "filesMissing", "retriesExhausted",
-                                                                      "conflicts", "filesIncomplete", "captureWallMs")}
+                                                                      "quarantined", "filesMissing", "filesUnreadable",
+                                                                      "retriesExhausted", "conflicts", "filesIncomplete",
+                                                                      "captureWallMs")}
                              for e in report["otherEvents"] if e.get("event") == "stream-prepared"}
 
     # Writer.

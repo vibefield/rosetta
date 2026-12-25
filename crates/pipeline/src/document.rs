@@ -100,9 +100,24 @@ pub(crate) fn stream_document_group(
     let mut retries = 0_u32;
     let snapshot = loop {
         opts.check_cancelled()?;
-        match instrument.time(Metric::ReadNanos, || {
+        let read = match instrument.time(Metric::ReadNanos, || {
             rosetta_capture::snapshot_document(&path, document_limit)
-        })? {
+        }) {
+            Ok(read) => read,
+            // Never the empty generation of a document that is gone.
+            Err(error) => {
+                return crate::snapshot::leave_unreadable(
+                    relative_path,
+                    group,
+                    error,
+                    instrument,
+                    report,
+                    file_health,
+                    session_health,
+                );
+            }
+        };
+        match read {
             rosetta_capture::DocumentOutcome::Ready(snapshot) => break Some(snapshot),
             rosetta_capture::DocumentOutcome::Missing => {
                 report.files_missing += group.len();

@@ -8,6 +8,8 @@
 //! fails the pass.
 #![cfg(unix)]
 
+mod locked;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -161,6 +163,7 @@ impl Run {
             &instrument,
             Some(&mut self.ledger),
         )?;
+        locked::none_met(&instrument)?;
         let streamed = stream_backfill_into(
             &PiAdapter,
             &world.runtime,
@@ -172,6 +175,7 @@ impl Run {
             Some(&mut self.ledger),
         )?;
         assert_eq!(streamed.hard_errors, 0);
+        locked::none_met(&instrument)?;
         self.ledger.flush()?;
         Ok((report, files))
     }

@@ -182,9 +182,9 @@ timing.
 > ends wherever the file stops it, by the end-of-file rules — which decide activation and the
 > seal, for a replacement generation too. A transcript caught mid-append (its file ends inside a
 > record its writer has not finished) ends at its last complete record, the checkpoint keeping
-> the unfinished suffix as ordinary append growth for the live runner. A source that vanishes, or
-> keeps changing under every retry, after part of a generation was read ends that generation at
-> the last record read; one that cannot be read at all closes *skipped* — the writer applies
+> the unfinished suffix as ordinary append growth for the live runner. A source that vanishes,
+> keeps changing under every retry, or fails a read, after part of a generation was read ends that
+> generation at the last record read; one that cannot be read at all closes *skipped* — the writer applies
 > nothing for it and its cursor keeps the fresh checkpoint, from which the live runner reads it if
 > it returns — and a heal that cannot read its sibling again keeps the generation the sibling was
 > held with. An unclean generation activates its parseable rows, a JSONL replacement and any
@@ -215,14 +215,16 @@ timing.
 > **Fresh-start tolerance (2026-09-28).** Publication stays runtime-granular for runtime-admission
 > adapters, and root-tree adapters publish per closure-proven tree (R1, below), but a fresh or
 > resumed start no longer refuses a runtime for per-file imperfections the live path already
-> absorbs: a file that vanished during metadata; a transcript no skim identifies — counted
-> *unfinished* instead when no delimiter ends its first record yet, which makes it not yet a
-> session — a source missing or unstable at capture; and malformed records. Withheld files wait
+> absorbs: a file that vanished during metadata; a file that cannot be read (below); a transcript
+> no skim identifies — counted *unfinished* instead when no delimiter ends its first record yet,
+> which makes it not yet a session — a source missing or unstable at capture; and malformed
+> records. Withheld files wait
 > for the live runner's first-sighting or movement admission; sessions whose sources were cut
 > short or unclean publish `Streaming`. A runtime that tolerated anything prints one line,
-> `<kind>: tolerated per-file imperfections (vanished=…, unfinished=…, unidentified=…,
-> missing=…, unstable=…, hard_errors=…, incomplete=…)`, and the profile counts files vanished
-> during metadata, unidentified, unfinished, missing at capture, and unstable under every retry.
+> `<kind>: tolerated per-file imperfections (vanished=…, unreadable=…, unfinished=…,
+> unidentified=…, missing=…, unstable=…, hard_errors=…, incomplete=…)`, and the profile counts
+> files vanished during metadata, unreadable (in each phase), unidentified, unfinished, missing at
+> capture, and unstable under every retry.
 > Recovery also tolerates normalization errors already present in the staged raw ledger,
 > reports their count separately from source catch-up, and preserves their raw records and
 > Streaming readiness. The daemon regression exercises a malformed sealed record through
@@ -243,8 +245,117 @@ timing.
 > source that names a session of another lane's tree or of a tree already closed (below), and what
 > only a bug or corruption leaves — a closed source with a gap in its operation sequence, an
 > undecodable final checkpoint, or no terminal generation. Finite `ingest`, `watch` and the
-> disk-progressive engine keep the strict gate that refuses every shortfall. The
-> producers do not read their own files (2026-09-27): every runtime registers its fresh JSONL
+> disk-progressive engine keep the strict gate that refuses every shortfall.
+>
+> **Unreadable files (2026-12-25).** A file that is there and cannot be read (no permission, a bad
+> sector, a stale network handle, another process's lock on Windows) costs a pass that file only,
+> in every mode and in both phases. `CaptureError::unreadable_source` decides which errors those
+> are, from a closed list of the system's answers about one file, and only for a read of the
+> agent's own file. Everything else fails the pass as before: a limit of the process or the machine
+> (open files, memory, space), a refused configuration or checkpoint, a failure on the ledger, and
+> one on our own temporary copy (`CaptureError::Scratch`). SQLite does not say which file failed or
+> why, so when it cannot open or read a database the capture layer reads the database, its `-wal`,
+> `-shm` and `-journal` itself, and a system error one of those reads gives makes the database
+> unreadable. So do two more cases, in which every file reads and SQLite would have to write. One
+> is a database in WAL mode with no `-wal` or no `-shm` beside it, in a folder this process may not
+> write: SQLite has to create the missing file, and the system is asked whether the folder refuses.
+> The other is a rollback journal that holds a change nobody finished, as a writer that was killed
+> leaves it: SQLite has to take the change back first, which the agent does when it next opens the
+> database. Any other failure of SQLite still fails the pass, a corrupt database's included.
+>
+> Nothing already projected is lost: no cursor passes unread bytes, and no generation is replaced or
+> abandoned for a failed read. A first generation a read cuts short activates every whole record
+> before the failure, in a live pass as in a private build: left staged, every later pass would read
+> it from byte zero and ledger it again (as happens to one that holds a record over the projection
+> limit, which can never activate). A replacement generation does stay staged, because what it would
+> replace is whole, so from its second try on the file is read to its end once before any record of
+> it is ledgered: a bad sector adds the records before it to the ledger once, not at every try. An
+> indexed session whose file turns unreadable keeps its rows, and its state changes only when a
+> stream pass meets the failure. That is the case of a transcript that grows and turns unreadable
+> under a running daemon: its session is `Streaming` until the file is read, whatever the store
+> leaves out. When a restart finds the file already unreadable the session stays `Indexed`, and so
+> do the sessions of a database or a document at any time, because the inventory that would list
+> them for a stream pass fails first. On a resume, an interrupted source whose file cannot be read,
+> or whose session waits for such a file (below), closes at its staged prefix, like one whose file
+> is gone (one the store leaves out by now is dropped as ever, and the parent its replayed row names
+> is enough to say so, even when no file of that parent is left), and a sealed one keeps its
+> replayed generation; nothing binds that generation to the file any more, so once the file opens it
+> is read whole again, and the ledger holds its records twice (as after a `rebuild`).
+>
+> A transcript no inventory could read still says something by its name. When the session it names
+> is known from another source (a sidecar, a state database) or stands unfinished in the store (a
+> resumed build replayed its row), the transcript is rostered, and the session is held `Streaming`,
+> never published `Indexed` without its messages. A name is a guess, though, and what was read is
+> not: a transcript already read as another session's stays that session's (a fork's own part of a
+> subagent has the name of the subagent it continues). When no record of a transcript was ever read
+> and it is deleted, or an inventory can read it and finds no record yet or another session's, the
+> session its name gives waits for nothing more, and from the next start on, at the latest, is as it
+> would be had the file always been so. By its name a Codex rollout is also a branch of its thread:
+> where no readable state database says which branch stands, the one that can be read is not taken
+> for the thread while another cannot. Nor does the only one left replace what the thread shows
+> while a file that may name the branch (a state database) cannot be read: unless it holds the last
+> bytes that were read where they were, the rows stay and the thread is `Streaming`, because the
+> branch they came from may be the one that was selected and is gone. After a `rebuild` or a resume
+> no such bytes are known of any thread, so there the only one left is taken: one shut database
+> would otherwise hold back everything its threads are written. A thread that shows nothing takes
+> the branch there is. A database that adds to a readable transcript (Antigravity's request usage)
+> is not rostered so: its session is `Indexed`, and the usage arrives when the database is read.
+> Nobody knows what an unread transcript continues, so its plan (`InputSource::into_unread`)
+> captures nothing, not even after the file opens: a new inventory plans it first. A base transcript
+> that cannot be read is kept like any unreadable file, and once it opens an inventory composes the
+> histories that continue it.
+>
+> Where some folders or sessions are left out, by `exclude_cwds` or by a selection, whose a session
+> is decides whether it may be captured at all, and what is captured into the ledger cannot be taken
+> back. So under any such policy the sessions an unreadable file may speak for wait, with everything
+> that hangs under them: the session its name gives and a fork's own part of it, or, for a file
+> whose name gives none (a shared state database), every session of the runtime. What hangs under a
+> session is told by the parents the pass read and, where a path names the session that was read
+> from it, by the tree the path lies in, since the only file that names a parent may be the one that
+> is shut. A folder recorded elsewhere does not settle it, because a parent that is left out takes
+> its children along and the file may be the one that names the parent. Their rows and ledger
+> entries stay as they are. `AgentAdapter::tells_ownership` names the streams that never give a
+> folder, a parent or a root, and for which nobody waits: Grok's updates, Claude Code's workflow
+> journals and snapshots, Antigravity's transcripts and conversation stores, Copilot's usage store.
+> The start says how many sessions wait, and the inventory that follows once the file can be read
+> takes them in. The first tail of a warm start, which precedes any inventory, reads under such a
+> policy no session without a recorded folder, and none whose own transcript is a stream that never
+> tells an owner: the row may date from a time when the file that does could not be read, or was not
+> written yet.
+>
+> Such files are counted apart from vanished ones (`files_unreadable` on both reports, distinct
+> files as `unreadable=` in the tolerated and warm-inventory lines, `filesUnreadable` in the JSON
+> events), and the first five of a pass are named on stderr with the system's error, once until the
+> file has been read again. The strict gate refuses with `<runtime> could not read N files`, after
+> every other source was read.
+>
+> The live runner keeps the files it could not read and tries each again when it moves or is gone,
+> on a hint, and at the next start. A file made readable moves neither its size nor its modification
+> time, only its inode change time, which no poll compares. A working watcher reports that change as
+> a hint, so the file is read at once; where the hint is lost, each poll reads one byte of the files
+> that did not give their first byte, and nominates the ones that now do, so it is read within one
+> poll interval. A poll also asks whether each kept file is still a file there, because no walk
+> names one that was deleted or moved, nor a folder or a link in its place, and nobody waits for
+> that one any longer. While a folder or a link stands there nothing more is tried, and a file that
+> comes back is tried at once. What the roster reads of a file that opened or went is streamed;
+> where sessions wait for it, or no plan of the roster reads it (a transcript that others continue,
+> whose own thread is on another branch), an inventory follows. A file that opens and cannot be read
+> all the same (a bad sector further in, a database whose folder refuses SQLite's log) is not
+> probed: beside those occasions it is tried again every 20 polls (ten minutes), and there each of
+> those tries is an inventory. Only a pass that read such a file to its end ends its tries. One of a
+> transcript that continues it reads no further than its cut, and where sessions wait for the file
+> only an inventory brings them back. While a file stays shut, a write to it or to the log beside it
+> when it is a database asks for no inventory, and neither does one to a transcript that was read as
+> a session's that waits, or beside it as another rollout of its thread is. That goes by what was
+> read and not by the name alone: a fork's own part of a subagent does not wait because the subagent
+> does. A sidecar, a document or a database asks as ever: what is written there may be about another
+> session, or say that this one waits for nothing. The rotating audit passes over a file held here,
+> or it would hold the rotation; one that only the audit's full read failed on is audited again
+> after 20 polls. `serve --stop-after-meta` streams nothing and so has no strict gate: it names the
+> files on stderr and serves the metadata it could read. An unreadable directory that a stream can
+> claim is none of this: it still fails its walk, because nobody can say which files are missing.
+>
+> The producers do not read their own files (2026-09-27): every runtime registers its fresh JSONL
 > sources with one process-wide *capture pool* — one worker per core but one by default
 > (`--capture-workers N`; `0` restores the walk in which each producer reads its runtime's files in
 > turn) — whose workers
@@ -3346,7 +3457,9 @@ now does too, through a start-time **enrollment file**:
   or retained session metadata withholds the whole session, every source for it, and its
   dependent children. A child cannot recreate an excluded ancestor as a placeholder;
   placeholders needed only by excluded children are dropped too. Unknown cwd alone is
-  not an exclusion. Shared databases/documents retain their allowed virtual members.
+  not an exclusion. While a file that may say whose a session is cannot be read, that
+  session waits for it ("Unreadable files"). Shared databases/documents retain their
+  allowed virtual members.
   User exclusions also stop raw capture of adapter-internal sessions (`ledger_only` would
   still capture them, so it is not the mechanism). Census counts remain physical inventory
   estimates; post-skim source rosters and session counts contain only admitted work.
@@ -4939,7 +5052,8 @@ them by these numbers (`selection.rs` cites rules 1, 3, 4 and 7):
    id ∉ exclude.sessions AND NOT (cwd under exclude.projects)`. `id` is the agent's own
    session id; "under" is `CwdExclusions`' rule, lexical and on component boundaries, as
    `exclude_cwds` matches. A root session with no recorded working folder matches no
-   project clause, in `include` or in `exclude`.
+   project clause, in `include` or in `exclude`. While a file that may
+   say whose a session is cannot be read, that session waits for it ("Unreadable files").
 4. **`include` absent or `null` reads the whole root; `include` present reads exactly its
    lists.** `{}` and `{"projects": [], "sessions": []}` select nothing and open nothing.
 5. **Find by name, then verify.** A source with an `include` opens only what its filters pick

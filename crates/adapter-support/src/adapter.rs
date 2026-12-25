@@ -469,6 +469,17 @@ pub trait AgentAdapter: Send + Sync {
         None
     }
 
+    /// Whether what a pass reads of a `stream_id` source before its records
+    /// can say whose a session is: the folder it worked in, or the session it
+    /// runs under. `true` (the default) is the answer that is always safe:
+    /// where some folders or sessions are left out, the sessions such a
+    /// source could speak for wait while it cannot be read. `false` promises
+    /// that no skim, document or `sessions_sql` row of the stream ever gives
+    /// a folder, a parent or a root.
+    fn tells_ownership(&self, _stream_id: &str) -> bool {
+        true
+    }
+
     /// A transcript's own source id, from its name alone, for an agent whose
     /// transcript continues an earlier one it names by that id. It lets a pass
     /// that opens only chosen sessions find such a base transcript by name.

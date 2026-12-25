@@ -12,7 +12,8 @@ use rosetta_core::rows::RuntimeRow;
 use rosetta_store::{Store, queries};
 
 use super::{MetaOutput, MetaReport, SessionFile, pick};
-use crate::{IngestOptions, PipelineError};
+use crate::checkpoint::PipeCheckpoint;
+use crate::{IngestOptions, Instrument, PipelineError, UnreadableFile};
 
 /// The most transcripts one composed view chains, its own included.
 const MAX_BASE_LINKS: usize = 128;
@@ -27,9 +28,10 @@ struct Node {
 /// Plan each session's logical transcript from the sources the pass read.
 ///
 /// `inventory` are the candidates: the files the pass read, less those it
-/// refused. A store's cursor is taken up again only for one of them, so a
-/// pass that opens only chosen sessions passes its picked files alone, and
-/// no file it did not pick, or refused, comes back from the store.
+/// refused and those it could not read. A store's cursor is taken up again
+/// only for one of them, so a pass that opens only chosen sessions passes its
+/// picked files alone, and no file it did not pick, or refused, comes back
+/// from the store.
 ///
 /// `bases` is that pass's whole inventory, and `None` in every other pass. A
 /// picked transcript can continue a base transcript nobody picked; such a
@@ -44,6 +46,7 @@ pub(super) fn resolve(
     inventory: &[rosetta_capture::ScannedFile],
     bases: Option<&[rosetta_capture::ScannedFile]>,
     opts: &IngestOptions,
+    instrument: &Instrument,
     report: &mut MetaReport,
     output: &mut MetaOutput,
 ) -> Result<(), PipelineError> {
@@ -65,6 +68,16 @@ pub(super) fn resolve(
     for (refused, _) in &output.refused {
         candidates.remove(refused);
     }
+    // Nor is one it could not read: a cursor keeps what the store holds of
+    // it, as for a file that is gone.
+    let mut unreadable: HashMap<String, InputSource> = report
+        .unreadable
+        .iter()
+        .filter_map(|file| {
+            let (source, _) = candidates.remove(&file.relative_path)?;
+            Some((file.relative_path.clone(), source.into_unread()))
+        })
+        .collect();
     for file in &output.files {
         candidates.remove(&file.relative_path);
     }
@@ -120,7 +133,14 @@ pub(super) fn resolve(
                 groups.entry(file.native_session_id.clone()).or_default();
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                // Read a moment ago by the skim, and not now.
+                unreadable.insert(file.relative_path.clone(), input.clone().into_unread());
+                let file_failed = UnreadableFile::of(&file.relative_path, &error).ok_or(error)?;
+                report.note_unreadable(file_failed, instrument);
+                groups.entry(file.native_session_id.clone()).or_default();
+                continue;
+            }
         };
         let header = match adapter.transcript_header(&file.relative_path, &head.bytes) {
             Ok(Some(header)) => header,
@@ -158,13 +178,28 @@ pub(super) fn resolve(
             .iter()
             .map(|(path, _)| path.as_str())
             .collect();
-        find_bases(adapter, runtime, root, bases, &refused, &mut nodes, opts)?;
+        // One that cannot be read is said and tried again like any other:
+        // the view that continues it is composed once it opens.
+        for file in find_bases(adapter, runtime, root, bases, &refused, &mut nodes, opts)? {
+            report.note_unreadable(file, instrument);
+        }
     }
     // Reuse an older plain-path cursor, including after its native file was
     // archived or removed. This keeps upgrades and later reverts in one
     // logical source rather than merging abandoned branches into a session.
     let mut retained = Vec::new();
     let mut handled = BTreeSet::new();
+    // The threads a rollout nobody could read is a branch of, by its name.
+    // A file that is no transcript may be the database that names the branch
+    // that stands.
+    let selector_unread = report
+        .unreadable
+        .iter()
+        .any(|file| adapter.transcript_location(&file.relative_path).is_none());
+    let shut_branches: BTreeSet<String> = unreadable
+        .keys()
+        .filter_map(|path| adapter.named_path(path)?.session)
+        .collect();
     for (native, selection) in &output.selections {
         groups.entry(native.clone()).or_default();
         let _ = selection;
@@ -187,11 +222,26 @@ pub(super) fn resolve(
                         (node.file.relative_path == location.logical_path).then_some(node)
                     })
                 })
-        } else if ids.len() == 1 {
-            nodes.get(&ids[0])
+        } else if ids.len() == 1 && !shut_branches.contains(native) {
+            let node = &nodes[&ids[0]];
+            // Of the branch that was selected only the rows may be left. The
+            // one that is still there does not take their place on a guess.
+            let shown = by_session
+                .get(&node.file.session_id)
+                .into_iter()
+                .flatten()
+                .find(|(path, _, _)| adapter.transcript_location(path).is_some());
+            let stands = match (shown, compose(node, &nodes, root)) {
+                (Some((path, _, _)), Ok(input)) if selector_unread => {
+                    goes_on(store, runtime, root, path, &input, opts)?
+                }
+                _ => true,
+            };
+            stands.then_some(node)
         } else {
             // Multiple branches without an authoritative selector are
-            // ambiguous. Never guess "newest" and expose discarded history.
+            // ambiguous, one that cannot be read among them included. Never
+            // guess "newest" and expose discarded history.
             None
         };
         let template = selected
@@ -208,6 +258,12 @@ pub(super) fn resolve(
         file.discipline = rosetta_adapter_support::FileDiscipline::AppendOnly;
         // A missing selected source still contributes an incomplete transcript
         // obligation, so its metadata-only DB member cannot mark it Indexed.
+        // One that is there and cannot be read is owed the same way, by its
+        // own file: the stream pass then meets what is wrong with it. What it
+        // continues is in the header nobody read, so nothing is captured
+        // through that plan, and a new inventory composes the session's view
+        // once the file opens.
+        let mut unread = unreadable.remove(&file.relative_path);
         if file.input.is_none()
             && let Some(selection) = output.selections.get(native)
         {
@@ -219,6 +275,7 @@ pub(super) fn resolve(
                 .and_then(Path::to_str)
                 .and_then(|p| adapter.transcript_location(p))
             {
+                unread = unreadable.remove(&location.logical_path);
                 file.relative_path = location.logical_path;
                 if let Some(stream) = adapter.layout().matching_stream(&file.relative_path) {
                     file.stream_id = stream.id.clone();
@@ -248,10 +305,10 @@ pub(super) fn resolve(
                 prefix: Vec::new(),
                 segments: vec![],
             }),
-            None => InputSource {
+            None => unread.unwrap_or(InputSource {
                 prefix: Vec::new(),
                 segments: vec![],
-            },
+            }),
         });
         if selected.is_some_and(|node| node.header.base.is_some()) {
             // This is a new virtual byte stream; its ancestor cuts are
@@ -280,6 +337,46 @@ pub(super) fn resolve(
     Ok(())
 }
 
+/// Whether `input` goes on with what the source at `path` shows: it has not
+/// moved since, or holds the last bytes that were read of it where they were.
+/// Nothing shown, or nothing known of its bytes, is nothing to compare with:
+/// after a replay of the ledger that is so of every transcript, and to hold
+/// all of them back for the one whose branch is gone would cost more.
+fn goes_on(
+    store: &Store,
+    runtime: &RuntimeRow,
+    root: &Path,
+    path: &str,
+    input: &InputSource,
+    opts: &IngestOptions,
+) -> Result<bool, PipelineError> {
+    let shown = queries::cursor_state(store.conn(), &runtime.id, path)?
+        .filter(|cursor| cursor.active_generation > 0)
+        .and_then(|cursor| PipeCheckpoint::decode(&cursor.checkpoint));
+    let Some((shown, tail)) = shown.and_then(|shown| {
+        let tail = shown.tail_checkpoint()?;
+        Some((shown, tail))
+    }) else {
+        return Ok(true);
+    };
+    let continues = || {
+        if shown.snapshot_stamp == input.stamp(root)? {
+            return Ok(true);
+        }
+        match input.open(root, || opts.check_cancelled().is_err())? {
+            Some(mut opened) => opened.continues(&tail),
+            None => Ok(true),
+        }
+    };
+    match continues() {
+        Ok(continues) => Ok(continues),
+        Err(_) if opts.check_cancelled().is_err() => Err(PipelineError::Cancelled),
+        // The pass meets the same, and replaces nothing.
+        Err(error) if error.unreadable_source() || error.incomplete_input() => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Find, by name, each base transcript a planned one continues and the pass
 /// did not read.
 ///
@@ -300,6 +397,7 @@ pub(super) fn resolve(
 /// source id two files' names give, at a base that cannot be opened or whose
 /// header cannot be read, and at one that names another source than its
 /// name: such a view stays incomplete, as one whose base is missing does.
+/// Returns the bases that are there and could not be read.
 fn find_bases(
     adapter: &dyn AgentAdapter,
     runtime: &RuntimeRow,
@@ -308,9 +406,10 @@ fn find_bases(
     refused: &BTreeSet<&str>,
     nodes: &mut BTreeMap<String, Node>,
     opts: &IngestOptions,
-) -> Result<(), PipelineError> {
+) -> Result<Vec<UnreadableFile>, PipelineError> {
+    let mut unreadable = Vec::new();
     if nodes.values().all(|node| node.header.base.is_none()) {
-        return Ok(());
+        return Ok(unreadable);
     }
     // `None`: two files' names give the same source id, and neither is used.
     let mut by_name: BTreeMap<String, Option<&rosetta_capture::ScannedFile>> = BTreeMap::new();
@@ -328,7 +427,7 @@ fn find_bases(
         }
     }
     if by_name.is_empty() {
-        return Ok(());
+        return Ok(unreadable);
     }
     let planned: Vec<String> = nodes.keys().cloned().collect();
     for start in planned {
@@ -352,7 +451,7 @@ fn find_bases(
                 let Some(Some(file)) = by_name.get(&base) else {
                     break;
                 };
-                let Some(node) = base_node(adapter, runtime, root, file) else {
+                let Some(node) = base_node(adapter, runtime, root, file, &mut unreadable) else {
                     break;
                 };
                 if node.header.source_id != base {
@@ -363,7 +462,7 @@ fn find_bases(
             current = base;
         }
     }
-    Ok(())
+    Ok(unreadable)
 }
 
 /// One base transcript, from its first record alone. `None` when the name
@@ -373,19 +472,28 @@ fn find_bases(
 /// Nobody picked the base, so it does not decide whether the transcripts
 /// that were picked are read: a base that cannot be opened or read (no
 /// permission, a failing disk) ends the walk there, as a missing one does.
-/// The caller honours a stop before each base.
+/// It is noted in `unreadable` once, whichever views continue it. The caller
+/// honours a stop before each base.
 fn base_node(
     adapter: &dyn AgentAdapter,
     runtime: &RuntimeRow,
     root: &Path,
     file: &rosetta_capture::ScannedFile,
+    unreadable: &mut Vec<UnreadableFile>,
 ) -> Option<Node> {
     let location = adapter.transcript_location(&file.relative_path)?;
-    let Ok(Some(head)) = location
+    let head = match location
         .source
         .head(root, crate::MAX_PROJECTED_RECORD_BYTES)
-    else {
-        return None;
+    {
+        Ok(head) => head?,
+        Err(error) => {
+            let failed = UnreadableFile::of(&location.logical_path, &error)?;
+            if !unreadable.contains(&failed) {
+                unreadable.push(failed);
+            }
+            return None;
+        }
     };
     let Ok(Some(header)) = adapter.transcript_header(&location.logical_path, &head.bytes) else {
         return None;

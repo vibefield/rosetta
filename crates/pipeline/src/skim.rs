@@ -8,11 +8,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
-use rosetta_adapter_support::{AgentAdapter, FileStat, SkimResult, StreamSpec};
+use rosetta_adapter_support::{AgentAdapter, FileStat, SkimResult, StreamDriver, StreamSpec};
 use rosetta_capture::ScannedFile;
 
 use crate::instrument::{Instrument, Metric};
-use crate::{IngestOptions, PipelineError};
+use crate::{IngestOptions, PipelineError, UnreadableFile};
 
 /// Concurrent source reads per metadata pass. The skim is bound by file
 /// latency, not CPU: 6,032 Claude Code heads and tails took 6.1 s on one
@@ -31,6 +31,8 @@ pub(crate) fn skim_threads() -> usize {
 pub(crate) enum Skimmed {
     /// The file disappeared (or never held still) before it could be read.
     Vanished,
+    /// The file is there and could not be read, for a reason of its own.
+    Unreadable(UnreadableFile),
     /// A transcript no skim identifies whose first record no delimiter has
     /// ended yet: its writer is still writing it, so it is not yet a session.
     Unfinished,
@@ -63,6 +65,39 @@ pub(crate) enum Skimmed {
 pub(crate) struct Cut {
     pub(crate) len: Option<u64>,
     pub(crate) modified_ms: i64,
+}
+
+/// Read one source by its driver. A file that cannot be read is one of the
+/// things a read yields ([`Skimmed::Unreadable`]); an error is the pass's.
+pub(crate) fn read_source(
+    adapter: &dyn AgentAdapter,
+    root: &Path,
+    file: &ScannedFile,
+    stream: &StreamSpec,
+    driver: StreamDriver,
+    opts: &IngestOptions,
+    instrument: &Instrument,
+) -> Result<Skimmed, PipelineError> {
+    let read = match driver {
+        StreamDriver::DocumentSnapshot => {
+            read_document(adapter, root, file, stream, opts, instrument)
+        }
+        _ => skim_transcript(adapter, root, file, stream, opts, instrument),
+    };
+    match read {
+        Err(PipelineError::Capture(error)) => {
+            // By the path it would be rostered by.
+            let location = adapter.transcript_location(&file.relative_path);
+            let known = location
+                .as_ref()
+                .map_or(&file.relative_path, |location| &location.logical_path);
+            match UnreadableFile::of(known, &error) {
+                Some(unreadable) => Ok(Skimmed::Unreadable(unreadable)),
+                None => Err(error.into()),
+            }
+        }
+        read => read,
+    }
 }
 
 /// Read one JSONL transcript: bounded head and tail windows, then the
@@ -179,7 +214,7 @@ pub(crate) fn skim_transcript(
             .iter()
             .rposition(|byte| *byte == opts.tail.delimiter)
             .map_or(0, |at| at + 1) as u64;
-        if let Some(scan) = instrument.time(Metric::SkimFallbackNanos, || {
+        let scan = instrument.time(Metric::SkimFallbackNanos, || {
             rosetta_capture::scan_records(
                 &path,
                 start,
@@ -189,7 +224,14 @@ pub(crate) fn skim_transcript(
                 crate::MAX_PROJECTED_RECORD_BYTES,
                 opts.tail.normalize_crlf,
             )
-        })? {
+        });
+        let scan = match scan {
+            // The scan only looks for an optional fact. Past the windows
+            // already read, a bad file is the stream phase's to meet.
+            Err(error) if error.unreadable_source() => None,
+            scan => scan?,
+        };
+        if let Some(scan) = scan {
             instrument.add(Metric::SkimFallbackBytes, scan.bytes_read);
             instrument.add(Metric::BytesRead, scan.bytes_read);
             for record in scan.records {

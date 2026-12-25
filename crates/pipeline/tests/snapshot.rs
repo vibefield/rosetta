@@ -1049,3 +1049,59 @@ fn quiet_database_polls_neither_admit_nor_reopen_the_source() {
         "the moved database's new row is ingested"
     );
 }
+
+/// A database whose files cannot be read fails neither phase, keeps what the
+/// store holds of its members, and is read again once it can be. SQLite only
+/// says that it could not open the file; the file is asked why. The directory
+/// in its place refuses every read, for root as well.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_database_keeps_its_members() {
+    let mut h = harness();
+    let (_, files) = meta_ingest_into(
+        &FakeDbAgent,
+        &h.runtime,
+        &h.root,
+        &mut h.store,
+        &h.opts,
+        &h.instrument,
+        None,
+    )
+    .unwrap();
+    let stream = |h: &mut Harness| {
+        stream_backfill_into(
+            &FakeDbAgent,
+            &h.runtime,
+            &h.root,
+            &mut h.store,
+            &files,
+            &h.opts,
+            &h.instrument,
+            None,
+        )
+        .unwrap()
+    };
+    stream(&mut h);
+    rusqlite::Connection::open(&h.db)
+        .unwrap()
+        .execute_batch("INSERT INTO messages VALUES (4, 'sess-b', 'agent', 'xolotl beta reply');")
+        .unwrap();
+    let aside = h.db.with_extension("aside");
+    std::fs::rename(&h.db, &aside).unwrap();
+    std::fs::create_dir(&h.db).unwrap();
+    let report = stream(&mut h);
+    assert_eq!((report.files_unreadable, report.files_missing), (2, 0));
+    assert_eq!(report.unreadable.len(), 1, "one file, two members");
+    let said = report.unreadable[0].to_string();
+    assert!(
+        said.contains("agent.db") && said.contains("Is a directory"),
+        "{said}"
+    );
+    let found = |h: &Harness, word: &str| queries::search(h.store.conn(), word, 5).unwrap().len();
+    assert_eq!((found(&h, "ometeotl"), found(&h, "xolotl")), (2, 1));
+
+    std::fs::remove_dir(&h.db).unwrap();
+    std::fs::rename(&aside, &h.db).unwrap();
+    assert_eq!(stream(&mut h).files_unreadable, 0);
+    assert_eq!(found(&h, "xolotl"), 2);
+}

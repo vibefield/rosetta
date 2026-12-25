@@ -746,8 +746,7 @@ impl<'w> Walker<'w> {
         self.report.capture.merge(&unit.capture);
         Attribution {
             payload: unit.deltas.payload_bytes,
-            lost: (unit.deltas.files_missing as u64).saturating_add(unit.deltas.retries_exhausted)
-                > 0,
+            lost: unit.deltas.lost(),
             restarted: unit.deltas.generations_restarted > 0,
             capture: unit.capture,
         }

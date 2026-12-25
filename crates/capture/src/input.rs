@@ -11,13 +11,15 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
-use crate::tailer::{FileIdentity, handle_identity};
-use crate::{CaptureError, io_error};
+use crate::tailer::{FileIdentity, TailCheckpoint, handle_identity};
+use crate::{CaptureError, io_error, scratch_error};
 
 const BUFFER_BYTES: usize = 128 * 1024;
 /// A bad frame cannot consume unbounded scratch space. This is a decoded
 /// per-source limit, independent of the normal per-record framing limit.
 pub const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// The header hash of a plan whose header nobody has read. No header has it.
+const UNREAD_HEADER: [u8; 32] = [0; 32];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputEncoding {
@@ -66,6 +68,25 @@ impl InputSource {
                 end_record_index: None,
             }],
         }
+    }
+
+    /// The plan of a file an inventory could not read. What the file holds
+    /// (whose session it is, what it continues) is not known, so nothing is
+    /// captured through this plan: opening it gives the system's error while
+    /// the file cannot be read, and after that the incomplete input of a
+    /// changed header, which [`InputSource::headers_match`] tells as well, so
+    /// that a new inventory plans the file for what it is.
+    pub fn into_unread(mut self) -> Self {
+        for segment in &mut self.segments {
+            segment.header_hash = Some(UNREAD_HEADER);
+        }
+        self
+    }
+
+    pub fn is_unread(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| segment.header_hash == Some(UNREAD_HEADER))
     }
 
     pub fn headers_match(&self, root: &Path) -> Result<bool, CaptureError> {
@@ -207,10 +228,11 @@ impl InputSource {
                 stamp,
                 boundaries: Vec::new(),
                 cancel: None,
+                spooled: false,
             }));
         }
         let mut spool = crate::scratch::decoded_spool()
-            .map_err(|e| io_error("creating decoded spool", root, e))?;
+            .map_err(|e| scratch_error("creating decoded spool", root, e))?;
         if self.prefix.len() > 32 * 1024 * 1024 {
             return Err(CaptureError::LimitExceeded(
                 "transcript prefix exceeds 32 MiB".into(),
@@ -218,7 +240,7 @@ impl InputSource {
         }
         spool
             .write_all(&self.prefix)
-            .map_err(|e| io_error("writing selected header", root, e))?;
+            .map_err(|e| scratch_error("writing selected header", root, e))?;
         let mut total = self.prefix.len() as u64;
         let mut boundaries = Vec::new();
         for (segment, candidate, path, file) in opened {
@@ -287,10 +309,10 @@ impl InputSource {
                         ));
                     }
                     let _permit = rosetta_admission::reserve(bytes.len() as u64)
-                        .map_err(|e| io_error("reserving decoded input", &path, e))?;
+                        .map_err(|e| scratch_error("reserving decoded input", &path, e))?;
                     spool
                         .write_all(bytes)
-                        .map_err(|e| io_error("writing decoded spool", &path, e))?;
+                        .map_err(|e| scratch_error("writing decoded spool", &path, e))?;
                     last = bytes.last().copied();
                     if segment.end_record_index.is_some() {
                         // Keep only the final complete record of this fixed
@@ -344,7 +366,7 @@ impl InputSource {
         }
         spool
             .rewind()
-            .map_err(|e| io_error("rewinding decoded spool", root, e))?;
+            .map_err(|e| scratch_error("rewinding decoded spool", root, e))?;
         // The temporary inode is never durable identity. A different physical
         // stamp asks the tailer to verify the committed decoded prefix.
         Ok(Some(OpenedInput {
@@ -354,6 +376,7 @@ impl InputSource {
             stamp,
             boundaries,
             cancel: None,
+            spooled: true,
         }))
     }
 }
@@ -372,6 +395,35 @@ pub struct OpenedInput {
     pub stamp: String,
     pub boundaries: Vec<(u64, Vec<u8>)>,
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// `file` is this daemon's decoded copy, not the agent's file.
+    spooled: bool,
+}
+
+impl OpenedInput {
+    /// [`read_through`] of the agent's file. One that was decoded or composed
+    /// was read whole to be opened.
+    pub fn read_through(&self, cancelled: impl Fn() -> bool) -> Result<u64, CaptureError> {
+        if self.spooled {
+            return Ok(0);
+        }
+        read_through(&self.path, cancelled)
+    }
+
+    /// Whether the bytes `previous` was taken after are here too, by the last
+    /// of them.
+    pub fn continues(&mut self, previous: &TailCheckpoint) -> Result<bool, CaptureError> {
+        crate::tailer::holds_prefix(&mut self.file, &self.path, previous)
+            .map_err(|error| self.read_error(error))
+    }
+
+    /// A failed read of `file`, told apart by whose bytes it holds.
+    pub(crate) fn read_error(&self, error: CaptureError) -> CaptureError {
+        if self.spooled {
+            error.in_scratch()
+        } else {
+            error
+        }
+    }
 }
 
 fn decoder(
@@ -447,6 +499,31 @@ fn invalid(path: &Path, message: &str) -> CaptureError {
         std::io::Error::new(std::io::ErrorKind::InvalidData, message),
     )
 }
+
+/// Read the file at `path` to its end and keep nothing: how many bytes it
+/// has, when each of them can be read. One that is not there has none, and is
+/// for the read that follows to report.
+pub fn read_through(path: &Path, cancelled: impl Fn() -> bool) -> Result<u64, CaptureError> {
+    let failed = |error| io_error("reading transcript", path, error);
+    let mut file = match File::open(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        opened => opened.map_err(failed)?,
+    };
+    let mut buffer = vec![0; BUFFER_BYTES];
+    let mut total = 0;
+    loop {
+        if cancelled() {
+            return Err(cancel_error(path));
+        }
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(count) => total += count as u64,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(failed(error)),
+        }
+    }
+}
+
 fn cancel_error(path: &Path) -> CaptureError {
     io_error(
         "decoding transcript",

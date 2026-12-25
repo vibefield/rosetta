@@ -27,7 +27,7 @@ use rosetta_server::{
 };
 use rosetta_store::{Store, queries};
 
-use crate::record_backfill_failures;
+use crate::{record_backfill_failures, unreadable};
 
 /// Watcher hints drained per runtime per cold-loop iteration — a bounded
 /// burst so a chatty agent cannot stall the pop.
@@ -539,6 +539,7 @@ impl ColdEngine {
                     .map_err(|error| error.to_string())?;
                 needs_admission = check.requires_admission;
                 excluded.extend(check.excluded_sessions);
+                unreadable::hold(&mut entry.stream, check.unreadable);
                 if !needs_admission {
                     nominated = check
                         .files
@@ -560,6 +561,7 @@ impl ColdEngine {
                 .map_err(|error| error.to_string())?;
                 excluded.extend(meta.excluded_sessions);
                 entry.meta.admission_sources = meta.admission_sources;
+                unreadable::hold(&mut entry.stream, meta.unreadable);
                 for file in &fresh {
                     if !entry
                         .roster
@@ -641,6 +643,7 @@ impl ColdEngine {
                     cx.instrument,
                 )
                 .map_err(|error| error.to_string())?;
+            unreadable::hold(&mut entry.stream, check.unreadable);
             entry.roster = if check.requires_admission {
                 let (meta, roster) = rosetta_pipeline::meta_ingest_into(
                     entry.adapter,
@@ -653,6 +656,7 @@ impl ColdEngine {
                 )
                 .map_err(|error| error.to_string())?;
                 entry.meta.admission_sources = meta.admission_sources;
+                unreadable::hold(&mut entry.stream, meta.unreadable);
                 roster
             } else {
                 check.files
@@ -694,6 +698,7 @@ impl ColdEngine {
                 entry.stream.stats.messages_inserted,
                 entry.root.display(),
             );
+            unreadable::say(&entry.name, unreadable::of(&entry.meta, &entry.stream));
             record_backfill_failures(
                 &entry.name,
                 entry.discovery_truncated,

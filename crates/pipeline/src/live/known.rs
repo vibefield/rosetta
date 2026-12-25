@@ -132,13 +132,18 @@ fn early_source(
     // Folder policy and selection, each by its own rule on what the store
     // recorded. A child is also left out when an ancestor's folder is, or
     // when its root is not selected, which this row cannot say, so under
-    // either only a session with no parent is tailed early.
+    // either only a session with no parent is tailed early. Nor can a row
+    // with no folder say why it has none: it may have been written while the
+    // file that tells its folder and its parent could not be read. The same
+    // goes for a row with no parent where the transcript is not what tells
+    // one: the file that does was unreadable then, or not written yet.
     if !policy.empty
-        && (source.parent_session_id.is_some()
+        && (!adapter.tells_ownership(&source.stream)
+            || source.parent_session_id.is_some()
             || source
                 .cwd
                 .as_deref()
-                .is_some_and(|cwd| policy.exclude_cwds.excludes(cwd))
+                .is_none_or(|cwd| cwd.trim().is_empty() || policy.exclude_cwds.excludes(cwd))
             || !selected(adapter, source, &policy.selection))
     {
         return None;

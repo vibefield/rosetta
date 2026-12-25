@@ -37,13 +37,13 @@
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, StatementStatus};
 
 use super::rows::{self, RowsError};
-use super::{BUSY_PAUSE, BUSY_STALLS, BUSY_TIMEOUT, DbStamp, db_stamp};
+use super::{BUSY_PAUSE, BUSY_STALLS, BUSY_TIMEOUT, DbStamp, db_stamp, read_failure};
 use crate::CaptureError;
 
 /// The in-place open's outcome.
@@ -67,6 +67,7 @@ pub struct ReadStats {
 
 /// One agent database, opened read-only where it lies.
 pub struct DbReader {
+    path: PathBuf,
     conn: Connection,
     stamp: DbStamp,
     bounds: Bounds,
@@ -75,6 +76,7 @@ pub struct DbReader {
 
 /// The statements of one [`DbReader::read`], all inside its one transaction.
 pub struct ReadTxn<'r> {
+    path: &'r Path,
     conn: &'r Connection,
     stats: &'r Cell<ReadStats>,
     busy: Cell<bool>,
@@ -140,10 +142,8 @@ pub fn open_in_place_bounded(
         Ok(conn) => conn,
         Err(_) if !db_path.exists() => return Ok(InPlaceOutcome::Missing),
         Err(error) => {
-            return Err(CaptureError::InvalidConfig(format!(
-                "opening {} in place: {error}",
-                db_path.display()
-            )));
+            let what = format!("opening {} in place", db_path.display());
+            return Err(read_failure(db_path, &what, &error));
         }
     };
     conn.busy_timeout(bounds.busy_timeout)
@@ -151,6 +151,7 @@ pub fn open_in_place_bounded(
     conn.execute_batch("PRAGMA query_only = ON")
         .map_err(|error| failed("configuring an in-place read", error))?;
     Ok(InPlaceOutcome::Ready(Box::new(DbReader {
+        path: db_path.to_path_buf(),
         conn,
         stamp,
         bounds,
@@ -221,6 +222,7 @@ impl DbReader {
             settled: false,
         };
         let txn = ReadTxn {
+            path: &self.path,
             conn: &self.conn,
             stats: &self.stats,
             busy: Cell::new(false),
@@ -307,14 +309,14 @@ impl ReadTxn<'_> {
         if is_busy(error.sqlite()) {
             self.busy.set(true);
         }
-        error.into_capture()
+        read_failure(self.path, &error.what(), error.sqlite())
     }
 
     fn failed(&self, what: &str, error: rusqlite::Error) -> CaptureError {
         if is_busy(&error) {
             self.busy.set(true);
         }
-        failed(what, error)
+        read_failure(self.path, what, &error)
     }
 }
 

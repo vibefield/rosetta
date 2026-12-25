@@ -17,7 +17,9 @@ use rosetta_core::{IngestOp, Ms, ids};
 use rosetta_store::{ApplyStats, Batch, Store};
 
 use crate::instrument::{Instrument, Metric};
-use crate::{EffectiveSelection, IngestOptions, PipelineError, SelectionFor, TakeIn};
+use crate::{
+    EffectiveSelection, IngestOptions, PipelineError, SelectionFor, TakeIn, UnreadableFile,
+};
 
 mod bound_db;
 mod exclusions;
@@ -26,6 +28,7 @@ mod inventory;
 mod pick;
 mod recheck;
 mod transcripts;
+mod unread;
 mod verify;
 pub use recheck::{AdmissionCheck, AdmissionSources};
 
@@ -91,12 +94,25 @@ pub struct MetaReport {
     /// Withheld like [`MetaReport::files_unidentified`], never counted there.
     pub files_unfinished: usize,
     pub files_vanished: usize,
+    /// Files that are there and could not be read, each for a reason of its
+    /// own (no permission, a bad sector). Withheld until they can be read;
+    /// what the store already holds of them stays.
+    pub files_unreadable: usize,
+    /// Those files, by name and with the system's error.
+    pub unreadable: Vec<UnreadableFile>,
     pub walk_truncated: bool,
     pub sessions: usize,
     pub projects: usize,
     /// Sessions withheld by folder policy, including dependent children.
     /// Recovery uses these identities to retire interrupted source captures.
     pub excluded_sessions: BTreeSet<String>,
+    /// How many of those with a source in this pass wait only for a file that
+    /// could not be read and may say whose they are. They come in once it is
+    /// read, unless it says that they are left out.
+    pub sessions_in_doubt: usize,
+    /// Those of [`MetaReport::excluded_sessions`] that no policy leaves out
+    /// as far as this pass could read: they wait for such a file alone.
+    pub waiting_sessions: BTreeSet<String>,
     /// RAM-only source/ancestor index, including withheld sources. Live and
     /// disk-cold policy checks must still consult a retired sibling's cwd.
     pub admission_sources: AdmissionSources,
@@ -136,9 +152,37 @@ pub struct MetaReport {
 }
 
 impl MetaReport {
-    /// What a pass under a selection has to say of `name`'s runtime, one
-    /// sentence each, for whoever prints the runtime's lines. Empty when
-    /// every picked file matched its name and no project clause was skipped.
+    fn note_unreadable(&mut self, file: UnreadableFile, instrument: &Instrument) {
+        self.files_unreadable += 1;
+        instrument.add(Metric::FilesUnreadable, 1);
+        self.unreadable.push(file);
+    }
+
+    /// What a read of the source at `relative_path` gave, or `None` for one
+    /// that could not be read, which is counted here and not a failure.
+    fn tolerate_unreadable<T>(
+        &mut self,
+        relative_path: &str,
+        read: Result<T, PipelineError>,
+        instrument: &Instrument,
+    ) -> Result<Option<T>, PipelineError> {
+        match read {
+            Ok(value) => Ok(Some(value)),
+            Err(PipelineError::Capture(error)) => match UnreadableFile::of(relative_path, &error) {
+                Some(unreadable) => {
+                    self.note_unreadable(unreadable, instrument);
+                    Ok(None)
+                }
+                None => Err(error.into()),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// What a pass under a selection or a folder policy has to say of
+    /// `name`'s runtime, one sentence each, for whoever prints the runtime's
+    /// lines. Empty when every picked file matched its name, no project
+    /// clause was skipped and no session waits for a file.
     pub fn selection_notes(&self, name: &str) -> Vec<String> {
         let mut notes = Vec::new();
         if self.files_mismatched > 0 {
@@ -151,6 +195,13 @@ impl MetaReport {
             notes.push(format!(
                 "{name}: folders are not named by this agent; a take-in by project applies \
                  only while its whole folder is read; sessions only"
+            ));
+        }
+        if self.sessions_in_doubt > 0 {
+            notes.push(format!(
+                "{name}: {} sessions wait: a file that cannot be read may say whose they are, \
+                 and some folders or sessions are left out",
+                self.sessions_in_doubt
             ));
         }
         notes
@@ -539,7 +590,16 @@ pub(crate) fn plan_inventory(
         reading,
         picked.as_ref().map(|_| inventory.as_slice()),
         opts,
+        instrument,
         &mut report,
+        &mut output,
+    )?;
+    unread::roster(
+        adapter,
+        runtime,
+        reading,
+        &report.unreadable,
+        store,
         &mut output,
     )?;
 
@@ -581,6 +641,23 @@ pub(crate) fn plan_inventory(
     report
         .excluded_sessions
         .extend(admission.filter(&mut output, store)?);
+    let doubt = unread::withhold(
+        adapter,
+        runtime,
+        &report.unreadable,
+        &admission,
+        &mut output,
+    );
+    report.sessions_in_doubt = doubt.sourced;
+    report
+        .admission_sources
+        .leave_waiting(adapter, runtime, reading, &doubt);
+    report.waiting_sessions = doubt
+        .sessions
+        .difference(&report.excluded_sessions)
+        .cloned()
+        .collect();
+    report.excluded_sessions.extend(doubt.sessions);
     report
         .selected
         .retain(|_, id| !report.excluded_sessions.contains(id));
@@ -589,13 +666,18 @@ pub(crate) fn plan_inventory(
         (Some(picked), _) => {
             // A session whose folder, by its name, the source leaves out was
             // never opened. It is withheld like any other.
+            let left_out = &picked.left_out;
+            report.waiting_sessions.retain(|id| !left_out.contains(id));
             report.excluded_sessions.extend(picked.left_out);
             report.admission_sources.picked_by(picked.names);
         }
         (None, Pass::Nothing) => report.admission_sources.opened_nothing(),
         (None, _) => {}
     }
-    report.admission_sources.finish_inventory();
+    report
+        .admission_sources
+        .observe_unreadable(&report.unreadable);
+    report.admission_sources.finish_inventory(walk_truncated);
     settle_projects(&mut output);
 
     // A re-skim must never regress ingest progress: a session the stream
@@ -1292,6 +1374,7 @@ fn admit_skim(
     cut: Option<crate::skim::Cut>,
     instrument: &Instrument,
 ) {
+    debug_assert!(inventory::keeps_its_promise(adapter, &stream.id, &skim));
     let Some(native_session_id) = skim.session_id.clone() else {
         if output.admission.excludes_cwd(skim.cwd.as_deref()) {
             return;

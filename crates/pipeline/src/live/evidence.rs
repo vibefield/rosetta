@@ -2,8 +2,10 @@
 
 use rosetta_store::Store;
 
+use super::LiveRunner;
 use crate::PipelineError;
 use crate::checkpoint::PipeCheckpoint;
+use crate::instrument::{Instrument, Metric};
 
 /// What the stat poll compares a walked file against, taken from its cursor's
 /// committed checkpoint: the normalizer that wrote it and the byte length its
@@ -59,5 +61,31 @@ impl PollEvidence {
         self.normalizer_version
             .is_some_and(|written| written != normalizer_version)
             || self.observed_len != Some(size)
+    }
+}
+
+impl LiveRunner<'_> {
+    /// One roster source's committed evidence: from RAM when this runner
+    /// holds it, otherwise read from its cursor row once and kept.
+    pub(super) fn committed_evidence(
+        &mut self,
+        store: &Store,
+        path: &str,
+        instrument: &Instrument,
+    ) -> Result<PollEvidence, PipelineError> {
+        if let Some(evidence) = self.evidence.get(path).copied() {
+            // Debug builds (every test) re-derive each entry from its cursor
+            // row: the RAM copy is exact only while no one else writes it.
+            debug_assert_eq!(
+                PollEvidence::read(store, &self.runtime.id, path).ok(),
+                Some(evidence),
+                "poll evidence for {path} diverged from its committed cursor"
+            );
+            return Ok(evidence);
+        }
+        instrument.add(Metric::LivePollCursorReads, 1);
+        let evidence = PollEvidence::read(store, &self.runtime.id, path)?;
+        self.evidence.insert(path.to_owned(), evidence);
+        Ok(evidence)
     }
 }

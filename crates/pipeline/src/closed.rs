@@ -416,10 +416,12 @@ fn record_outcome(
     }
 }
 
-/// Sources a pass could not read: gone when opened, or changing under every
-/// retry.
+/// Sources a pass could not read: gone when opened, changing under every
+/// retry, or failing the read.
 fn lost_sources(report: &StreamReport) -> u64 {
-    (report.files_missing as u64).saturating_add(report.retries_exhausted)
+    (report.files_missing as u64)
+        .saturating_add(report.files_unreadable as u64)
+        .saturating_add(report.retries_exhausted)
 }
 
 fn virtual_parent(file: &SessionFile) -> Result<&str, PipelineError> {

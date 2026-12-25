@@ -325,6 +325,62 @@ fn bounded_read_reports_physical_bytes_and_fails_before_overrun() {
     assert_eq!(second.bytes_read, 28);
 }
 
+/// Bytes that a disk gives up to `bad` and no further.
+struct BadSector {
+    bytes: std::io::Cursor<Vec<u8>>,
+    bad: u64,
+    error: fn() -> std::io::Error,
+}
+
+impl Read for BadSector {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.bad.saturating_sub(self.bytes.position());
+        if left == 0 {
+            return Err((self.error)());
+        }
+        let wanted = buffer.len().min(left as usize);
+        self.bytes.read(&mut buffer[..wanted])
+    }
+}
+
+impl Seek for BadSector {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.bytes.seek(to)
+    }
+}
+
+/// The records before a bad sector are a batch, and the failure is what the
+/// batch after it meets. A failure that is not the file's own costs the
+/// batch: whoever reads it again would get the records then.
+#[test]
+fn the_records_before_a_bad_sector_are_framed_before_it_fails() {
+    let file_fault: fn() -> std::io::Error = || std::io::ErrorKind::PermissionDenied.into();
+    let other_fault: fn() -> std::io::Error = || std::io::ErrorKind::OutOfMemory.into();
+    let words = b"one\ntwo\nthree\nfour\n".to_vec();
+    let len = words.len() as u64;
+    let bytes = std::io::Cursor::new(words);
+    let path = Path::new("transcript");
+    let mut file = BadSector {
+        bytes,
+        bad: 10,
+        error: file_fault,
+    };
+    let frame = |file: &mut BadSector, from| {
+        let mut accounting = ReadAccounting::new(u64::MAX);
+        tailer().frame(file, path, from, None, len, 1, &mut accounting)
+    };
+    let framed = frame(&mut file, 0).unwrap();
+    assert_eq!(payloads(&framed.items), [b"one".to_vec(), b"two".to_vec()]);
+    assert_eq!(framed.committed_offset, 8);
+    assert!(framed.more_available);
+    let error = frame(&mut file, framed.committed_offset).err().unwrap();
+    assert!(error.unreadable_source(), "{error}");
+
+    file.error = other_fault;
+    let error = frame(&mut file, 0).err().unwrap();
+    assert!(!error.unreadable_source(), "{error}");
+}
+
 #[test]
 fn exact_full_batch_stops_before_scanning_a_delimiter_free_tail() {
     const RECORD_PAYLOAD_BYTES: usize = 65_536;

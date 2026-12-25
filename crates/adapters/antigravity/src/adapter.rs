@@ -93,6 +93,12 @@ impl AgentAdapter for AntigravityAdapter {
         })
     }
 
+    /// Only the summary index records a conversation's working folder and its
+    /// parent. Its transcript and its own store never do.
+    fn tells_ownership(&self, stream_id: &str) -> bool {
+        !matches!(stream_id, spec::TRANSCRIPT | spec::CONVERSATION_DB)
+    }
+
     /// A conversation's own store divides its window by part (`context.rs`).
     fn context_source(&self) -> Option<&'static ContextSource> {
         Some(&context::SOURCE)

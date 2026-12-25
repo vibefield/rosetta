@@ -18,6 +18,8 @@
 //! database are read the same way.
 #![cfg(unix)]
 
+mod locked;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -382,6 +384,7 @@ impl Run {
             &self.instrument,
             Some(&mut self.ledger),
         )?;
+        locked::none_met(&self.instrument)?;
         let streamed = stream_backfill_into(
             adapter,
             runtime,
@@ -393,6 +396,7 @@ impl Run {
             Some(&mut self.ledger),
         )?;
         assert_eq!(streamed.hard_errors, 0);
+        locked::none_met(&self.instrument)?;
         self.ledger.flush()?;
         Ok((report, files))
     }

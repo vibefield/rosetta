@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::OpenFlags;
 use rusqlite::backup::{Backup, StepResult};
 
-use crate::{CaptureError, io_error};
+use crate::{CaptureError, io_error, scratch_error};
 
 #[cfg(feature = "statement-audit")]
 mod audit;
@@ -140,9 +140,127 @@ pub fn db_stamp(db_path: &Path) -> Result<Option<DbStamp>, CaptureError> {
 }
 
 fn wal_path(db_path: &Path) -> PathBuf {
+    beside(db_path, "-wal")
+}
+
+/// The file SQLite keeps beside a database under `suffix`.
+fn beside(db_path: &Path, suffix: &str) -> PathBuf {
     let mut name = db_path.as_os_str().to_owned();
-    name.push("-wal");
+    name.push(suffix);
     PathBuf::from(name)
+}
+
+/// What a failed read of an agent's database is reported as. SQLite's answer
+/// names neither the file nor the system's error, and a failing copy may be
+/// our own disk's. So the agent's files are read here directly, to their ends
+/// only when SQLite met an IO error or says that the database is corrupt,
+/// which is its word for a read the disk refused, too: a plain read that
+/// fails for a reason of that file's own
+/// ([`CaptureError::unreadable_source`]) is the answer, with its path and its
+/// error. When every file reads, SQLite can still be unable
+/// to read the database without writing: beside it ([`needs_its_folder`]), or
+/// in it ([`needs_a_rollback`]). Those are that database's fault too.
+/// Otherwise `what` and SQLite's words stand, and the pass fails as for any
+/// other database it cannot use.
+fn read_failure(db_path: &Path, what: &str, error: &rusqlite::Error) -> CaptureError {
+    let code = error.sqlite_error_code();
+    let to_the_end = matches!(
+        code,
+        Some(rusqlite::ErrorCode::SystemIoFailure | rusqlite::ErrorCode::DatabaseCorrupt)
+    );
+    let mut every_file_reads = true;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = beside(db_path, suffix);
+        if let Err(source) = plain_read(&path, to_the_end) {
+            every_file_reads &= source.kind() == std::io::ErrorKind::NotFound;
+            let error = io_error("reading the database file", &path, source);
+            if error.unreadable_source() {
+                return error;
+            }
+        }
+    }
+    if every_file_reads
+        && matches!(
+            code,
+            Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen)
+        )
+    {
+        let refusal = if let Some(refused) = needs_its_folder(db_path) {
+            Some(format!(
+                "SQLite must create its log beside it, and its folder refuses: {refused}"
+            ))
+        } else if needs_a_rollback(error) {
+            Some(
+                "it was met in the middle of a change, which only a writer can take back; it \
+                 reads again once its agent has"
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return io_error(
+                "reading the database",
+                db_path,
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, refusal),
+            );
+        }
+    }
+    CaptureError::InvalidConfig(format!("{what}: {error}"))
+}
+
+/// Whether SQLite met a rollback journal its writer never finished with. Its
+/// pages have to be written back before anybody reads the database, and this
+/// process never writes an agent's file. The journal itself is no evidence:
+/// a writer that takes its change back by itself has removed it by now.
+fn needs_a_rollback(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+    )
+}
+
+/// The system's refusal to let this process write the folder of a database
+/// in WAL mode whose `-wal` or `-shm` is not there. Every reader needs both
+/// and creates what is missing, so such a database can be read by nobody who
+/// may not write its folder. SQLite's own answer is not proof of that: it is
+/// the same when the process has no file handle left.
+#[cfg(unix)]
+fn needs_its_folder(db_path: &Path) -> Option<std::io::Error> {
+    // SQLite keeps the two beside the file a link leads to.
+    let db_path = std::fs::canonicalize(db_path).ok()?;
+    // Bytes 18 and 19 of the header: 2 is the WAL format.
+    let mut header = [0_u8; 20];
+    std::fs::File::open(&db_path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .ok()?;
+    let missing = |suffix| !beside(&db_path, suffix).exists();
+    if header[18..] != [2, 2] || !(missing("-wal") || missing("-shm")) {
+        return None;
+    }
+    let refused = rustix::fs::access(db_path.parent()?, rustix::fs::Access::WRITE_OK).err()?;
+    matches!(
+        refused,
+        rustix::io::Errno::ACCESS | rustix::io::Errno::PERM | rustix::io::Errno::ROFS
+    )
+    .then(|| refused.into())
+}
+
+#[cfg(not(unix))]
+fn needs_its_folder(_db_path: &Path) -> Option<std::io::Error> {
+    None
+}
+
+/// Open a file and read its first bytes, or all of it.
+fn plain_read(path: &Path, whole: bool) -> std::io::Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    if whole {
+        std::io::copy(&mut file, &mut std::io::sink())?;
+    } else {
+        let _ = file.read(&mut [0_u8; SQLITE_HEADER.len()])?;
+    }
+    Ok(())
 }
 
 /// Is this walked path a database sidecar (`-wal`, `-shm`, `-journal`)
@@ -174,7 +292,7 @@ pub fn snapshot(db_path: &Path) -> Result<SnapshotOutcome, CaptureError> {
         return Ok(SnapshotOutcome::Missing);
     };
     let dir = crate::scratch::snapshot_dir()
-        .map_err(|error| io_error("creating snapshot dir for", db_path, error))?;
+        .map_err(|error| scratch_error("creating snapshot dir for", db_path, error))?;
     let copy = dir.path().join("snapshot.db");
     let source = match rusqlite::Connection::open_with_flags(
         db_path,
@@ -183,10 +301,8 @@ pub fn snapshot(db_path: &Path) -> Result<SnapshotOutcome, CaptureError> {
         Ok(connection) => connection,
         Err(_) if !db_path.exists() => return Ok(SnapshotOutcome::Missing),
         Err(error) => {
-            return Err(CaptureError::InvalidConfig(format!(
-                "opening source snapshot {}: {error}",
-                db_path.display()
-            )));
+            let what = format!("opening source snapshot {}", db_path.display());
+            return Err(read_failure(db_path, &what, &error));
         }
     };
     source
@@ -198,12 +314,12 @@ pub fn snapshot(db_path: &Path) -> Result<SnapshotOutcome, CaptureError> {
         .map_err(|error| CaptureError::InvalidConfig(format!("opening snapshot: {error}")))?;
     {
         let backup = Backup::new(&source, &mut conn)
-            .map_err(|error| CaptureError::InvalidConfig(format!("starting backup: {error}")))?;
+            .map_err(|error| read_failure(db_path, "starting backup", &error))?;
         let mut stalled = 0_u32;
         loop {
             match backup
                 .step(256)
-                .map_err(|error| CaptureError::InvalidConfig(format!("backing up: {error}")))?
+                .map_err(|error| read_failure(db_path, "backing up", &error))?
             {
                 StepResult::Done => break,
                 StepResult::More => stalled = 0,
@@ -338,6 +454,142 @@ mod tests {
         drop(conn);
         let after = db_stamp(&db).unwrap().unwrap();
         assert_ne!(before, after, "a write must change the stamp");
+    }
+
+    /// SQLite says only "unable to open database file". The file that could
+    /// not be read is named, with the system's own error, by reading the
+    /// agent's files here. A directory at a sidecar's name stands in for one
+    /// this process may not read, so the test needs no file mode.
+    #[test]
+    fn a_failed_read_names_the_agents_file_that_cannot_be_read() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("agent.db");
+        drop(seed_db(&db, false));
+        let answer = |code| {
+            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), Some("no".into()))
+        };
+        let cant_open = answer(rusqlite::ffi::SQLITE_CANTOPEN);
+        let io_failed = answer(rusqlite::ffi::SQLITE_IOERR);
+        let corrupt = answer(rusqlite::ffi::SQLITE_CORRUPT);
+
+        // Every file reads: the answer stays SQLite's, and fatal.
+        for error in [&cant_open, &io_failed, &corrupt] {
+            let failure = read_failure(&db, "opening", error);
+            assert!(!failure.unreadable_source(), "{failure}");
+            assert!(matches!(&failure, CaptureError::InvalidConfig(text) if text == "opening: no"));
+        }
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(wal_path(&db)).unwrap();
+            for error in [&cant_open, &io_failed, &corrupt] {
+                let failure = read_failure(&db, "opening", error);
+                assert!(failure.unreadable_source(), "{failure}");
+                assert!(failure.to_string().contains("agent.db-wal"), "{failure}");
+            }
+        }
+    }
+
+    /// A sound database in WAL mode, every file of it readable, which SQLite
+    /// still cannot read where this process may not create what is missing
+    /// beside it. It is a fault of that database, by the copy and in place;
+    /// in a folder that can be written the same answers stay fatal.
+    #[cfg(unix)]
+    #[test]
+    fn a_wal_database_whose_folder_cannot_be_written_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let live = TempDir::new().unwrap();
+        let writer = seed_db(&live.path().join("agent.db"), true);
+        // Without its log, and with a log and no index of it.
+        for files in [&["agent.db"][..], &["agent.db", "agent.db-wal"]] {
+            let dir = TempDir::new().unwrap();
+            let db = dir.path().join("agent.db");
+            for file in files {
+                std::fs::copy(live.path().join(file), dir.path().join(file)).unwrap();
+            }
+            for code in [
+                rusqlite::ffi::SQLITE_READONLY_DIRECTORY,
+                rusqlite::ffi::SQLITE_CANTOPEN,
+            ] {
+                let answer = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+                assert!(!read_failure(&db, "backing up", &answer).unreadable_source());
+            }
+
+            let mode = |mode| {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(dir.path(), mode).unwrap();
+            };
+            mode(0o555);
+            let refuses = std::fs::File::create(dir.path().join("probe")).is_err();
+            let copied = snapshot(&db).map(|_| ());
+            let in_place = open_in_place(&db).and_then(|outcome| match outcome {
+                InPlaceOutcome::Ready(reader) => reader.read(|txn| txn.tables()).map(|_| ()),
+                InPlaceOutcome::Missing => panic!("the database is there"),
+            });
+            mode(0o755);
+            if !refuses {
+                eprintln!("skipped: this process writes a folder of mode 555 (it runs as root)");
+                return;
+            }
+            for read in [copied, in_place] {
+                let failure = read.unwrap_err();
+                assert!(failure.unreadable_source(), "{failure}");
+                let said = failure.to_string();
+                assert!(said.contains(&db.display().to_string()), "{said}");
+                assert!(said.contains("its folder refuses"), "{said}");
+            }
+        }
+        drop(writer);
+    }
+
+    /// A writer killed in the middle of a change leaves a journal that has to
+    /// be rolled back before anybody can read the database, and only a writer
+    /// may do that. It costs that database, by the copy and in place, until
+    /// its agent opens it again.
+    #[test]
+    fn a_database_left_in_the_middle_of_a_change_is_unreadable() {
+        let live = TempDir::new().unwrap();
+        let writer = seed_db(&live.path().join("agent.db"), false);
+        // Pages of the open change reach the database, so the journal holds
+        // what they replaced.
+        writer
+            .execute_batch("PRAGMA cache_size = 1; CREATE TABLE more (text TEXT); BEGIN;")
+            .unwrap();
+        for _ in 0..64 {
+            writer
+                .execute("INSERT INTO more VALUES (?1)", ["x".repeat(4_000)])
+                .unwrap();
+        }
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("agent.db");
+        for file in ["agent.db", "agent.db-journal"] {
+            std::fs::copy(live.path().join(file), dir.path().join(file)).unwrap();
+        }
+        let read = || {
+            let copied = snapshot(&db).map(|_| ());
+            let in_place = open_in_place(&db).and_then(|outcome| match outcome {
+                InPlaceOutcome::Ready(reader) => reader.read(|txn| txn.tables()).map(|_| ()),
+                InPlaceOutcome::Missing => panic!("the database is there"),
+            });
+            [copied, in_place]
+        };
+        for read in read() {
+            let failure = read.unwrap_err();
+            assert!(failure.unreadable_source(), "{failure}");
+            let said = failure.to_string();
+            assert!(said.contains("in the middle of a change"), "{said}");
+        }
+        // Its agent opens it, and SQLite takes the change back.
+        let kept: i64 = rusqlite::Connection::open(&db)
+            .and_then(|agent| agent.query_row("SELECT count(*) FROM more", [], |row| row.get(0)))
+            .unwrap();
+        assert_eq!(kept, 0);
+        for read in read() {
+            read.unwrap();
+        }
+        // It may do so between SQLite's answer and what is made of it.
+        let code = rusqlite::ffi::SQLITE_READONLY_ROLLBACK;
+        let answer = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        assert!(read_failure(&db, "reading", &answer).unreadable_source());
     }
 
     #[test]

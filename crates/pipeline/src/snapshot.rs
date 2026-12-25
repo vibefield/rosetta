@@ -28,7 +28,7 @@ use crate::checkpoint::{PIPE_CHECKPOINT_VERSION, PipeCheckpoint};
 use crate::instrument::{Instrument, Metric};
 use crate::meta::SessionFile;
 use crate::stream::{StreamReport, cursor_row, merge_stats};
-use crate::{IngestOptions, PipelineError, SelectionFor};
+use crate::{IngestOptions, PipelineError, SelectionFor, UnreadableFile};
 
 mod stamps;
 use stamps::StampBatch;
@@ -156,6 +156,27 @@ fn mark(
         .and_modify(|healthy| *healthy &= complete);
 }
 
+/// The database or document at `parent` could not be read: `group`, the
+/// members this pass has not read, are left incomplete, each at its last
+/// generation. An error that is no fault of the file fails the pass.
+pub(crate) fn leave_unreadable(
+    parent: &str,
+    group: &[&SessionFile],
+    error: rosetta_capture::CaptureError,
+    instrument: &Instrument,
+    report: &mut StreamReport,
+    file_health: &mut BTreeMap<String, bool>,
+    session_health: &mut BTreeMap<String, bool>,
+) -> Result<(), PipelineError> {
+    let unreadable = UnreadableFile::of(parent, &error).ok_or(error)?;
+    report.note_unreadable(group.len(), unreadable);
+    instrument.add(Metric::SourcesUnreadable, group.len() as u64);
+    for file in group {
+        mark(file, false, file_health, session_health);
+    }
+    Ok(())
+}
+
 /// [`stream_snapshot_group`], where a pass that opens only chosen sessions
 /// reads in place with `bounds`.
 #[allow(clippy::too_many_arguments)]
@@ -178,7 +199,21 @@ pub(crate) fn stream_snapshot_group_bounded(
     report.files += group.len();
 
     let db_path = root.join(db_relative);
-    let Some(_) = rosetta_capture::db_stamp(&db_path)? else {
+    let present = match rosetta_capture::db_stamp(&db_path) {
+        Ok(stamp) => stamp.is_some(),
+        Err(error) => {
+            return leave_unreadable(
+                db_relative,
+                group,
+                error,
+                instrument,
+                report,
+                file_health,
+                session_health,
+            );
+        }
+    };
+    if !present {
         report.files_missing += group.len() as u64 as usize;
         instrument.add(Metric::FilesMissing, group.len() as u64);
         if group.iter().all(|file| file.source_missing) {
@@ -206,7 +241,7 @@ pub(crate) fn stream_snapshot_group_bounded(
             mark(file, false, file_health, session_health);
         }
         return Ok(());
-    };
+    }
 
     // Load (or create) every virtual source cursor. Metadata never decides
     // content identity: every pass takes one SQLite-consistent backup and
@@ -280,6 +315,7 @@ pub(crate) fn stream_snapshot_group_bounded(
         };
         return members.stream(
             store,
+            db_relative,
             &db_path,
             cursors,
             &plan,
@@ -295,7 +331,22 @@ pub(crate) fn stream_snapshot_group_bounded(
     let mut retries = 0_u32;
     let snapshot = loop {
         opts.check_cancelled()?;
-        match instrument.time(Metric::ReadNanos, || rosetta_capture::snapshot_db(&db_path))? {
+        let copied =
+            match instrument.time(Metric::ReadNanos, || rosetta_capture::snapshot_db(&db_path)) {
+                Ok(copied) => copied,
+                Err(error) => {
+                    return leave_unreadable(
+                        db_relative,
+                        group,
+                        error,
+                        instrument,
+                        report,
+                        file_health,
+                        session_health,
+                    );
+                }
+            };
+        match copied {
             rosetta_capture::SnapshotOutcome::Ready(snapshot) => break Some(snapshot),
             rosetta_capture::SnapshotOutcome::Missing => break None,
             rosetta_capture::SnapshotOutcome::Unstable => {
@@ -380,6 +431,7 @@ impl InPlace<'_> {
     fn stream(
         &self,
         store: &mut Store,
+        db_relative: &str,
         db_path: &Path,
         cursors: Vec<queries::CursorState>,
         contract: &rosetta_adapter_support::SnapshotPlan,
@@ -392,9 +444,20 @@ impl InPlace<'_> {
         let (adapter, instrument) = (self.adapter, self.instrument);
         let reader = match instrument.time(Metric::ReadNanos, || {
             rosetta_capture::open_in_place_bounded(db_path, bounds)
-        })? {
-            InPlaceOutcome::Ready(reader) => reader,
-            InPlaceOutcome::Missing => {
+        }) {
+            Err(error) => {
+                return leave_unreadable(
+                    db_relative,
+                    self.group,
+                    error,
+                    instrument,
+                    report,
+                    file_health,
+                    session_health,
+                );
+            }
+            Ok(InPlaceOutcome::Ready(reader)) => reader,
+            Ok(InPlaceOutcome::Missing) => {
                 report.retries_exhausted += self.group.len() as u64;
                 instrument.add(Metric::RetriesExhausted, self.group.len() as u64);
                 for file in self.group {
@@ -421,7 +484,21 @@ impl InPlace<'_> {
                     }
                     Ok(records)
                 })
-            })?;
+            });
+            let read = match read {
+                Ok(read) => read,
+                Err(error) => {
+                    return leave_unreadable(
+                        db_relative,
+                        &self.group[index..],
+                        error,
+                        instrument,
+                        report,
+                        file_health,
+                        session_health,
+                    );
+                }
+            };
             instrument.add(Metric::SqliteInPlaceReads, 1);
             instrument.add(
                 Metric::SqliteFullscanSteps,

@@ -400,6 +400,7 @@ fn a_store_that_selects_one_session_of_two_reads_only_that_one() {
         "{}\nstdout:\n{stdout}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(!stderr.contains("Permission denied"), "{stderr}");
     let mismatched = stderr
         .lines()
         .filter(|line| line.contains("did not match their content"))

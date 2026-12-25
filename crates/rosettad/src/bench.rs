@@ -253,6 +253,7 @@ pub(crate) fn meta_event(agent: &str, meta: &MetaReport) -> Value {
         "filesUnidentified": meta.files_unidentified,
         "filesUnfinished": meta.files_unfinished,
         "filesVanished": meta.files_vanished,
+        "filesUnreadable": meta.files_unreadable,
         "walkTruncated": meta.walk_truncated,
     })
 }
@@ -724,6 +725,12 @@ pub(crate) fn cmd_meta(args: &[String]) -> Result<(), String> {
                 meta.files_vanished
             ));
         }
+        crate::unreadable::say(adapter.kind(), &meta.unreadable);
+        failures.extend(crate::unreadable::failure(
+            adapter.kind(),
+            &meta,
+            &rosetta_pipeline::StreamReport::default(),
+        ));
     }
 
     if flags.json {

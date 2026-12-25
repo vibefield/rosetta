@@ -16,7 +16,7 @@ use super::{ClosedColdRuntime, StreamedCold, cpu_millis, millis};
 use crate::engine::{absorb_around, now_ms};
 use crate::ingest_metrics::ColdMilestones;
 use crate::maintenance_pace::thread_cpu_time;
-use crate::{AppliedColdRuntime, bench, identity_name, record_fresh_failures};
+use crate::{AppliedColdRuntime, bench, identity_name, record_fresh_failures, unreadable};
 
 /// Admit one closed runtime — everything of it no tree flip made readable
 /// already: fold, canonical ordinals, the Pending flip, then the same
@@ -25,7 +25,7 @@ use crate::{AppliedColdRuntime, bench, identity_name, record_fresh_failures};
 /// recorded a refusal is not admitted; trees it flipped before stay readable
 /// (R1 D11).
 pub(super) fn admit(
-    runtime: ClosedColdRuntime,
+    mut runtime: ClosedColdRuntime,
     mut streamed: StreamedRuntime,
     applied_cpu: Duration,
     ownership: &BTreeMap<String, Option<String>>,
@@ -51,6 +51,11 @@ pub(super) fn admit(
     if let Some(line) = tolerated {
         println!("{line}");
     }
+    unreadable::say(&name, unreadable::of(&runtime.meta, &runtime.stream));
+    runtime
+        .meta
+        .admission_sources
+        .observe_unreadable(&runtime.stream.unreadable);
     let runtime_id = runtime.runtime.id.clone();
     let kind = runtime.adapter.kind();
     cx.health
@@ -70,6 +75,7 @@ pub(super) fn admit(
             "oversized": runtime.stream.oversized,
             "quarantined": runtime.stream.quarantined,
             "filesMissing": runtime.stream.files_missing,
+            "filesUnreadable": runtime.stream.files_unreadable,
             "retriesExhausted": runtime.stream.retries_exhausted,
             "conflicts": runtime.stream.conflicts,
             "filesIncomplete": runtime.stream.files_incomplete,

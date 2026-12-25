@@ -821,6 +821,7 @@ pub(crate) fn run(
                 entry.meta.files_inventory_only,
                 entry.meta.files_unidentified,
             );
+            crate::unreadable::say(&entry.name, &entry.meta.unreadable);
         }
         while !stop.load(Ordering::SeqCst) {
             std::thread::sleep(CONSENT_POLL);

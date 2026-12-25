@@ -43,6 +43,7 @@ mod skim;
 mod snapshot;
 pub mod stream;
 pub mod streamed;
+mod unreadable;
 
 pub use capture::{CaptureClock, CapturePool, PoolBudgets, PoolStats};
 pub use checkpoint::PipeCheckpoint;
@@ -87,6 +88,7 @@ pub use streamed::{
     ApplyItem, FlipCaps, RemainderAdmission, Step, StepReport, StreamedRuntime, TreeAdmission,
     TxKind, cut_slices,
 };
+pub use unreadable::{UnreadableFile, distinct_unreadable};
 
 /// Version of the canonical-op envelope stored in ledger meta frames. Replay
 /// routes explicitly by this value instead of assuming today's row JSON.

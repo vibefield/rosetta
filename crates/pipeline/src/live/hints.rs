@@ -133,7 +133,7 @@ fn hint_claimed(adapter: &dyn AgentAdapter, relative_path: &str) -> bool {
 /// Normalize a physical document/database hint to the source path whose
 /// virtual membership and content must be reconciled. `-shm` never reaches
 /// here — [`map_hint`] drops it before aliasing.
-fn snapshot_alias(adapter: &dyn AgentAdapter, relative_path: &str) -> Option<String> {
+pub(super) fn snapshot_alias(adapter: &dyn AgentAdapter, relative_path: &str) -> Option<String> {
     let base = ["-wal", "-journal"]
         .iter()
         .find_map(|suffix| relative_path.strip_suffix(suffix))

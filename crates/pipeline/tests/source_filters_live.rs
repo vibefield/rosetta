@@ -16,6 +16,8 @@
 //! opens such files, and there those cases hold only what the store shows.
 #![cfg(unix)]
 
+mod locked;
+
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -269,7 +271,9 @@ impl World {
         set_mode(&self.root.join(relative), 0o000);
     }
 
+    /// The file can be read again. No pass so far met one that could not be.
     fn unlock(&self, relative: &str) {
+        locked::none_met(&self.instrument).unwrap();
         set_mode(&self.root.join(relative), 0o644);
     }
 

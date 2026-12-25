@@ -88,11 +88,8 @@ pub(super) fn read_inventory(
     crate::skim::in_order(
         &reads,
         threads,
-        |&(file, stream, driver)| match driver {
-            StreamDriver::DocumentSnapshot => {
-                crate::skim::read_document(adapter, root, file, stream, opts, instrument)
-            }
-            _ => crate::skim::skim_transcript(adapter, root, file, stream, opts, instrument),
+        |&(file, stream, driver)| {
+            crate::skim::read_source(adapter, root, file, stream, driver, opts, instrument)
         },
         |next| -> Result<(), PipelineError> {
             for (file, entry) in inventory.iter().zip(&entries) {
@@ -122,9 +119,18 @@ pub(super) fn read_inventory(
                             report.files_inventory_only += 1;
                             continue;
                         }
-                        match instrument.time(Metric::SkimNanos, || {
+                        let status = instrument.time(Metric::SkimNanos, || {
                             rosetta_capture::sqlite_file_status(&root.join(&file.relative_path))
-                        })? {
+                        });
+                        let Some(status) = report.tolerate_unreadable(
+                            &file.relative_path,
+                            status.map_err(Into::into),
+                            instrument,
+                        )?
+                        else {
+                            continue;
+                        };
+                        match status {
                             rosetta_capture::SqliteFileStatus::Missing => {
                                 report.files_vanished += 1;
                                 instrument.add(Metric::FilesVanished, 1);
@@ -140,7 +146,7 @@ pub(super) fn read_inventory(
                             }
                             rosetta_capture::SqliteFileStatus::Database => {}
                         }
-                        admit_database(
+                        let admitted = admit_database(
                             adapter,
                             runtime,
                             root,
@@ -153,7 +159,8 @@ pub(super) fn read_inventory(
                             report,
                             output,
                             instrument,
-                        )?;
+                        );
+                        report.tolerate_unreadable(&file.relative_path, admitted, instrument)?;
                         continue;
                     }
                     Entry::Read(stream, driver) => (stream, driver),
@@ -162,6 +169,9 @@ pub(super) fn read_inventory(
                     crate::skim::Skimmed::Vanished => {
                         report.files_vanished += 1;
                         instrument.add(Metric::FilesVanished, 1);
+                    }
+                    crate::skim::Skimmed::Unreadable(file) => {
+                        report.note_unreadable(file, instrument);
                     }
                     crate::skim::Skimmed::Unfinished => {
                         report.files_skimmed += 1;
@@ -211,6 +221,19 @@ pub(super) fn read_inventory(
     )?;
 
     Ok(())
+}
+
+/// Whether `skim`, read of a `stream_id` source, says of its session only
+/// what [`AgentAdapter::tells_ownership`] allows.
+pub(super) fn keeps_its_promise(
+    adapter: &dyn AgentAdapter,
+    stream_id: &str,
+    skim: &SkimResult,
+) -> bool {
+    adapter.tells_ownership(stream_id)
+        || (skim.cwd.is_none()
+            && skim.parent_session_id.is_none()
+            && skim.root_session_id.is_none())
 }
 
 /// Meta admission for a `SqliteSnapshot` stream: enumerate the database's
@@ -273,7 +296,12 @@ fn admit_database(
                     return Ok(());
                 }
                 TakenIn::Unread => {
-                    report.files_inventory_only += 1;
+                    // Kept by no answer, because it could give none.
+                    if let Some(unreadable) = db.unreadable.get(db_relative) {
+                        report.note_unreadable(unreadable.clone(), instrument);
+                    } else {
+                        report.files_inventory_only += 1;
+                    }
                     return Ok(());
                 }
                 // Read by its name and refused for what it holds, as a
@@ -325,6 +353,7 @@ fn admit_database(
             PipelineError::Config(format!("sessions_sql row is not an object: {error}"))
         })?;
         let skim = adapter.snapshot_session(&stream.id, &value);
+        debug_assert!(keeps_its_promise(adapter, &stream.id, &skim));
         let Some(native) = skim.session_id.clone() else {
             if output.admission.excludes_cwd(skim.cwd.as_deref()) {
                 continue;

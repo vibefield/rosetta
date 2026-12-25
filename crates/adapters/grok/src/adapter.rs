@@ -66,6 +66,12 @@ impl AgentAdapter for GrokAdapter {
         crate::names::named_path(relative_path)
     }
 
+    /// A session's working folder and parent are in its summary and in its
+    /// parent's record of it, never in its own updates.
+    fn tells_ownership(&self, stream_id: &str) -> bool {
+        stream_id != spec::UPDATES
+    }
+
     /// A session's folder is named after the working folder it ran in.
     fn project_take_in(&self) -> ProjectTakeIn {
         ProjectTakeIn::Names

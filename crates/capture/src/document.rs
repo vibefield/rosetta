@@ -50,7 +50,13 @@ pub fn snapshot(path: &Path, max_bytes: usize) -> Result<DocumentOutcome, Captur
         });
     }
 
-    let file = File::open(path).map_err(|error| io_error("opening document", path, error))?;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DocumentOutcome::Missing);
+        }
+        Err(error) => return Err(io_error("opening document", path, error)),
+    };
     let mut bytes = Vec::with_capacity(before.len() as usize);
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)

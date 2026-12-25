@@ -24,7 +24,7 @@ use crate::capture::CaptureClock;
 use crate::checkpoint::PipeCheckpoint;
 use crate::instrument::{Instrument, Metric};
 use crate::meta::SessionFile;
-use crate::{IngestOptions, PipelineError};
+use crate::{IngestOptions, PipelineError, UnreadableFile};
 
 mod pass;
 
@@ -46,6 +46,12 @@ pub struct StreamReport {
     /// per slice, so compare against roster sizes, never against this.
     pub files: usize,
     pub files_missing: usize,
+    /// Sources that are there and could not be read, each for a reason of
+    /// its own. A database or a document counts each of its members.
+    pub files_unreadable: usize,
+    /// The files that failed, by name and with the system's error; one for a
+    /// database, however many members it has.
+    pub unreadable: Vec<UnreadableFile>,
     pub batches: u64,
     pub records: u64,
     /// Framed payload bytes across those records — the progress-meter unit.
@@ -87,12 +93,20 @@ pub struct StreamReport {
 }
 
 impl StreamReport {
+    /// `sources` sources could not be read because `file` could not.
+    pub(crate) fn note_unreadable(&mut self, sources: usize, file: UnreadableFile) {
+        self.files_unreadable += sources;
+        self.unreadable.push(file);
+    }
+
     /// Fold another report into this one — the ONE merge every aggregator
     /// (serve's per-runtime totals, live ticks) must use, so a new field can
     /// never be silently dropped by a hand-rolled copy.
     pub fn merge_from(&mut self, part: &StreamReport) {
         self.files += part.files;
         self.files_missing += part.files_missing;
+        self.files_unreadable += part.files_unreadable;
+        self.unreadable.extend_from_slice(&part.unreadable);
         self.batches += part.batches;
         self.records += part.records;
         self.payload_bytes += part.payload_bytes;
@@ -602,10 +616,13 @@ pub(crate) fn ingest_file(
             ledger.dir(),
         ));
     }
-    if mode == PassMode::Audit {
-        pass.audit(runtime, file, tailer, opts, store, instrument, report)?;
-    }
-    loop {
+    let unverified = if mode == PassMode::Audit {
+        pass.audit(runtime, file, tailer, opts, store, instrument, report)?
+    } else {
+        None
+    };
+    let unreadable_before = report.files_unreadable;
+    let outcome = loop {
         let started = Instant::now();
         let stepped = pass.step(adapter, runtime, file, tailer, opts, instrument)?;
         let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -615,7 +632,7 @@ pub(crate) fn ingest_file(
                 deltas.merge_into(report);
                 let step = CaptureClock::step(started, nanos, deltas.max_record_bytes);
                 report.capture.merge(&step);
-                return Ok(outcome);
+                break outcome;
             }
         };
         output.deltas.merge_into(report);
@@ -661,12 +678,22 @@ pub(crate) fn ingest_file(
         }
 
         if !apply_pass_batch(store, output.batch, report, instrument)? {
-            return Ok(FilePass::Finished(false));
+            break FilePass::Finished(false);
         }
         if let Some(outcome) = pass.committed() {
-            return Ok(outcome);
+            break outcome;
         }
+    };
+    // The audit met a bad part below the checkpoint, where the ordinary read
+    // never looks: everything of the file is read, and it is still named. A
+    // file the ordinary read could not read either is counted there.
+    if let Some(file) = unverified
+        && report.files_unreadable == unreadable_before
+    {
+        instrument.add(Metric::SourcesUnreadable, 1);
+        report.note_unreadable(1, file);
     }
+    Ok(outcome)
 }
 
 /// Apply one batch a pass produced to the store under its cursor's CAS,

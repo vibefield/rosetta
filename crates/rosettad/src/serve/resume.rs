@@ -13,13 +13,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rosetta_adapter_support::AgentAdapter;
+use rosetta_capture::input::InputSource;
 use rosetta_capture::{Ledger, SourceDef};
 use rosetta_core::rows::{RuntimeRow, StreamState};
 use rosetta_pipeline::{
-    IngestOptions, Instrument, MetaReport, Metric, SessionFile, activate_stopped_source,
-    reserve_retired_generation, reserve_unsealed_generation,
+    IngestOptions, Instrument, MetaReport, Metric, SelectionFor, SessionFile,
+    activate_stopped_source, reserve_retired_generation, reserve_unsealed_generation,
 };
-use rosetta_store::Store;
+use rosetta_store::{Store, StoreError, queries};
 
 /// Readiness a resumed build computed and has not committed. Every session
 /// stays Pending, its payload hidden from every read route, until
@@ -78,9 +79,13 @@ impl WithheldReadiness {
 /// is tolerated as a source missing at capture, and closed the way a fresh
 /// build closes a file it loses mid-read: its staged prefix activates at its
 /// generation and is sealed in the staged ledger, so a `rebuild` of the
-/// published archive shows it too, and its session publishes Streaming. A
-/// source whose identity changed still refuses. Returns how many sources were
-/// missing.
+/// published archive shows it too, and its session publishes Streaming. One
+/// whose file is there and could not be read, or whose session waits for such
+/// a file, is closed the same way and is not among the missing: the pass
+/// already counts it. A waiting session that hangs under one left out for
+/// good is left out with it, as its replayed row says: the file it waits for
+/// may be the one that says so. A source whose identity changed still
+/// refuses. Returns how many sources were missing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn settle_interrupted_sources(
     name: &str,
@@ -97,8 +102,14 @@ pub(super) fn settle_interrupted_sources(
     withheld: &mut WithheldReadiness,
 ) -> Result<usize, String> {
     let mut missing = 0;
+    let selection = opts.selection(&runtime.id);
     for (path, (generation, source)) in unsealed {
-        if meta.excluded_sessions.contains(&source.session_id)
+        // One that waits for a file nobody could read was admitted when this
+        // was captured, and closes below like any source not read to its end.
+        let waits = meta.waiting_sessions.contains(&source.session_id)
+            && !hangs_under_one_left_out(store, meta, &selection, &source.session_id)
+                .map_err(|error| error.to_string())?;
+        if (meta.excluded_sessions.contains(&source.session_id) && !waits)
             || opts
                 .exclude_cwds
                 .excludes_session(store, &source.session_id)
@@ -111,7 +122,11 @@ pub(super) fn settle_interrupted_sources(
                 .map_err(|error| format!("retiring {path} generation: {error}"))?;
             continue;
         }
-        let Some(file) = roster.iter().find(|file| file.relative_path == *path) else {
+        // One the roster owes and could not read is no source to read again.
+        let readable = |file: &&SessionFile| {
+            file.relative_path == *path && !file.input.as_ref().is_some_and(InputSource::is_unread)
+        };
+        let Some(file) = roster.iter().find(readable) else {
             // Not in the roster. A pass that did not read a source there (it
             // opens only chosen sessions and did not pick this one, or picked
             // it and refused it) leaves it as it is: the file is still on
@@ -143,6 +158,15 @@ pub(super) fn settle_interrupted_sources(
             )
             .map_err(|error| format!("closing vanished {path} generation: {error}"))?;
             withheld.missing.extend(source.projected_session_id());
+            let physical = path.split_once('#').map_or(path.as_str(), |(file, _)| file);
+            if waits
+                || meta
+                    .unreadable
+                    .iter()
+                    .any(|file| file.relative_path == physical)
+            {
+                continue;
+            }
             instrument.add(Metric::FilesMissing, 1);
             missing += 1;
             continue;
@@ -157,6 +181,46 @@ pub(super) fn settle_interrupted_sources(
             .map_err(|error| format!("reserving {path} generation: {error}"))?;
     }
     Ok(missing)
+}
+
+/// Whether the retained rows put `session_id` under a session that is left
+/// out for more than want of a file. This pass may have left that one out. It
+/// may also be in no pass any more, its files deleted, and then `selection`
+/// judges the root those rows lead to by what they say of it.
+fn hangs_under_one_left_out(
+    store: &Store,
+    meta: &MetaReport,
+    selection: &SelectionFor,
+    session_id: &str,
+) -> Result<bool, StoreError> {
+    let selects = |native: &str, cwd: Option<&str>| match selection {
+        SelectionFor::Whole(own) | SelectionFor::Selected(own) => own.selects(native, cwd),
+        SelectionFor::Plain | SelectionFor::Nothing => true,
+    };
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![session_id.to_owned()];
+    while let Some(id) = pending.pop() {
+        let Some(row) = queries::session(store.conn(), &id)? else {
+            continue;
+        };
+        let is_root = row.parent_session_id.is_none() && row.root_session_id == id;
+        if is_root && !selects(&row.native_session_id, row.cwd.as_deref()) {
+            return Ok(true);
+        }
+        for above in row
+            .parent_session_id
+            .into_iter()
+            .chain([row.root_session_id])
+        {
+            if meta.excluded_sessions.contains(&above) && !meta.waiting_sessions.contains(&above) {
+                return Ok(true);
+            }
+            if above != session_id && seen.insert(above.clone()) {
+                pending.push(above);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

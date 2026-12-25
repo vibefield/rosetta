@@ -75,7 +75,7 @@ use rosetta_capture::{
 use serde_json::Value;
 
 use crate::instrument::{Instrument, Metric};
-use crate::{IngestOptions, PipelineError, TakeIn};
+use crate::{IngestOptions, PipelineError, TakeIn, UnreadableFile};
 
 /// The most generations followed down from the chosen sessions. A deeper
 /// tree, or a cycle, stops here.
@@ -122,6 +122,27 @@ pub(crate) struct DbSelection {
     /// one of theirs is one the names admit, whether or not it answered or
     /// was there to ask ([`keeps_database`]).
     owners: BTreeSet<String>,
+    /// The databases that did not answer because a file of theirs could not
+    /// be read, by their paths relative to the root. The pass names them.
+    pub(super) unreadable: BTreeMap<String, UnreadableFile>,
+}
+
+impl DbSelection {
+    /// A database's answer. One whose files cannot be read gave none.
+    fn answer<T>(
+        &mut self,
+        relative_path: &str,
+        read: Result<Option<T>, PipelineError>,
+    ) -> Result<Option<T>, PipelineError> {
+        match read {
+            Err(PipelineError::Capture(error)) => {
+                let unreadable = UnreadableFile::of(relative_path, &error).ok_or(error)?;
+                self.unreadable.insert(relative_path.to_owned(), unreadable);
+                Ok(None)
+            }
+            read => read,
+        }
+    }
 }
 
 /// Ask the runtime's shared databases, in place, which of the taken-in
@@ -208,7 +229,8 @@ fn expand_bounded(
         shared += 1;
         // Asked once: what it opens now is what the pass reads of it. One
         // that does not answer opens nothing and is not kept.
-        let Some(found) = reading.ask_shared(file, stream, take_in)? else {
+        let found = reading.ask_shared(file, stream, take_in);
+        let Some(found) = selection.answer(&file.relative_path, found)? else {
             continue;
         };
         answered += 1;
@@ -243,7 +265,8 @@ fn expand_bounded(
         if reading.is_no_database(&file.relative_path)? {
             continue;
         }
-        let Some(own) = reading.holds_only(file, stream, &owner, take_in)? else {
+        let own = reading.holds_only(file, stream, &owner, take_in);
+        let Some(own) = selection.answer(&file.relative_path, own)? else {
             continue;
         };
         // A named session no shared database opened is known by this row
@@ -573,12 +596,16 @@ impl Reading<'_> {
     /// its database, or a database file still empty. Such a file is not
     /// opened, kept or counted, as the inventory leaves it alone. Only the
     /// file's header is read, and only of a file the pass is about to open:
-    /// a database the pass does not open is not touched to answer this.
+    /// a database the pass does not open is not touched to answer this. One
+    /// whose header cannot be read is not known to be no database: it is
+    /// asked, and gives no answer.
     fn is_no_database(&self, relative: &str) -> Result<bool, PipelineError> {
-        let status = self.instrument.time(Metric::SkimNanos, || {
+        match self.instrument.time(Metric::SkimNanos, || {
             rosetta_capture::sqlite_file_status(&self.root.join(relative))
-        })?;
-        Ok(status == SqliteFileStatus::NotDatabase)
+        }) {
+            Err(error) if error.unreadable_source() => Ok(false),
+            status => Ok(status? == SqliteFileStatus::NotDatabase),
+        }
     }
 
     /// Open the database at `relative` in place. `None`: it is gone.

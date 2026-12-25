@@ -275,6 +275,11 @@ impl Prefix {
         opts: &IngestOptions,
         instrument: &Instrument,
     ) -> Result<Option<u64>, PipelineError> {
+        // Nothing says what an unread file holds: the replayed generation
+        // and its cursor stand until an inventory has read it.
+        if file.input.as_ref().is_some_and(InputSource::is_unread) {
+            return Ok(None);
+        }
         let Some(cursor) = queries::cursor_state(store.conn(), &runtime.id, &file.relative_path)?
         else {
             return Ok(None);
@@ -291,14 +296,21 @@ impl Prefix {
         {
             return Ok(None);
         }
-        let offset = match self.verify(
+        let verified = match self.verify(
             root,
             &file.relative_path,
             file.input.as_ref(),
             tailer,
             opts,
             instrument,
-        )? {
+        ) {
+            // A failed read says nothing about the prefix: the replayed
+            // generation and its cursor stand, never a replacement. The
+            // catch-up reads the file again and counts what is wrong with it.
+            Err(PipelineError::Capture(error)) if error.unreadable_source() => return Ok(None),
+            verified => verified?,
+        };
+        let offset = match verified {
             Some((tail, stamp)) => {
                 checkpoint.tail = Some(tail.encode_hex());
                 checkpoint.snapshot_stamp = stamp;

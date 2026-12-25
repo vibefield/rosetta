@@ -34,13 +34,18 @@ impl RowsError {
         }
     }
 
+    /// The step that failed.
+    pub(super) fn what(&self) -> String {
+        match self {
+            Self::Prepare(_) => "preparing query".to_string(),
+            Self::Run(_) => "running query".to_string(),
+            Self::Row(_) => "reading row".to_string(),
+            Self::Column { name, .. } => format!("reading column {name}"),
+        }
+    }
+
     pub(super) fn into_capture(self) -> CaptureError {
-        CaptureError::InvalidConfig(match self {
-            Self::Prepare(error) => format!("preparing query: {error}"),
-            Self::Run(error) => format!("running query: {error}"),
-            Self::Row(error) => format!("reading row: {error}"),
-            Self::Column { name, error } => format!("reading column {name}: {error}"),
-        })
+        CaptureError::InvalidConfig(format!("{}: {}", self.what(), self.sqlite()))
     }
 }
 

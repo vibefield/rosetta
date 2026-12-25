@@ -442,3 +442,51 @@ fn live_document_hint_reenumerates_and_keeps_a_deleted_file() {
     // Both hints were processed; the second admitted nothing.
     assert_eq!(runner.report().admissions, 2);
 }
+
+/// A document that is there and cannot be read is no deletion: its members
+/// keep their generation, and are read again once it can be. The directory
+/// in its place refuses every read, for root as well.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_document_keeps_its_members() {
+    let mut h = harness();
+    backfill(&mut h);
+    let (_, files) = meta_ingest_into(
+        &FakeDocumentAgent,
+        &h.runtime,
+        &h.root,
+        &mut h.store,
+        &h.opts,
+        &h.instrument,
+        None,
+    )
+    .unwrap();
+    write_document(&h.document, changed_sessions());
+    let aside = h.document.with_extension("aside");
+    std::fs::rename(&h.document, &aside).unwrap();
+    std::fs::create_dir(&h.document).unwrap();
+    let stream = |h: &mut Harness| {
+        stream_backfill_into(
+            &FakeDocumentAgent,
+            &h.runtime,
+            &h.root,
+            &mut h.store,
+            &files,
+            &h.opts,
+            &h.instrument,
+            None,
+        )
+        .unwrap()
+    };
+    let report = stream(&mut h);
+    assert_eq!((report.files_unreadable, report.files_missing), (2, 0));
+    assert_eq!(report.unreadable.len(), 1, "one file, two members");
+    assert_eq!(report.unreadable[0].relative_path, "index.json");
+    let found = |h: &Harness, word: &str| queries::search(h.store.conn(), word, 5).unwrap().len();
+    assert_eq!((found(&h, "alpha"), found(&h, "xolotl")), (2, 1));
+
+    std::fs::remove_dir(&h.document).unwrap();
+    std::fs::rename(&aside, &h.document).unwrap();
+    assert_eq!(stream(&mut h).files_unreadable, 0);
+    assert_eq!((found(&h, "corrected"), found(&h, "reply")), (1, 0));
+}

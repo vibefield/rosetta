@@ -294,6 +294,9 @@ pub(crate) fn consume_event(
 /// Fold one event's counters into its unit's.
 pub(crate) fn add_delta(total: &mut ReportDelta, part: &ReportDelta) {
     total.files_missing += part.files_missing;
+    if part.unreadable.is_some() {
+        total.unreadable.clone_from(&part.unreadable);
+    }
     total.retries_exhausted += part.retries_exhausted;
     total.generations_restarted += part.generations_restarted;
     total.records += part.records;

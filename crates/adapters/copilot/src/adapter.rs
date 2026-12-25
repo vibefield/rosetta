@@ -215,6 +215,12 @@ impl AgentAdapter for CopilotAdapter {
         })
     }
 
+    /// The session store holds each session's usage, and nothing of its
+    /// working folder or parent.
+    fn tells_ownership(&self, stream_id: &str) -> bool {
+        stream_id != spec::SESSION_STORE
+    }
+
     /// The session store is shared by every session: a pass that opens only
     /// chosen sessions lists the store's sessions among the chosen ids alone,
     /// through the usage table's session index. It names no parent and no

@@ -9,6 +9,8 @@
 //! for the length of the pass, so any open of it fails the pass.
 #![cfg(unix)]
 
+mod locked;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -171,6 +173,7 @@ impl Run {
             &self.instrument,
             Some(&mut self.ledger),
         )?;
+        locked::none_met(&self.instrument)?;
         let streamed = stream_backfill_into(
             &CopilotAdapter,
             &world.runtime,
@@ -182,6 +185,7 @@ impl Run {
             Some(&mut self.ledger),
         )?;
         assert_eq!(streamed.hard_errors, 0);
+        locked::none_met(&self.instrument)?;
         self.ledger.flush()?;
         Ok((report, files))
     }

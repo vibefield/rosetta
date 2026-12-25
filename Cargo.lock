@@ -1470,6 +1470,7 @@ dependencies = [
  "notify",
  "rosetta-admission",
  "rusqlite",
+ "rustix",
  "same-file",
  "serde",
  "serde_json",

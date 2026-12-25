@@ -12,6 +12,8 @@
 //! mode 000 for the length of the pass, so any open of it fails the pass.
 #![cfg(unix)]
 
+mod locked;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -465,7 +467,7 @@ impl Run {
         adapter: &dyn AgentAdapter,
         opts: &IngestOptions,
     ) -> Result<(MetaReport, Vec<SessionFile>), PipelineError> {
-        meta_ingest_into(
+        let met = meta_ingest_into(
             adapter,
             &world.runtime,
             &world.root,
@@ -473,7 +475,9 @@ impl Run {
             opts,
             &self.instrument,
             Some(&mut self.ledger),
-        )
+        )?;
+        locked::none_met(&self.instrument)?;
+        Ok(met)
     }
 
     /// The metadata phase, then every source it rostered read to its end.
@@ -494,6 +498,7 @@ impl Run {
             &self.instrument,
             Some(&mut self.ledger),
         )?;
+        locked::none_met(&self.instrument)?;
         self.ledger.flush()?;
         Ok((report, files))
     }

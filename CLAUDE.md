@@ -101,9 +101,9 @@ session's tool rows, resolved on the writer, in the same bounded slices. Every o
 keeps the path walk. Every capture pass is a private-build pass
 (`IngestOptions::private_build`): a generation ends wherever the file stops it, by the
 end-of-file rules. A source caught mid-append ends at its last complete record (the live runner
-lands the rest as append growth); one that vanishes or keeps changing ends at the last record
-read, or closes skipped with a fresh cursor if none was; an unclean generation — a replacement,
-a snapshot or document one included — activates its parseable rows. Each holds its session
+lands the rest as append growth); one that vanishes, keeps changing or fails a read ends at the
+last record read, or closes skipped with a fresh cursor if none was; an unclean generation — a
+replacement, a snapshot or document one included — activates its parseable rows. Each holds its session
 Streaming, as a live pass does. One capture pool shared by every runtime (a
 worker per core but one by default; `--capture-workers 0` restores one producer reading its
 runtime's files in turn) reads, normalizes and frames the fresh JSONL sources a batch at a
@@ -136,13 +136,19 @@ every runtime-admission adapter, are admitted at the producer's close. Flipped t
 retracted; every payload read route honours Pending (a full command checks its own session and
 reads the staged ledger before publication; the metadata mirror withholds a Pending session's
 activity until publication). Per-file imperfections the live path absorbs no longer
-refuse a fresh or resumed start (2026-09-28): files that vanished, are unidentified, or are not
-yet sessions (unidentified, and no delimiter ends their first record yet: `files_unfinished`)
-wait for live admission; sources missing or unstable at capture and malformed records publish
-Streaming; one `tolerated per-file imperfections (…)` stdout line per runtime and profile
-counters report them; a resumed start's interrupted source whose file is gone ends at the last
-staged record, sealed and activated like a fresh source that vanished, and is counted `missing`,
-so the archive stays rebuildable (2026-11-01). A truncated walk, a checkpoint conflict, a
+refuse a fresh or resumed start (2026-09-28): files that vanished, cannot be read, are
+unidentified, or are not yet sessions (unidentified, and no delimiter ends their first record
+yet: `files_unfinished`) wait for live admission; sources missing, unreadable or unstable at
+capture and malformed records publish Streaming; one `tolerated per-file imperfections (…)`
+stdout line per runtime and profile counters report them; a resumed start's interrupted source
+whose file is gone ends at the last staged record, sealed and activated like a fresh source that
+vanished, and is counted `missing`, so the archive stays rebuildable (2026-11-01). A file that
+cannot be read (no permission, a bad sector: `CaptureError::unreadable_source`, never a limit of
+the process or a failure on our own files) costs any pass, live and warm ones too, that file
+alone (2026-12-25): it is counted and named on stderr, what is projected of it stays, and it is
+read again on a hint, when it moves, when a poll finds it open or gone, every 20 polls, or at the
+next start. Under any folder or session policy, the sessions whose owner it may tell
+(`AgentAdapter::tells_ownership`) wait for it uncaptured. A truncated walk, a checkpoint conflict, a
 record past the raw frame limit, an interrupted source whose identity changed, and bug-shaped
 close errors still refuse;
 finite `ingest`, `watch` and the disk `ColdEngine` keep the strict gate. No runtime is

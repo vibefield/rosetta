@@ -22,6 +22,8 @@ pub enum Metric {
     FilesSkimmed,
     /// Files that vanished while their metadata was read.
     FilesVanished,
+    /// Files whose metadata could not be read, for a reason of their own.
+    FilesUnreadable,
     /// Streamable files whose session could not be identified.
     FilesUnidentified,
     /// Streamable files no skim identifies whose first record no delimiter
@@ -29,6 +31,8 @@ pub enum Metric {
     FilesUnfinished,
     /// Sources gone when their stream pass opened them.
     FilesMissing,
+    /// Sources a stream pass could not read, for a reason of their own.
+    SourcesUnreadable,
     /// Sources that kept changing under every retry of one read.
     RetriesExhausted,
     SessionsDiscovered,
@@ -158,19 +162,21 @@ pub enum Metric {
     SqliteFullscanSteps,
 }
 
-const METRIC_COUNT: usize = 109;
+const METRIC_COUNT: usize = 111;
 
 const ALL: [(Metric, &str); METRIC_COUNT] = [
     (Metric::FilesWalked, "files walked"),
     (Metric::FilesMatched, "files matched"),
     (Metric::FilesSkimmed, "files skimmed"),
     (Metric::FilesVanished, "files vanished during metadata"),
+    (Metric::FilesUnreadable, "files unreadable during metadata"),
     (Metric::FilesUnidentified, "files unidentified"),
     (
         Metric::FilesUnfinished,
         "files with an unfinished first record",
     ),
     (Metric::FilesMissing, "sources missing at capture"),
+    (Metric::SourcesUnreadable, "sources unreadable at capture"),
     (
         Metric::RetriesExhausted,
         "sources unstable under every retry",

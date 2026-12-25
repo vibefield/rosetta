@@ -564,6 +564,7 @@ impl Tailer {
             true,
             input.cancel.as_deref(),
         )
+        .map_err(|error| input.read_error(error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -737,6 +738,7 @@ impl Tailer {
             previous,
             input.cancel.as_deref(),
         )
+        .map_err(|error| input.read_error(error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -775,7 +777,7 @@ impl Tailer {
                 Transition::Truncated,
             ));
         }
-        if !self.verify_prefix(file, path, previous, accounting)? {
+        if !verify_prefix(file, path, previous, accounting)? {
             return Ok((
                 next_generation(previous.generation)?,
                 0,
@@ -792,7 +794,7 @@ impl Tailer {
     #[allow(clippy::too_many_arguments)]
     fn frame(
         &self,
-        file: &mut File,
+        file: &mut (impl Read + Seek),
         path: &Path,
         start_offset: u64,
         resume_chain: Option<u64>,
@@ -816,7 +818,15 @@ impl Tailer {
             let wanted =
                 usize::try_from((snapshot_len - read_offset).min(READ_BUFFER_BYTES as u64))
                     .expect("bounded read length always fits usize");
-            let count = accounting.read(file, &mut buffer[..wanted], path)?;
+            let count = match accounting.read(file, &mut buffer[..wanted], path) {
+                // The records before a bad sector are whole. The next batch
+                // begins at the sector, and says so.
+                Err(error) if error.unreadable_source() && !output.items.is_empty() => {
+                    output.more_available = true;
+                    return Ok(output);
+                }
+                read => read?,
+            };
             if count == 0 {
                 // The file shrank mid-read; the stability recheck will retry.
                 output.more_available = true;
@@ -911,23 +921,36 @@ impl Tailer {
             hash: *blake3::hash(&bytes).as_bytes(),
         })
     }
+}
 
-    fn verify_prefix(
-        &self,
-        file: &mut File,
-        path: &Path,
-        checkpoint: &TailCheckpoint,
-        accounting: &mut ReadAccounting,
-    ) -> Result<bool, CaptureError> {
-        if checkpoint.prefix_len == 0 {
-            return Ok(true);
-        }
-        file.seek(SeekFrom::Start(checkpoint.prefix_start))
-            .map_err(|error| io_error("seeking to verify prefix in", path, error))?;
-        let mut bytes = vec![0; checkpoint.prefix_len as usize];
-        accounting.read_exact(file, &mut bytes, "verifying prefix in", path)?;
-        Ok(*blake3::hash(&bytes).as_bytes() == checkpoint.prefix_hash)
+fn verify_prefix(
+    file: &mut File,
+    path: &Path,
+    checkpoint: &TailCheckpoint,
+    accounting: &mut ReadAccounting,
+) -> Result<bool, CaptureError> {
+    if checkpoint.prefix_len == 0 {
+        return Ok(true);
     }
+    file.seek(SeekFrom::Start(checkpoint.prefix_start))
+        .map_err(|error| io_error("seeking to verify prefix in", path, error))?;
+    let mut bytes = vec![0; checkpoint.prefix_len as usize];
+    accounting.read_exact(file, &mut bytes, "verifying prefix in", path)?;
+    Ok(*blake3::hash(&bytes).as_bytes() == checkpoint.prefix_hash)
+}
+
+/// Whether `file` holds the bytes `checkpoint` was taken after, by the last
+/// of them.
+pub(crate) fn holds_prefix(
+    file: &mut File,
+    path: &Path,
+    checkpoint: &TailCheckpoint,
+) -> Result<bool, CaptureError> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_error("reading metadata for", path, error))?;
+    Ok(metadata.len() >= checkpoint.committed_offset
+        && verify_prefix(file, path, checkpoint, &mut ReadAccounting::new(u64::MAX))?)
 }
 
 struct FramedBatch {
@@ -1043,7 +1066,7 @@ impl ReadAccounting {
 
     fn read(
         &mut self,
-        file: &mut File,
+        file: &mut impl Read,
         buffer: &mut [u8],
         path: &Path,
     ) -> Result<usize, CaptureError> {

@@ -20,7 +20,6 @@ use rosetta_capture::{Ledger, SourceEvent, SourceEvents};
 use rosetta_core::rows::RuntimeRow;
 use rosetta_store::{Store, queries};
 
-use crate::checkpoint::PipeCheckpoint;
 use crate::instrument::{Instrument, Metric};
 use crate::meta::{AdmissionSources, SessionFile, meta_ingest_into};
 use crate::stream::{Readiness, StreamReport, stream_backfill_inner};
@@ -86,6 +85,8 @@ pub struct LiveRunner<'a> {
     /// poll reads whatever actually committed.
     evidence: HashMap<String, PollEvidence>,
     unfinished_sources: BTreeMap<String, BTreeSet<String>>,
+    /// The files no pass could read, until one can.
+    unreadable: unreadable::Unreadable,
     /// Tree roots [`LiveRunner::first_reading_step`] has offered once.
     first_reading_offered: BTreeSet<String>,
     /// The roster is only the sources the projection already held
@@ -98,6 +99,8 @@ mod hints;
 mod known;
 mod open;
 mod reselect;
+mod unfinished;
+mod unreadable;
 
 pub use evidence::PollEvidence;
 use hints::physical_snapshot_path;
@@ -147,10 +150,18 @@ impl<'a> LiveRunner<'a> {
             instrument,
             ledger.as_mut(),
         )?;
-        Ok(
-            Self::resume_from_roster(adapter, runtime, root, events, files, opts, live, ledger)
-                .with_admission_sources(meta.admission_sources),
-        )
+        let mut runner = Self::resume_from_roster(
+            adapter,
+            runtime,
+            root,
+            events,
+            Vec::new(),
+            opts,
+            live,
+            ledger,
+        );
+        runner.take_inventory(files, meta.admission_sources);
+        Ok(runner)
     }
 
     /// Enter the live lane from a roster skimmed by the immediately preceding
@@ -184,6 +195,7 @@ impl<'a> LiveRunner<'a> {
             physical_seen: BTreeMap::new(),
             evidence: HashMap::new(),
             unfinished_sources: BTreeMap::new(),
+            unreadable: unreadable::Unreadable::default(),
             first_reading_offered: BTreeSet::new(),
             known_only: false,
         }
@@ -243,6 +255,8 @@ impl<'a> LiveRunner<'a> {
     /// sees every path outside the roster afresh, as it does after
     /// [`LiveRunner::resume_from_roster`].
     pub fn take_inventory(&mut self, files: Vec<SessionFile>, admission_sources: AdmissionSources) {
+        self.unreadable
+            .inventoried(self.adapter, &self.root, &admission_sources, &files, false);
         self.files = files;
         self.admission_sources = admission_sources;
         self.physical_seen.clear();
@@ -265,8 +279,11 @@ impl<'a> LiveRunner<'a> {
     }
 
     /// Carry the full skim's dependency index across the cold/live handoff,
-    /// including withheld sources that still govern sibling/child policy.
+    /// including withheld sources that still govern sibling/child policy. The
+    /// files it could not read were named by the build it comes from.
     pub fn with_admission_sources(mut self, sources: AdmissionSources) -> Self {
+        self.unreadable
+            .inventoried(self.adapter, &self.root, &sources, &self.files, true);
         self.admission_sources = sources;
         self
     }
@@ -411,53 +428,7 @@ impl<'a> LiveRunner<'a> {
         self.opts.check_cancelled()?;
         let mut changed: BTreeSet<String> = BTreeSet::new();
         if force_poll {
-            // A live batch commits its file checkpoints before it settles
-            // session readiness. A killed worker may leave a fully consumed
-            // file Pending, with no stat change to nominate it next time.
-            // Re-evaluate all admitted sibling sources from their cursors so
-            // an incomplete tail can still keep the session Streaming.
-            let unfinished = queries::unfinished_runtime_sessions(store.conn(), &self.runtime.id)?;
-            if !unfinished.is_empty() {
-                changed.extend(
-                    self.files
-                        .iter()
-                        .filter(|file| unfinished.contains(&file.session_id))
-                        .map(|file| file.relative_path.clone()),
-                );
-                for (session, path) in
-                    queries::unfinished_session_sources(store.conn(), &self.runtime.id)?
-                {
-                    self.opts.check_cancelled()?;
-                    if changed.contains(&path) {
-                        continue;
-                    }
-                    // A complete archived source can stay offline. A partial
-                    // or unbound cursor still owns a share of readiness until
-                    // that source returns and an ordinary pass completes it.
-                    let Some(cursor) =
-                        queries::cursor_state(store.conn(), &self.runtime.id, &path)?
-                    else {
-                        continue;
-                    };
-                    let complete =
-                        PipeCheckpoint::decode(&cursor.checkpoint).is_some_and(|checkpoint| {
-                            cursor.active_generation > 0
-                                && cursor.active_generation == cursor.highest_generation
-                                && checkpoint.source_generation == cursor.active_generation
-                                && checkpoint.generation_clean
-                                && (checkpoint.snapshot_revision.is_some()
-                                    || checkpoint
-                                        .tail_checkpoint()
-                                        .is_some_and(|tail| tail.unread_len == 0))
-                        });
-                    if !complete {
-                        self.unfinished_sources
-                            .entry(session)
-                            .or_default()
-                            .insert(path);
-                    }
-                }
-            }
+            self.nominate_unfinished(store, &mut changed)?;
         }
         // Older callers can hand over only the admitted roster. Bootstrap
         // its withheld dependencies once before any policy-protected capture.
@@ -485,8 +456,14 @@ impl<'a> LiveRunner<'a> {
                         self.report.hints_ignored += ignored;
                         continue;
                     }
+                    if self.unreadable.still_shut(self.adapter, &path) {
+                        continue;
+                    }
+                    // A file that could not be read and opens moves nothing,
+                    // and what continues it is owed a pass all the same.
+                    let held = self.unreadable.holds(self.adapter, &path);
                     let mut mapping = instrument.time(Metric::LiveHintNanos, || {
-                        if plain {
+                        if plain || held {
                             map_hint(self.adapter, &self.files, &path)
                         } else {
                             map_changed_hint(self.adapter, &self.files, &self.root, &path)
@@ -494,14 +471,18 @@ impl<'a> LiveRunner<'a> {
                     });
                     let sources = mapping.nominated.len() as u64;
                     instrument.add(Metric::LiveHintSources, sources);
+                    // What waited for this file has no roster entry left, or
+                    // no entry of the roster reads it.
+                    mapping.needs_admission |= held && self.needs_inventory(&path);
                     // A path no roster entry covers asks for an admission
                     // only where the runner's names admit it: under a
                     // selection that opens only chosen sessions, anything
-                    // else opens nothing. What a hint nominates is the
+                    // else opens nothing. Nor does one of a session that
+                    // waits for a file. What a hint nominates is the
                     // roster's, which was picked already.
                     if mapping.nominated.is_empty()
                         && mapping.needs_admission
-                        && !self.names_admit(&path)
+                        && (!self.names_admit(&path) || self.waits_for_a_file(&path))
                     {
                         mapping.needs_admission = false;
                     }
@@ -582,6 +563,8 @@ impl<'a> LiveRunner<'a> {
                             needs_admission = true;
                             break;
                         }
+                        // The pass below meets it too, and counts it there.
+                        Err(error) if error.unreadable_source() => {}
                         Err(error) => return Err(error.into()),
                     }
                 }
@@ -620,6 +603,7 @@ impl<'a> LiveRunner<'a> {
                 .files
                 .iter()
                 .filter(|file| file.driver == rosetta_adapter_support::StreamDriver::JsonLines)
+                .filter(|file| self.unreadable.audits(self.adapter, &file.relative_path))
                 .collect();
             let picks = crate::stream::rotating_audit_paths(
                 store,
@@ -662,6 +646,7 @@ impl<'a> LiveRunner<'a> {
             &self.opts,
             instrument,
         )?;
+        self.unreadable.met(check.unreadable, false);
         if !check.excluded_sessions.is_empty() {
             self.files.retain(|file| {
                 if !check.excluded_sessions.contains(&file.session_id) {
@@ -706,7 +691,7 @@ impl<'a> LiveRunner<'a> {
         for file in files {
             self.evidence.remove(&file.relative_path);
         }
-        let outcome = instrument.time(Metric::LiveStreamNanos, || {
+        let mut outcome = instrument.time(Metric::LiveStreamNanos, || {
             stream_backfill_inner(
                 self.adapter,
                 &self.runtime,
@@ -719,32 +704,20 @@ impl<'a> LiveRunner<'a> {
                 Readiness::Live(&mut self.unfinished_sources),
             )
         })?;
+        // The report keeps their number: one failing file would otherwise add
+        // its name to it at every pass, for as long as the daemon runs.
+        let failed = std::mem::take(&mut outcome.unreadable);
+        self.unreadable.streamed(
+            self.adapter,
+            &self.root,
+            &self.admission_sources,
+            &self.files,
+            files,
+            failed,
+            opts.audit_files_per_run > 0,
+        );
         self.report.stream.merge_from(&outcome);
         Ok(())
-    }
-
-    /// One roster source's committed evidence: from RAM when this runner
-    /// holds it, otherwise read from its cursor row once and kept.
-    fn committed_evidence(
-        &mut self,
-        store: &Store,
-        path: &str,
-        instrument: &Instrument,
-    ) -> Result<PollEvidence, PipelineError> {
-        if let Some(evidence) = self.evidence.get(path).copied() {
-            // Debug builds (every test) re-derive each entry from its cursor
-            // row: the RAM copy is exact only while no one else writes it.
-            debug_assert_eq!(
-                PollEvidence::read(store, &self.runtime.id, path).ok(),
-                Some(evidence),
-                "poll evidence for {path} diverged from its committed cursor"
-            );
-            return Ok(evidence);
-        }
-        instrument.add(Metric::LivePollCursorReads, 1);
-        let evidence = PollEvidence::read(store, &self.runtime.id, path)?;
-        self.evidence.insert(path.to_owned(), evidence);
-        Ok(evidence)
     }
 
     /// Whether this runner may open a path no roster entry covers, as it did
@@ -760,14 +733,18 @@ impl<'a> LiveRunner<'a> {
     /// Under a selection that opens only chosen sessions, or under none, only
     /// when the names the last inventory picked by admit the path: before an
     /// inventory has picked there are no names, and nothing is kept, so the
-    /// selection fails closed here as it does at the metadata phase.
+    /// selection fails closed here as it does at the metadata phase. A file
+    /// held as unreadable was one a pass wanted, by whatever name.
     fn names_admit(&self, relative_path: &str) -> bool {
         match self.opts.selection(&self.runtime.id) {
             SelectionFor::Plain | SelectionFor::Whole(_) => true,
-            SelectionFor::Selected(_) | SelectionFor::Nothing => self
-                .admission_sources
-                .pick_names()
-                .is_some_and(|names| names.admits(self.adapter, relative_path)),
+            SelectionFor::Selected(_) | SelectionFor::Nothing => {
+                self.unreadable.holds(self.adapter, relative_path)
+                    || self
+                        .admission_sources
+                        .pick_names()
+                        .is_some_and(|names| names.admits(self.adapter, relative_path))
+            }
         }
     }
 
@@ -825,9 +802,19 @@ impl<'a> LiveRunner<'a> {
                 && seen.insert(file.relative_path.clone())
         });
         instrument.add(Metric::LivePollFiles, walk.files.len() as u64);
+        self.nominate_due(&seen, changed, needs_admission);
         let normalizer_version = self.adapter.normalizer_version();
         for walked in &walk.files {
             self.opts.check_cancelled()?;
+            let stats = (walked.size, walked.modified_ms);
+            let sighted = self
+                .unreadable
+                .sighted(self.adapter, &walked.relative_path, stats);
+            let owed = match sighted {
+                Some(false) => continue,
+                sighted => sighted.is_some(),
+            };
+            *needs_admission |= owed && self.needs_inventory(&walked.relative_path);
             match by_path.get(&walked.relative_path).copied() {
                 Some(index) => {
                     let evidence = instrument.time(Metric::LivePollCheckpointNanos, || {
@@ -840,13 +827,16 @@ impl<'a> LiveRunner<'a> {
                             if input.segments.is_empty() && (touched || known.size != walked.size) {
                                 *needs_admission = true;
                             }
+                            let stamp = match input.stamp(&self.root) {
+                                Err(error) if error.unreadable_source() => None,
+                                stamp => stamp?,
+                            };
                             evidence.normalizer_version != Some(normalizer_version)
-                                || evidence.input_stamp
-                                    != PollEvidence::stamp(input.stamp(&self.root)?.as_deref())
+                                || evidence.input_stamp != PollEvidence::stamp(stamp.as_deref())
                         } else {
                             evidence.behind(normalizer_version, walked.size) || touched
                         };
-                    if behind {
+                    if behind || owed {
                         known.size = walked.size;
                         known.modified_ms = walked.modified_ms;
                         changed.insert(known.relative_path.clone());
@@ -863,9 +853,9 @@ impl<'a> LiveRunner<'a> {
                     // missed-creation recovery lane — once) or MOVEMENT
                     // since the last poll (content changed: re-check
                     // membership, retry identification).
-                    let stats = (walked.size, walked.modified_ms);
+                    // A file no pass could read is owed its try the same way.
                     let seen = self.physical_seen.get(&walked.relative_path);
-                    let moved = seen.is_some_and(|seen| *seen != stats);
+                    let moved = owed || seen.is_some_and(|seen| *seen != stats);
                     let first = seen.is_none();
                     self.physical_seen
                         .insert(walked.relative_path.clone(), stats);
@@ -873,6 +863,12 @@ impl<'a> LiveRunner<'a> {
                         continue;
                     }
                     let mapping = map_hint(self.adapter, &self.files, &walked.relative_path);
+                    if mapping.nominated.is_empty()
+                        && !owed
+                        && self.waits_for_a_file(&walked.relative_path)
+                    {
+                        continue;
+                    }
                     if moved {
                         changed.extend(mapping.nominated);
                         *needs_admission |= mapping.needs_admission;
@@ -920,6 +916,13 @@ impl<'a> LiveRunner<'a> {
             instrument,
             self.ledger.as_mut(),
         )?;
+        self.unreadable.inventoried(
+            self.adapter,
+            &self.root,
+            &meta.admission_sources,
+            &fresh,
+            false,
+        );
         self.admission_sources = meta.admission_sources;
         // An admission is a whole inventory: the roster is no longer only
         // what the projection held.
@@ -943,7 +946,7 @@ impl<'a> LiveRunner<'a> {
             }
         }
         self.files = fresh;
-        Ok(())
+        self.forget_settled(store, changed)
     }
 
     /// Refresh the stats of hinted files so cursor timestamps and queue order

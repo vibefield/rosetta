@@ -7,18 +7,22 @@ use std::path::Path;
 
 use rosetta_adapter_support::{AgentAdapter, StreamDriver};
 use rosetta_capture::ScannedFile;
+use rosetta_core::ids;
 use rosetta_core::rows::RuntimeRow;
 use rosetta_store::{Store, queries};
 
 use super::pick::{self, PickNames};
 use super::{
-    CwdAdmission, MetaOutput, MetaReport, Pass, SessionFile, exclusions, inventory, verify,
+    CwdAdmission, MetaOutput, MetaReport, Pass, SessionFile, exclusions, inventory, unread, verify,
 };
-use crate::{IngestOptions, Instrument, PipelineError};
+use crate::{IngestOptions, Instrument, PipelineError, UnreadableFile};
 
 #[derive(Debug, Default)]
 pub struct AdmissionSources {
     complete: bool,
+    /// The inventory's walk stopped at its file cap: a path it did not see
+    /// may be there all the same.
+    truncated: bool,
     sources: BTreeMap<String, BTreeMap<String, ScannedFile>>,
     parents: BTreeMap<String, BTreeSet<String>>,
     /// The names the inventory picked by, when it opened only chosen
@@ -33,6 +37,27 @@ pub struct AdmissionSources {
     /// that holds it, and a file whose members have no identity of their own
     /// by its own path. Only [`AdmissionSources::considered`] reads them.
     refused: BTreeSet<String>,
+    /// The files the inventory could not read, and any the caller's own
+    /// passes met since ([`AdmissionSources::observe_unreadable`]), by the
+    /// path each is known by: what the live runner tries again without
+    /// waiting for a file to move.
+    unreadable: BTreeMap<String, UnreadableFile>,
+    waiting: Waiting,
+}
+
+/// What passes withheld because of a file they could not read, and no
+/// inventory has judged since.
+#[derive(Debug, Default)]
+struct Waiting {
+    /// The files the sessions wait for.
+    on: BTreeSet<String>,
+    /// Their transcripts that a pass read, by the path each is known by.
+    read: BTreeSet<String>,
+}
+
+fn is_transcript(adapter: &dyn AgentAdapter, path: &str) -> bool {
+    let stream = adapter.layout().matching_stream(path);
+    stream.and_then(|stream| adapter.stream_driver(&stream.id)) == Some(StreamDriver::JsonLines)
 }
 
 pub struct AdmissionCheck {
@@ -43,15 +68,101 @@ pub struct AdmissionCheck {
     /// A source changed identity; full admission must settle its new rows
     /// before it can be captured. Ordinary appends never take this path.
     pub requires_admission: bool,
+    /// The sources the check could not read. A transcript among them stays in
+    /// `files` under a plan that captures nothing: the pass that meets it
+    /// holds its session `Streaming`. Of any other the store keeps what it
+    /// holds.
+    pub unreadable: Vec<UnreadableFile>,
 }
 
 impl AdmissionSources {
-    pub(super) fn finish_inventory(&mut self) {
+    pub(super) fn finish_inventory(&mut self, truncated: bool) {
         self.complete = true;
+        self.truncated = truncated;
     }
 
     pub(crate) fn is_complete(&self) -> bool {
         self.complete
+    }
+
+    /// Hand on files a pass could not read, already named to whoever reads
+    /// the daemon's lines, to the live runner that takes this index.
+    pub fn observe_unreadable(&mut self, files: &[UnreadableFile]) {
+        for file in files {
+            self.unreadable
+                .insert(file.relative_path.clone(), file.clone());
+        }
+    }
+
+    pub(crate) fn unreadable(&self) -> impl Iterator<Item = &UnreadableFile> {
+        self.unreadable.values()
+    }
+
+    /// A pass over `files`, whose sources were observed, withheld `doubt`.
+    ///
+    /// A transcript is of the session it was read as, whatever its name says:
+    /// a fork's own part of a subagent has the name of that subagent. One
+    /// that is no session's source was read beside another of the session its
+    /// name gives, as each branch of a thread but one is. A sidecar and a
+    /// database are left aside: what is written there may say whose a session
+    /// is, or be about another one.
+    pub(super) fn leave_waiting(
+        &mut self,
+        adapter: &dyn AgentAdapter,
+        runtime: &RuntimeRow,
+        files: &[ScannedFile],
+        doubt: &unread::InDoubt,
+    ) {
+        self.waiting.on.extend(doubt.files.iter().cloned());
+        if doubt.sessions.is_empty() {
+            return;
+        }
+        let mut read_as: BTreeMap<&str, bool> = BTreeMap::new();
+        for (session, paths) in &self.sources {
+            for path in paths.keys() {
+                *read_as.entry(path).or_insert(true) &= doubt.sessions.contains(session);
+            }
+        }
+        let beside = files.iter().filter_map(|file| {
+            let name = adapter.named_path(&file.relative_path)?;
+            let path = pick::name_key(adapter, &file.relative_path);
+            let waits = name.session.as_ref() == Some(&name.owner)
+                && !read_as.contains_key(path.as_str())
+                && doubt
+                    .sessions
+                    .contains(&ids::session_id(&runtime.id, &name.owner));
+            waits.then_some(path)
+        });
+        let of_waiting = read_as.iter().filter(|(_, waits)| **waits);
+        self.waiting.read.extend(
+            of_waiting
+                .map(|(path, _)| (*path).to_owned())
+                .chain(beside)
+                .filter(|path| is_transcript(adapter, path)),
+        );
+    }
+
+    /// Whether sessions wait for the file at `path`: once it can be read,
+    /// only an inventory brings them back.
+    pub(crate) fn is_waited_for(&self, path: &str) -> bool {
+        self.waiting.on.contains(path)
+    }
+
+    /// Whether `path` is a transcript that a pass read, and whose session it
+    /// withheld for want of another file.
+    pub(crate) fn is_of_waiting(&self, path: &str) -> bool {
+        self.waiting.read.contains(path)
+    }
+
+    /// Whether `path` is a transcript whose head the finished inventory read,
+    /// or would have, had it been there: the walk was whole, its names admit
+    /// the path, and the file is none it could not read. Of a database it
+    /// cannot be said: one that is locked counts as gone.
+    pub(crate) fn has_read_transcript(&self, adapter: &dyn AgentAdapter, path: &str) -> bool {
+        is_transcript(adapter, path)
+            && !self.truncated
+            && self.considered(adapter, path)
+            && !self.unreadable.contains_key(path)
     }
 
     pub(super) fn picked_by(&mut self, names: PickNames) {
@@ -146,6 +257,29 @@ impl AdmissionSources {
         }
     }
 
+    /// `sessions` and every session known to hang under one of them. Ordinary
+    /// allowed appends do not walk this graph.
+    fn with_dependents(&self, mut sessions: BTreeSet<String>) -> BTreeSet<String> {
+        if sessions.is_empty() {
+            return sessions;
+        }
+        let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (id, parents) in &self.parents {
+            for parent in parents {
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        let mut pending: Vec<_> = sessions.iter().cloned().collect();
+        while let Some(id) = pending.pop() {
+            for child in children.get(id.as_str()).into_iter().flatten() {
+                if sessions.insert((*child).to_owned()) {
+                    pending.push((*child).to_owned());
+                }
+            }
+        }
+        sessions
+    }
+
     /// Read each relevant physical source at most once, following both
     /// retained and newly skimmed ancestry until no dependency remains.
     /// Shared databases/documents are enumerated at their physical path.
@@ -173,6 +307,7 @@ impl AdmissionSources {
                 files: files.to_vec(),
                 excluded_sessions: BTreeSet::new(),
                 requires_admission: false,
+                unreadable: Vec::new(),
             });
         }
         let pass = Pass::of(opts, &runtime.id);
@@ -181,6 +316,7 @@ impl AdmissionSources {
                 files: Vec::new(),
                 excluded_sessions: BTreeSet::new(),
                 requires_admission: false,
+                unreadable: Vec::new(),
             });
         }
         if !self.complete {
@@ -188,6 +324,7 @@ impl AdmissionSources {
                 files: Vec::new(),
                 excluded_sessions: BTreeSet::new(),
                 requires_admission: true,
+                unreadable: Vec::new(),
             });
         }
         // The names the inventory picked by. An inventory that read its whole
@@ -250,12 +387,16 @@ impl AdmissionSources {
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
-                            return Err(rosetta_capture::CaptureError::Io {
+                            let error = rosetta_capture::CaptureError::Io {
                                 operation: "checking source admission",
                                 path: root.join(path).display().to_string(),
                                 source: error,
+                            };
+                            // The read below meets such a file too, and
+                            // counts it there.
+                            if !error.unreadable_source() {
+                                return Err(error.into());
                             }
-                            .into());
                         }
                     }
                     batch.insert(path.clone(), source);
@@ -343,24 +484,21 @@ impl AdmissionSources {
             .withheld;
         }
         excluded.extend(admission.filter(&mut output, store)?);
+        let doubt = unread::withhold(
+            adapter,
+            runtime,
+            &report.unreadable,
+            &admission,
+            &mut output,
+        );
+        self.leave_waiting(adapter, runtime, &reread, &doubt);
         self.observe_parents(&admission);
+        // Withheld by policy, and not only for want of a file.
+        let left_out = self.with_dependents(excluded.clone());
+        excluded.extend(doubt.sessions);
+        // Pending descendants too, without reading unrelated sources.
+        let excluded = self.with_dependents(excluded);
         if !excluded.is_empty() {
-            // Retire pending descendants too, without reading unrelated
-            // sources. Ordinary allowed appends do not walk this graph.
-            let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-            for (id, parents) in &self.parents {
-                for parent in parents {
-                    children.entry(parent).or_default().push(id);
-                }
-            }
-            let mut pending: Vec<_> = excluded.iter().cloned().collect();
-            while let Some(id) = pending.pop() {
-                for child in children.get(id.as_str()).into_iter().flatten() {
-                    if excluded.insert((*child).to_owned()) {
-                        pending.push((*child).to_owned());
-                    }
-                }
-            }
             exclusions::retire_interrupted_sources(
                 &runtime.id,
                 store,
@@ -373,18 +511,30 @@ impl AdmissionSources {
             .iter()
             .map(|file| (file.relative_path.as_str(), file.session_id.as_str()))
             .collect();
+        let unread: BTreeSet<_> = report
+            .unreadable
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect();
         let files = files
             .iter()
-            .filter(|file| {
-                !excluded.contains(&file.session_id)
-                    && admitted.get(file.relative_path.as_str()) == Some(&file.session_id.as_str())
+            .filter_map(|file| {
+                if file.driver == StreamDriver::JsonLines
+                    && unread.contains(file.relative_path.as_str())
+                    && !left_out.contains(&file.session_id)
+                {
+                    return Some(unread::unread(file));
+                }
+                (!excluded.contains(&file.session_id)
+                    && admitted.get(file.relative_path.as_str()) == Some(&file.session_id.as_str()))
+                .then(|| file.clone())
             })
-            .cloned()
             .collect();
         Ok(AdmissionCheck {
             files,
             excluded_sessions: excluded,
             requires_admission,
+            unreadable: report.unreadable,
         })
     }
 }

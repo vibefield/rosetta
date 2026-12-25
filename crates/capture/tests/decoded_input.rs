@@ -174,3 +174,19 @@ fn a_chain_less_legacy_checkpoint_cannot_adopt_a_new_representation() {
     );
     assert!(next.transition.starts_new_generation());
 }
+
+/// The plan of a file no inventory could read captures nothing of it, not even
+/// once it can be read: it asks for a new inventory instead.
+#[test]
+fn an_unread_plan_captures_nothing() {
+    let dir = TempDir::new().unwrap();
+    let plan = source().into_unread();
+    assert!(plan.is_unread() && !source().is_unread());
+    assert!(plan.open(dir.path(), || false).unwrap().is_none());
+
+    std::fs::write(dir.path().join("source.jsonl"), b"{\"a\":1}\n").unwrap();
+    assert!(!plan.headers_match(dir.path()).unwrap());
+    let refused = plan.open(dir.path(), || false).unwrap_err();
+    assert!(refused.incomplete_input(), "{refused}");
+    assert!(!refused.unreadable_source(), "{refused}");
+}

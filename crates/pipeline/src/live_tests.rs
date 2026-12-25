@@ -15,7 +15,8 @@ use rosetta_store::queries;
 use tempfile::TempDir;
 
 use super::*;
-use crate::{discover, expand_data_root, meta_ingest, stream_backfill};
+use crate::checkpoint::PipeCheckpoint;
+use crate::{UnreadableFile, discover, expand_data_root, meta_ingest, stream_backfill};
 
 struct Harness {
     _home: TempDir,
@@ -319,6 +320,84 @@ fn admission_compares_every_previous_plan_at_the_same_path() {
     live.admit(&mut h.store, &mut changed, &h.instrument)
         .unwrap();
     assert_eq!(changed, paths(&[&h.files[1]]));
+}
+
+/// Sessions wait for one file, and the audit alone failed on another. That
+/// one is written all the while: what it is written is read, and it costs no
+/// inventory, because nobody waits for it.
+#[cfg(unix)]
+#[test]
+fn a_file_nobody_waits_for_asks_for_no_inventory() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = backfilled();
+    let shut = h.root.join(&h.files[0].relative_path);
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&shut).is_ok() {
+        eprintln!("skipped: this process reads a file of mode 000 (it runs as root)");
+        return;
+    }
+    h.opts.exclude_cwds = crate::CwdExclusions::new(["/w/elsewhere".to_owned()]).unwrap();
+    let audited = h.files[1].clone();
+    let path = h.root.join(&audited.relative_path);
+    let mut events = ScriptedEvents::default();
+    events.push_changed(&audited.relative_path);
+    let options = LiveOptions {
+        tick: Duration::ZERO,
+        poll_interval: Duration::from_secs(3600),
+        max_coalesced: 16,
+    };
+    let mut live = LiveRunner::start_with_ledger(
+        &ClaudeCodeAdapter,
+        h.runtime.clone(),
+        h.root.clone(),
+        Box::new(events),
+        &mut h.store,
+        h.opts.clone(),
+        options,
+        None,
+        &h.instrument,
+    )
+    .unwrap();
+    assert!(live.needs_inventory(&h.files[0].relative_path));
+    let failed = UnreadableFile {
+        relative_path: audited.relative_path.clone(),
+        file: path.display().to_string(),
+        reason: "verifying: a bad sector".into(),
+    };
+    live.unreadable.streamed(
+        &ClaudeCodeAdapter,
+        &h.root,
+        &live.admission_sources,
+        &live.files,
+        std::slice::from_ref(&audited),
+        vec![failed],
+        true,
+    );
+    let before = (
+        live.report().admissions,
+        live.report().stream.stats.messages_inserted,
+    );
+
+    append_user_line(&path, &audited.native_session_id, "hinted");
+    live.tick_ready(&mut h.store, &h.instrument).unwrap();
+    append_user_line(&path, &audited.native_session_id, "found by a poll");
+    let mut changed = BTreeSet::new();
+    let mut needs_admission = false;
+    live.poll(
+        &mut h.store,
+        &mut changed,
+        &mut needs_admission,
+        &h.instrument,
+    )
+    .unwrap();
+    assert!(changed.contains(&audited.relative_path) && !needs_admission);
+    live.settle(&mut h.store, changed, needs_admission, false, &h.instrument)
+        .unwrap();
+    let after = live.report();
+    assert_eq!(
+        (after.admissions, after.stream.stats.messages_inserted),
+        (before.0, before.1 + 2)
+    );
 }
 
 #[test]

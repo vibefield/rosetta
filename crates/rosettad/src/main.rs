@@ -48,8 +48,8 @@ use rosetta_capture::{Ledger, NotifyEvents, SourceWake};
 use rosetta_pipeline::{
     IngestOptions, Instrument, InstrumentSnapshot, LiveOptions, LiveRunner, MetaReport, Metric,
     PollEvidence, PreparedRuntime, RebuildOptions, StreamReport, apply_prepared_runtime,
-    meta_ingest_into, meta_ingest_inventory_into, prepare_captured_runtime, prepare_runtime,
-    rebuild_runtime_with_options, stream_backfill_into,
+    distinct_unreadable, meta_ingest_into, meta_ingest_inventory_into, prepare_captured_runtime,
+    prepare_runtime, rebuild_runtime_with_options, stream_backfill_into,
 };
 use rosetta_search::{
     Fts5SearchWorker, Fts5SidecarSearch, SearchBackend, SearchReadiness, synchronize_fts5_once,
@@ -122,6 +122,7 @@ mod split_reload;
 mod stores;
 #[cfg(test)]
 mod test_support;
+mod unreadable;
 
 /// Freed large blocks leave the footprint at once (`large_alloc`).
 #[cfg(target_os = "macos")]
@@ -1087,6 +1088,7 @@ pub(crate) fn record_backfill_failures(
             meta.files_vanished
         ));
     }
+    failures.extend(unreadable::failure(kind, meta, stream));
     if stream.hard_errors > 0
         || stream.oversized > 0
         || stream.files_missing > 0
@@ -1111,9 +1113,10 @@ pub(crate) fn record_backfill_failures(
 /// walk hides sources, a checkpoint conflict means a second writer, and a
 /// record past the raw frame limit was never captured. Every other shortfall
 /// is a per-file imperfection the live path already absorbs — a file that
-/// vanished, is not yet a session, or kept changing, and malformed records,
-/// whose parseable rows publish with their session held Streaming — so the
-/// build publishes past it; the returned line says what it tolerated.
+/// vanished, cannot be read, is not yet a session, or kept changing, and
+/// malformed records, whose parseable rows publish with their session held
+/// Streaming — so the build publishes past it; the returned line says what it
+/// tolerated.
 pub(crate) fn record_fresh_failures(
     kind: &str,
     discovery_truncated: bool,
@@ -1133,8 +1136,10 @@ pub(crate) fn record_fresh_failures(
             stream.oversized, stream.conflicts,
         ));
     }
+    let unreadable = distinct_unreadable(unreadable::of(meta, stream));
     let tolerated = [
         meta.files_vanished as u64,
+        unreadable as u64,
         meta.files_unfinished as u64,
         meta.files_unidentified as u64,
         stream.files_missing as u64,
@@ -1144,7 +1149,7 @@ pub(crate) fn record_fresh_failures(
     ];
     tolerated.iter().any(|count| *count > 0).then(|| {
         format!(
-            "{kind}: tolerated per-file imperfections (vanished={}, unfinished={}, unidentified={}, missing={}, unstable={}, hard_errors={}, incomplete={}); withheld files wait for live admission and affected sessions stay Streaming",
+            "{kind}: tolerated per-file imperfections (vanished={}, unreadable={unreadable}, unfinished={}, unidentified={}, missing={}, unstable={}, hard_errors={}, incomplete={}); withheld files wait for live admission and affected sessions stay Streaming",
             meta.files_vanished,
             meta.files_unfinished,
             meta.files_unidentified,
@@ -1425,6 +1430,7 @@ pub(crate) fn apply_captured_cold_runtime(
             "oversized": captured.stream.oversized,
             "quarantined": captured.stream.quarantined,
             "filesMissing": captured.stream.files_missing,
+            "filesUnreadable": captured.stream.files_unreadable,
             "retriesExhausted": captured.stream.retries_exhausted,
             "conflicts": captured.stream.conflicts,
             "filesIncomplete": captured.stream.files_incomplete,
@@ -1438,6 +1444,7 @@ pub(crate) fn apply_captured_cold_runtime(
             captured.wall_ms / 1_000.0,
         );
     }
+    unreadable::say(&name, unreadable::of(&captured.meta, &captured.stream));
     record_backfill_failures(
         &name,
         captured.discovery_truncated,
@@ -1934,6 +1941,7 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
                 "oversized": stream.oversized,
                 "quarantined": stream.quarantined,
                 "filesMissing": stream.files_missing,
+                "filesUnreadable": stream.files_unreadable,
                 "retriesExhausted": stream.retries_exhausted,
                 "conflicts": stream.conflicts,
                 "filesIncomplete": stream.files_incomplete,
@@ -1955,6 +1963,8 @@ fn cmd_ingest(args: &[String]) -> Result<(), String> {
                 stream.sessions_indexed,
             );
         }
+        unreadable::say(&name, unreadable::of(&meta, &stream));
+        failures.extend(unreadable::failure(&name, &meta, &stream));
         if stream.hard_errors > 0
             || stream.oversized > 0
             || stream.files_missing > 0
@@ -2183,6 +2193,7 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
             stream.stats.messages_inserted,
             target.root.display(),
         );
+        unreadable::say(&name, unreadable::of(&meta, &stream));
         record_backfill_failures(
             &name,
             target.census.walk_truncated,
@@ -2256,6 +2267,7 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
             more_hints |= runner
                 .tick_ready(&mut store, &instrument)
                 .map_err(|error| error.to_string())?;
+            unreadable::say(kind, &runner.take_unreadable());
             let report = runner.report();
             if report.stream.batches > *seen_batches {
                 *seen_batches = report.stream.batches;
@@ -2963,10 +2975,16 @@ mod tests {
     /// later read can repair.
     #[test]
     fn a_fresh_start_refuses_only_what_no_later_read_repairs() {
+        let unreadable = |file: &str| rosetta_pipeline::UnreadableFile {
+            relative_path: file.to_string(),
+            file: file.to_string(),
+            reason: "opening: Permission denied (os error 13)".to_string(),
+        };
         let meta = MetaReport {
             files_vanished: 1,
             files_unfinished: 2,
             files_unidentified: 3,
+            unreadable: vec![unreadable("a"), unreadable("b")],
             ..MetaReport::default()
         };
         let stream = StreamReport {
@@ -2974,6 +2992,8 @@ mod tests {
             retries_exhausted: 5,
             hard_errors: 6,
             files_incomplete: 7,
+            // The one the metadata phase met, and one it did not.
+            unreadable: vec![unreadable("b"), unreadable("c")],
             ..StreamReport::default()
         };
         let mut failures = Vec::new();
@@ -2982,14 +3002,19 @@ mod tests {
         assert_eq!(
             line.as_deref(),
             Some(
-                "codex: tolerated per-file imperfections (vanished=1, unfinished=2, \
-                 unidentified=3, missing=4, unstable=5, hard_errors=6, incomplete=7); \
+                "codex: tolerated per-file imperfections (vanished=1, unreadable=3, \
+                 unfinished=2, unidentified=3, missing=4, unstable=5, hard_errors=6, \
+                 incomplete=7); \
                  withheld files wait for live admission and affected sessions stay Streaming"
             )
         );
         let mut strict = Vec::new();
         record_backfill_failures("codex", false, &meta, &stream, &mut strict);
-        assert_eq!(strict.len(), 4, "{strict:?}");
+        assert_eq!(strict.len(), 5, "{strict:?}");
+        assert!(
+            strict.contains(&"codex could not read 3 files".to_string()),
+            "{strict:?}"
+        );
 
         let mut failures = Vec::new();
         let clean = record_fresh_failures(

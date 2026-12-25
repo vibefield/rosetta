@@ -19,17 +19,17 @@ use rosetta_capture::{
 use rosetta_core::IngestOp;
 use rosetta_core::fold::CumulativeUsage;
 use rosetta_core::rows::{DriftFact, RuntimeRow};
-use rosetta_store::{Batch, CheckpointUpdate, SourceMode, SourceWrite, Store, StoreError, queries};
+use rosetta_store::{Batch, CheckpointUpdate, SourceMode, SourceWrite, queries};
 
-use super::{
-    FilePass, PassMode, StreamReport, merge_stats, over_projection_limit, quarantined_record,
-};
+use super::{FilePass, PassMode, StreamReport, over_projection_limit, quarantined_record};
 use crate::checkpoint::PipeCheckpoint;
 use crate::instrument::{Instrument, Metric};
 use crate::meta::SessionFile;
 use crate::presented_media::Fallback;
 use crate::presented_media::prior::{Loaded, PriorCaptures};
-use crate::{IngestOptions, PipelineError, SliceBudget};
+use crate::{IngestOptions, PipelineError, SliceBudget, UnreadableFile};
+
+mod audit;
 
 /// What one [`IngestPass::step`] produced.
 pub(crate) enum PassStep {
@@ -59,9 +59,11 @@ pub(crate) struct RawOut {
 }
 
 /// The [`StreamReport`] counters one step moves, merged by the driver.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ReportDelta {
     pub(crate) files_missing: usize,
+    /// The step ended the pass because the source could not be read.
+    pub(crate) unreadable: Option<UnreadableFile>,
     pub(crate) retries_exhausted: u64,
     pub(crate) generations_restarted: u64,
     pub(crate) records: u64,
@@ -77,8 +79,17 @@ pub(crate) struct ReportDelta {
 }
 
 impl ReportDelta {
+    /// The source could not be read to its end: gone, changing under every
+    /// retry, or failing the read.
+    pub(crate) fn lost(&self) -> bool {
+        self.files_missing > 0 || self.retries_exhausted > 0 || self.unreadable.is_some()
+    }
+
     pub(crate) fn merge_into(&self, report: &mut StreamReport) {
         report.files_missing += self.files_missing;
+        if let Some(file) = &self.unreadable {
+            report.note_unreadable(1, file.clone());
+        }
         report.retries_exhausted += self.retries_exhausted;
         report.generations_restarted += self.generations_restarted;
         report.records += self.records;
@@ -143,6 +154,15 @@ pub(crate) struct IngestPass {
     cut_before_first_record: bool,
     retries: u32,
     force_replay: bool,
+    /// This pass begins to replace what is shown where an earlier try never
+    /// activated. A replacement activates at the end of the file alone, so
+    /// one a failed read stops stays staged, and the next pass begins again
+    /// at byte zero, into the append-only ledger too. The file is therefore
+    /// read to its end once before any record of it is: a bad sector stops
+    /// the pass there, and the ledger grows by such a file once and not at
+    /// every try. A first generation is not held to that: what can be read of
+    /// it is to be shown ([`IngestPass::stop_short`]).
+    unproven: bool,
     staged: Option<Staged>,
     /// The pass resumed a generation whose checkpoint has no tail (a rebuild
     /// or a stopped-source activation wrote it), or one such a pass committed
@@ -316,6 +336,10 @@ impl IngestPass {
             cut_before_first_record: false,
             retries: 0,
             force_replay,
+            unproven: !opts.private_build
+                && active_generation > 0
+                && highest_generation > active_generation
+                && source_generation > highest_generation,
             staged: None,
             reframes,
             prior: None,
@@ -327,100 +351,6 @@ impl IngestPass {
     /// before it reads the filesystem.
     pub(crate) fn set_prior_captures(&mut self, prior: PriorCaptures) {
         self.prior = Some(prior);
-    }
-
-    /// The rotating audit: one sequential read of the committed range against
-    /// the checkpoint's content chain. Verified — the common case, a quiet
-    /// file — costs no generation, no ledger append, and no projection write;
-    /// a mismatch is real content change hiding under a quiet stat, and THAT
-    /// escalates to the full replacement replay. A pre-chain checkpoint has
-    /// its chain computed once and persisted, so the next audit verifies.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn audit(
-        &mut self,
-        runtime: &RuntimeRow,
-        file: &SessionFile,
-        tailer: &Tailer,
-        opts: &IngestOptions,
-        store: &mut Store,
-        instrument: &Instrument,
-        report: &mut StreamReport,
-    ) -> Result<(), PipelineError> {
-        if self.source_generation != self.active_generation {
-            return Ok(());
-        }
-        let Some(tail_checkpoint) = self.tail.as_mut() else {
-            return Ok(());
-        };
-        let verification = if let Some(source) = &file.input {
-            if self.input.is_none() {
-                self.input = match source.open(&self.input_root, || opts.check_cancelled().is_err())
-                {
-                    Ok(input) => input,
-                    Err(error) if error.incomplete_input() => return Ok(()),
-                    Err(_) if opts.check_cancelled().is_err() => {
-                        return Err(PipelineError::Cancelled);
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-            }
-            if let Some(input) = &mut self.input {
-                input.cancel = opts.cancel.clone();
-            }
-            match &mut self.input {
-                Some(input) => tailer.verify_input(input, tail_checkpoint)?,
-                None => CommittedVerification::Missing,
-            }
-        } else {
-            tailer.verify_committed(&self.path, tail_checkpoint)?
-        };
-        match verification {
-            CommittedVerification::Verified => {
-                instrument.add(Metric::BytesRead, tail_checkpoint.committed_offset);
-            }
-            CommittedVerification::Mismatch => {
-                instrument.add(Metric::BytesRead, tail_checkpoint.committed_offset);
-                self.force_replay = true;
-            }
-            CommittedVerification::Established(chain) => {
-                instrument.add(Metric::BytesRead, tail_checkpoint.committed_offset);
-                tail_checkpoint.committed_chain = Some(chain);
-                if let Some(mut previous) = PipeCheckpoint::decode(&self.prev_blob) {
-                    previous.tail = Some(tail_checkpoint.encode_hex());
-                    let next_blob = previous.encode();
-                    let applied = instrument.apply(
-                        store,
-                        &Batch {
-                            ops: vec![],
-                            checkpoints: vec![CheckpointUpdate {
-                                runtime_id: runtime.id.clone(),
-                                stream: file.stream_id.clone(),
-                                path: file.relative_path.clone(),
-                                session_id: file.projected_session_id(),
-                                expected: Some(self.prev_blob.clone()),
-                                next: next_blob.clone(),
-                                updated_at: Some(file.modified_ms),
-                            }],
-                            source: None,
-                        },
-                    );
-                    match applied {
-                        Ok(stats) => {
-                            merge_stats(&mut report.stats, &stats);
-                            report.batches += 1;
-                            self.prev_blob = next_blob;
-                        }
-                        Err(StoreError::CheckpointConflict { .. }) => report.conflicts += 1,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
-            // The ordinary read below reclassifies these and recovers.
-            CommittedVerification::Missing
-            | CommittedVerification::IdentityChanged
-            | CommittedVerification::Truncated => {}
-        }
-        Ok(())
     }
 
     /// Read and normalize one tail batch. A retryable read is retried here,
@@ -447,6 +377,7 @@ impl IngestPass {
                 (Some(_), Some(budgeted)) => budgeted,
                 _ => tailer,
             };
+            let unproven = std::mem::take(&mut self.unproven);
             let read = instrument.time(Metric::ReadNanos, || {
                 if let Some(source) = &file.input {
                     if self.input.is_none() {
@@ -486,6 +417,10 @@ impl IngestPass {
                             ),
                         });
                     }
+                    if let Some(input) = self.input.as_ref().filter(|_| unproven) {
+                        let read = input.read_through(|| opts.check_cancelled().is_err())?;
+                        instrument.add(Metric::BytesRead, read);
+                    }
                     match &mut self.input {
                         Some(input) => read_tailer.read_input(
                             input,
@@ -496,6 +431,11 @@ impl IngestPass {
                         None => Ok(TailRead::Missing),
                     }
                 } else {
+                    if unproven {
+                        let cancelled = || opts.check_cancelled().is_err();
+                        let read = rosetta_capture::input::read_through(&self.path, cancelled)?;
+                        instrument.add(Metric::BytesRead, read);
+                    }
                     read_tailer.read_cut(
                         &self.path,
                         self.tail.as_ref(),
@@ -512,7 +452,13 @@ impl IngestPass {
                     instrument.add(Metric::RetriesExhausted, 1);
                     return Ok(self.stop_short(runtime, file, deltas));
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    let unreadable =
+                        UnreadableFile::of(&file.relative_path, &error).ok_or(error)?;
+                    deltas.unreadable = Some(unreadable);
+                    instrument.add(Metric::SourcesUnreadable, 1);
+                    return Ok(self.stop_short(runtime, file, deltas));
+                }
             };
             match read {
                 TailRead::Missing => {
@@ -933,19 +879,29 @@ impl IngestPass {
         }
     }
 
-    /// The file cannot be read any further: it vanished, or it kept changing
-    /// under every retry. A private build must still publish what it staged,
-    /// so the generation ends at the last record this pass committed, by the
-    /// rules of an end of file, and its checkpoint stays where that record
-    /// left it. A generation this pass never staged — and every live pass —
-    /// ends incomplete instead.
+    /// The file cannot be read any further: it vanished, it kept changing
+    /// under every retry, or a read of it failed. A private build must still
+    /// publish what it staged, so the generation ends at the last record this
+    /// pass committed, by the rules of an end of file, and its checkpoint
+    /// stays where that record left it. A generation this pass never staged —
+    /// and every live pass — ends incomplete instead.
+    ///
+    /// One live case ends as a private build does: a source's FIRST
+    /// generation stopped by a failed read. A vanished file does not come
+    /// back and a changing one settles, but a bad sector stays, and a staged
+    /// generation is read again from byte zero, into the ledger too, by every
+    /// later pass. Its clean prefix activates, as at a budget pause, so a
+    /// later pass meets the bad part where this one did and appends nothing.
     fn stop_short(
         &mut self,
         runtime: &RuntimeRow,
         file: &SessionFile,
         deltas: ReportDelta,
     ) -> PassStep {
-        let staged = self.private_build
+        let first_failed = deltas.unreadable.is_some() && self.active_generation == 0;
+        let ends = self.private_build
+            || (first_failed && self.ending_mode(true, false) == SourceMode::Activate);
+        let staged = ends
             && self.source_generation != self.active_generation
             && self.highest_generation == self.source_generation;
         let Some(tail) = self.tail.clone().filter(|_| staged) else {

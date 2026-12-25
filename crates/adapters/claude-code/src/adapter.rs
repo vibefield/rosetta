@@ -106,6 +106,12 @@ impl AgentAdapter for ClaudeCodeAdapter {
         crate::names::named_path(relative_path)
     }
 
+    /// A workflow run's journal and snapshot say only which session ran it,
+    /// and that by their path.
+    fn tells_ownership(&self, stream_id: &str) -> bool {
+        !matches!(stream_id, spec::WORKFLOW_JOURNAL | spec::WORKFLOW_RUN)
+    }
+
     /// A project folder's name is a slug of the working folder that cannot be
     /// read back, so a take-in by project applies only where the whole root
     /// is read, on the folder each session's transcript records.

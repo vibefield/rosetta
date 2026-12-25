@@ -106,6 +106,7 @@ use crate::runtime_ledger::{ledger_dir, note_unread, open_runtime_ledger};
 use crate::{
     AppliedColdRuntime, ColdCaptureRequest, Flags, identity_name, install_rebuilt_projection,
     ledger_root, make_single_file, parse_flags, record_fresh_failures, registry, selected,
+    unreadable,
 };
 
 const DEFAULT_ADDR: &str = "127.0.0.1:4640";
@@ -739,7 +740,7 @@ fn run_resumed_fresh_serve(
             &runtime.id,
             counter_source(instrument, instrument.snapshot()),
         );
-        let (meta, mut roster) = meta_ingest_inventory_into(
+        let (mut meta, mut roster) = meta_ingest_inventory_into(
             adapter,
             &runtime,
             &target.root,
@@ -751,6 +752,9 @@ fn run_resumed_fresh_serve(
             Some(&mut ledger),
         )
         .map_err(|error| format!("{name} resume metadata: {error}"))?;
+        for note in meta.selection_notes(&name) {
+            eprintln!("{note}");
+        }
         let missing = resume::settle_interrupted_sources(
             &name,
             adapter,
@@ -816,6 +820,9 @@ fn run_resumed_fresh_serve(
         if let Some(line) = tolerated.filter(|_| failures.len() == refused) {
             println!("{line}");
         }
+        unreadable::say(&name, unreadable::of(&meta, &stream));
+        meta.admission_sources
+            .observe_unreadable(&stream.unreadable);
         instrument
             .ledger_write(&mut ledger, |ledger| ledger.flush())
             .map_err(|error| error.to_string())?;
@@ -1293,13 +1300,15 @@ pub(crate) fn run_warm_live_serve(
             || meta.files_unidentified > 0
             || meta.files_unfinished > 0
             || meta.files_vanished > 0
+            || meta.files_unreadable > 0
         {
             eprintln!(
-                "{name}: warm inventory changed during scan (truncated={}, unidentified={}, unfinished={}, vanished={}); live admission will retry",
+                "{name}: warm inventory changed during scan (truncated={}, unidentified={}, unfinished={}, vanished={}, unreadable={}); live admission will retry",
                 meta.walk_truncated,
                 meta.files_unidentified,
                 meta.files_unfinished,
-                meta.files_vanished
+                meta.files_vanished,
+                meta.files_unreadable
             );
         }
         // The board says what this start found of the runtime. What stands
@@ -1314,6 +1323,7 @@ pub(crate) fn run_warm_live_serve(
             health.ingest_done(&runtime.id, 0, 0);
         }
         runner.take_inventory(roster, meta.admission_sources);
+        unreadable::say(&name, &runner.take_unreadable());
         if flags.json && flags.profile {
             crate::bench::emit_command_stage_profile(
                 "serve",
@@ -1680,11 +1690,14 @@ pub(crate) fn live_step<T: Default>(
     }
 }
 
+/// What one step of a runner leaves to say: its counters to the health
+/// surface, and on stderr the files it could not read, each once.
 pub(crate) fn update_live_health(
     health: &DaemonHealth,
     identity: &RuntimeIdentity,
-    runner: &LiveRunner<'_>,
+    runner: &mut LiveRunner<'_>,
 ) {
+    unreadable::say(&identity_name(identity), &runner.take_unreadable());
     let report = runner.report();
     health.update(
         identity,
