@@ -402,6 +402,26 @@ fn a_typed_prompts_answer_is_an_answer_while_a_call_stands() {
 }
 
 #[test]
+fn what_opened_a_turn_decides_while_nobody_types_into_it() {
+    for (trigger, reads) in [
+        (Some("realtime"), "thinking: All 12 tests pass."),
+        (Some("user"), "agent: All 12 tests pass."),
+        (None, "agent: All 12 tests pass."),
+    ] {
+        let ops = run(
+            &mut context(),
+            &[
+                header(),
+                call_starts(1, CALL),
+                turn_starts(2, TURN, trigger),
+                written(3, "final_answer", "All 12 tests pass."),
+            ],
+        );
+        assert_eq!(read(&ops), [reads], "{trigger:?}");
+    }
+}
+
+#[test]
 fn a_message_typed_into_a_hand_overs_turn_gets_its_answer() {
     let mut ctx = context();
     run(
