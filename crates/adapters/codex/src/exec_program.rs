@@ -495,8 +495,10 @@ fn binding_string(program: &str, before: usize, wanted: &str) -> Option<String> 
             }
             _ => {}
         }
+        // Compared as bytes: the cursor moves one byte at a time, so it can
+        // stand inside a multi-byte character, where the text cannot be cut.
         let declaration = ["const", "let", "var"].into_iter().find(|keyword| {
-            source[index..].starts_with(keyword)
+            bytes[index..].starts_with(keyword.as_bytes())
                 && (index == 0 || !is_identifier_byte(bytes[index - 1]))
                 && bytes
                     .get(index + keyword.len())
@@ -643,6 +645,61 @@ mod tests {
             argument_string(program, &calls[0]).as_deref(),
             Some("*** Begin Patch\n*** Update File: src/main.rs\n@@\n-old\n+new\n*** End Patch")
         );
+    }
+
+    #[test]
+    fn scans_past_text_no_quote_or_comment_covers_in_any_script() {
+        // Multi-byte characters outside a quote or a comment, ahead of a call
+        // whose argument is a binding: a regular expression, an identifier,
+        // and a nested template, whose inner backtick ends the outer quote.
+        for ahead in [
+            "const clean = raw.replace(/[“”]/g, '');",
+            "const größe = 1; const 名前 = größe;",
+            "const label = `${on ? `é` : `ü`}`; text(label);",
+            "text(raw.split(/→|…/)); // 完了",
+            "const clean = raw.replace(/[ab]/g, '');",
+        ] {
+            let program = format!(
+                "{ahead}\nconst cmd = \"npm test\";\nawait tools.exec_command({{cmd: cmd}});"
+            );
+            let calls = tool_calls(&program);
+            assert_eq!(calls.len(), 1, "{ahead}");
+            assert_eq!(
+                property_string(&program, &calls[0], &["cmd"]).as_deref(),
+                Some("npm test"),
+                "{ahead}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_nothing_binds_in_a_program_of_another_script_is_not_a_string() {
+        let program = "text(raw.match(/é+/)); await tools.apply_patch(patch);";
+        let calls = tool_calls(program);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(argument_string(program, &calls[0]), None);
+        assert_eq!(property_string(program, &calls[0], &["patch"]), None);
+    }
+
+    #[test]
+    fn no_cut_of_a_program_in_another_script_panics() {
+        // Every reader over every prefix, so that each slice of the scanner
+        // meets a character boundary, an open quote and a missing bracket.
+        let program = "const é = /ü/; const p = `*** ${`→`} \\é`; let q = 'ß\\é';\n\
+            await Promise.all([tools.exec_command({cmd: q, 'ключ': p}), /*…*/ tools.apply_patch(é)]);";
+        for end in (0..=program.len()).filter(|end| program.is_char_boundary(*end)) {
+            let cut = &program[..end];
+            let mut calls = tool_calls(cut);
+            calls.extend(literal_parallel_calls(cut).unwrap_or_default());
+            for call in &calls {
+                argument_string(cut, call);
+                property_string(cut, call, &["cmd", "ключ", "missing"]);
+                nested_property_string(cut, call, &["cmd", "ключ", "missing"]);
+                nested_property_count(call, "cmd");
+                property_u64(call, &["cmd"]);
+                property_bool(call, &["cmd"]);
+            }
+        }
     }
 
     #[test]
