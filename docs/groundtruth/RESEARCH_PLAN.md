@@ -572,6 +572,33 @@ ordinary review/delegated work. Hermetic pipeline tests prove source bytes remai
 the ledger while metadata, timeline rows, text assets, usage and search stay absent,
 including fresh parallel preparation and replay of the newly captured ledger.
 
+**Voice calls (2026-12-24).** A person can talk to a thread, and a realtime voice answers.
+The call stands in the thread's rollout: `realtime_item` records bound it and hold each
+spoken line, and what the voice hands to the thread is an ordinary turn. The shapes and
+their order are in `sources/observed-realtime-calls-2026-12-24.json`, a structure-only
+census of 93 rollouts with calls, written by Codex 0.179.0 and 0.180.0. The writer's
+source at those releases has not been read for it; a writer document that names these
+records would be the stronger evidence. What the reading rests on:
+
+- **A hand-over and a call's last words are user-role messages** with a typed message's
+  own label (`user.text`). Only their text tells them apart: all of it is one
+  `<realtime_delegation>` element. They repeat the spoken lines for the model. Every line
+  in the 56 hand-overs also stands as a `transcript_segment`, and so does every line but
+  two in the 132 last words; those two are in rollouts that stop two records later, with
+  no close.
+- **`task_started.turn_attribution.turn_trigger` tells what opened a turn.** No field of
+  an assistant message tells whether the voice spoke it, so the reader goes by the turn
+  and by whether a call stands. All 52 final answers in the turns of hand-overs were
+  written while one stood, 15 of them in a later call than the one that had asked. After
+  four of them no spoken line follows: their rollouts stop there.
+- **Four more kinds have a name and no evidence.** Codex's app server sends a call's items
+  to its clients, and its schema (read at 0.177.3) has `frame`, `bemItemPromoted`,
+  `turnInputAccepted` and `sessionInputSaved` beside the three the census holds.
+  `bemItemPromoted` names an item of the thread that the call shows. None of the 93 rollouts
+  holds one, and the name each would have there is not known, so none is declared.
+- **No fixture holds a call**, since the farm's mock speaks no realtime API. The
+  adapter's tests are synthetic lines in these shapes.
+
 ### 5.8 Grok Build (xAI) — **Tier A**
 
 xAI's terminal agent (binary `grok`, Rust TUI + headless + ACP). Announced May 2026;

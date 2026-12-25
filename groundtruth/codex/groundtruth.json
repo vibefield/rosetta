@@ -52,6 +52,14 @@
       "evidence": "fixture",
       "path": "sources/0.149.1.fixtures.json",
       "sha256": "f78063b85966c03408614b157ec26a2a4a86284c86d7c98d521096f877d31343"
+    },
+    {
+      "generator": "targeted structure-only census of 93 rollouts with voice calls, written by Codex 0.179.0 and 0.180.0, 2026-12-24",
+      "agent_version": "observed-realtime-calls-2026-12-24",
+      "evidence": "observed",
+      "path": "sources/observed-realtime-calls-2026-12-24.json",
+      "sha256": "3fb8546fc47d8fec1d5f2daa078287c5b8d42fdb363393d5d344a0671d6de767",
+      "captured_at": "2026-12-24"
     }
   ],
   "streams": [
@@ -2949,7 +2957,7 @@
               "evidence": "writer"
             },
             "task_complete": {
-              "observed": 4,
+              "observed": 175,
               "shape": {
                 "kind": "object",
                 "fields": {
@@ -2958,59 +2966,74 @@
                       "kind": "number"
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 175
                   },
                   "duration_ms": {
                     "shape": {
                       "kind": "number"
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 175
                   },
                   "last_agent_message": {
                     "shape": {
-                      "kind": "string"
+                      "kind": "any_of",
+                      "variants": [
+                        {
+                          "kind": "string"
+                        },
+                        {
+                          "kind": "null"
+                        }
+                      ]
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 175
+                  },
+                  "root_turn_id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": false,
+                    "observed": 171
                   },
                   "started_at": {
                     "shape": {
                       "kind": "number"
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 175
                   },
                   "time_to_first_token_ms": {
                     "shape": {
                       "kind": "number"
                     },
-                    "required": true,
-                    "observed": 4
+                    "required": false,
+                    "observed": 58
                   },
                   "turn_id": {
                     "shape": {
                       "kind": "string"
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 175
                   },
                   "type": {
                     "shape": {
                       "kind": "string",
                       "values": {
-                        "task_complete": 4
+                        "task_complete": 175
                       }
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 175
                   }
                 }
               },
               "evidence": "fixture"
             },
             "task_started": {
-              "observed": 4,
+              "observed": 176,
               "shape": {
                 "kind": "object",
                 "fields": {
@@ -3018,42 +3041,105 @@
                     "shape": {
                       "kind": "string",
                       "values": {
-                        "default": 4
+                        "default": 176
                       }
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 176
                   },
                   "model_context_window": {
                     "shape": {
                       "kind": "number"
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 176
+                  },
+                  "root_turn_id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": false,
+                    "observed": 172
                   },
                   "started_at": {
                     "shape": {
                       "kind": "number"
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 176
+                  },
+                  "turn_attribution": {
+                    "shape": {
+                      "kind": "object",
+                      "fields": {
+                        "initiating_agent_path": {
+                          "shape": {
+                            "kind": "null"
+                          },
+                          "required": true,
+                          "observed": 55
+                        },
+                        "parent_turn_id": {
+                          "shape": {
+                            "kind": "null"
+                          },
+                          "required": true,
+                          "observed": 55
+                        },
+                        "root_turn_id": {
+                          "shape": {
+                            "kind": "string"
+                          },
+                          "required": true,
+                          "observed": 55
+                        },
+                        "turn_id": {
+                          "shape": {
+                            "kind": "string"
+                          },
+                          "required": true,
+                          "observed": 55
+                        },
+                        "turn_trigger": {
+                          "shape": {
+                            "kind": "any_of",
+                            "variants": [
+                              {
+                                "kind": "string",
+                                "values": {
+                                  "realtime": 52,
+                                  "user": 2
+                                }
+                              },
+                              {
+                                "kind": "null"
+                              }
+                            ]
+                          },
+                          "required": true,
+                          "observed": 55
+                        }
+                      }
+                    },
+                    "required": false,
+                    "observed": 55
                   },
                   "turn_id": {
                     "shape": {
                       "kind": "string"
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 176
                   },
                   "type": {
                     "shape": {
                       "kind": "string",
                       "values": {
-                        "task_started": 4
+                        "task_started": 176
                       }
                     },
                     "required": true,
-                    "observed": 4
+                    "observed": 176
                   }
                 }
               },
@@ -4967,6 +5053,142 @@
                 }
               },
               "evidence": "fixture"
+            }
+          }
+        },
+        {
+          "id": "realtime-items",
+          "path": "realtime_item.payload (by payload.type)",
+          "notes": "A voice call in a thread. realtime_session_started and realtime_session_closed bound it; transcript_segment is one spoken line, its text most often after a space. No call starts while another is open, and a rollout can end with one open. The voice hands work to the thread as a user-role response_item/message whose whole text is one <realtime_delegation> element: <input> the order, <transcript_delta> the lines since the last hand-over, each after 'user: ' or 'assistant: '. event_msg/task_started says what opened a turn: turn_attribution.turn_trigger is 'realtime' for a hand-over and 'user' for a typed prompt. When a call in which somebody spoke ends, one more such message begins with <source>transcript_tail_flush</source> and holds the last lines: in the turn that runs, or in a turn of its own with no turn_attribution and no model request. What the thread writes in a hand-over's turn is an ordinary assistant message, and no field says whether the voice spoke it. A turn can outlive its call; the voice of a later call then speaks of what the turn writes.",
+          "discriminator": "type",
+          "record_types": {
+            "realtime_session_closed": {
+              "observed": 108,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true,
+                    "observed": 108
+                  },
+                  "outcome": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "ended": 102,
+                        "failed": 6
+                      }
+                    },
+                    "required": true,
+                    "observed": 108
+                  },
+                  "realtime_session_id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true,
+                    "observed": 108
+                  },
+                  "type": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "realtime_session_closed": 108
+                      }
+                    },
+                    "required": true,
+                    "observed": 108
+                  }
+                }
+              },
+              "evidence": "observed"
+            },
+            "realtime_session_started": {
+              "observed": 162,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true,
+                    "observed": 162
+                  },
+                  "realtime_session_id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true,
+                    "observed": 162
+                  },
+                  "type": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "realtime_session_started": 162
+                      }
+                    },
+                    "required": true,
+                    "observed": 162
+                  }
+                }
+              },
+              "evidence": "observed"
+            },
+            "transcript_segment": {
+              "observed": 417,
+              "shape": {
+                "kind": "object",
+                "fields": {
+                  "id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true,
+                    "observed": 417
+                  },
+                  "realtime_session_id": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true,
+                    "observed": 417
+                  },
+                  "role": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "assistant": 246,
+                        "user": 171
+                      }
+                    },
+                    "required": true,
+                    "observed": 417
+                  },
+                  "text": {
+                    "shape": {
+                      "kind": "string"
+                    },
+                    "required": true,
+                    "observed": 417
+                  },
+                  "type": {
+                    "shape": {
+                      "kind": "string",
+                      "values": {
+                        "transcript_segment": 417
+                      }
+                    },
+                    "required": true,
+                    "observed": 417
+                  }
+                }
+              },
+              "evidence": "observed"
             }
           }
         }
