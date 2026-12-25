@@ -87,8 +87,9 @@ fn spoken(ordinal: u64, role: &str, text: &str) -> Vec<u8> {
 /// `trigger` is what opened the turn: `realtime` for a hand-over, `user` for a
 /// typed prompt. The turn that takes a call's last words has no attribution.
 fn turn_starts(ordinal: u64, turn: &str, trigger: Option<&str>) -> Vec<u8> {
-    let mut event = json!({"type": "task_started", "turn_id": turn, "started_at": 1,
-                           "model_context_window": 1000, "collaboration_mode_kind": "default"});
+    let mut event = json!({"type": "task_started", "turn_id": turn, "root_turn_id": turn,
+                           "started_at": 1, "model_context_window": 1000,
+                           "collaboration_mode_kind": "default"});
     if let Some(trigger) = trigger {
         event["turn_attribution"] = json!({"turn_id": turn, "root_turn_id": turn,
             "parent_turn_id": null, "initiating_agent_path": null, "turn_trigger": trigger});
@@ -109,8 +110,8 @@ fn turn_ends(ordinal: u64, turn: &str) -> Vec<u8> {
     line(
         ordinal,
         "event_msg",
-        json!({"type": "task_complete", "turn_id": turn, "started_at": 1, "completed_at": 2,
-               "duration_ms": 1000, "last_agent_message": null}),
+        json!({"type": "task_complete", "turn_id": turn, "root_turn_id": turn, "started_at": 1,
+               "completed_at": 2, "duration_ms": 1000, "last_agent_message": null}),
     )
 }
 
