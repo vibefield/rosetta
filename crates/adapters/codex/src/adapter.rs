@@ -111,6 +111,9 @@ impl AgentAdapter for CodexAdapter {
         // Bumped, though it re-streams every source once: a turn read derives
         // "cut off" from a LATER turn's end, so an appended rollout whose
         // older turns were normalized without ends would read them wrongly.
+        // Still 23 after a voice call's rows were read right (2026-12-24): a
+        // call indexed before keeps its old rows, and re-streaming every source
+        // is not worth it; a rebuild reads it (docs/ARCHITECTURE.md).
         23
     }
 

@@ -263,6 +263,9 @@ pub struct EventMsg {
     pub model_context_window: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_mode_kind: Option<String>,
+    /// task_started: what opened the turn (`turn_trigger`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_attribution: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_agent_message: Option<String>,
     /// token_count: carries CUMULATIVE total_token_usage (not deltas).

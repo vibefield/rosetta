@@ -21,6 +21,7 @@ mod exec_program;
 mod html_artifacts;
 pub mod normalize;
 pub mod raw;
+mod realtime;
 mod session_policy;
 pub mod spec;
 mod state_db;
