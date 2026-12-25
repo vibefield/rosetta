@@ -152,8 +152,8 @@ pub struct CodexState {
     /// The voice call that stands, by its id (crate::realtime).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) voice_call: Option<String>,
-    /// The latest turn, by its id, when a voice call's hand-over opened it
-    /// (crate::realtime).
+    /// The latest turn, by its id, when a voice call's hand-over opened it and
+    /// nobody has typed into it since (crate::realtime).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) voice_turn: Option<String>,
 }
@@ -426,7 +426,10 @@ fn response_item(
                 // message. It is prompt context, not human prose.
                 Some("user") => match content.as_deref().and_then(injected_context) {
                     Some(element) => (MessageKind::System, Some(element.to_owned())),
-                    None => (MessageKind::User, None),
+                    None => {
+                        crate::realtime::typed(state, item);
+                        (MessageKind::User, None)
+                    }
                 },
                 Some("assistant") => (MessageKind::Agent, None),
                 // `developer` carries the injected skills/instructions preamble:

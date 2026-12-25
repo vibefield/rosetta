@@ -115,12 +115,18 @@ fn turn_ends(ordinal: u64, turn: &str) -> Vec<u8> {
 }
 
 fn user_message(ordinal: u64, text: &str) -> Vec<u8> {
+    user_role(ordinal, "user.text", text)
+}
+
+/// `label` is Codex's own word for what the message is: `user.` a person's,
+/// any other its own context.
+fn user_role(ordinal: u64, label: &str, text: &str) -> Vec<u8> {
     line(
         ordinal,
         "response_item",
         json!({"type": "message", "id": format!("msg-{ordinal}"), "role": "user",
                "content": [{"type": "input_text", "text": text}],
-               "internal_chat_message_metadata_passthrough": {"content_item_kinds": ["user.text"]}}),
+               "internal_chat_message_metadata_passthrough": {"content_item_kinds": [label]}}),
     )
 }
 
@@ -385,6 +391,42 @@ fn a_typed_prompts_answer_is_an_answer_while_a_call_stands() {
             "{trigger:?}"
         );
     }
+}
+
+#[test]
+fn a_message_typed_into_a_hand_overs_turn_gets_its_answer() {
+    let mut ctx = context();
+    run(
+        &mut ctx,
+        &[
+            header(),
+            call_starts(1, CALL),
+            turn_starts(2, TURN, Some("realtime")),
+            // A thread's first turn begins with Codex's own context.
+            user_role(3, "agents_md.instructions", "Be brief."),
+            hand_over(4),
+        ],
+    );
+    let ops = run(
+        &mut ctx,
+        &[
+            written(5, "commentary", "I'll run them now."),
+            // The voice can hand over more while the turn runs.
+            hand_over(6),
+            written(7, "final_answer", "All 12 tests pass."),
+            user_message(8, "Which one was the slowest?"),
+            written(9, "final_answer", "The upload test: 9 s."),
+        ],
+    );
+    assert_eq!(
+        read(&ops),
+        [
+            "thinking: I'll run them now.",
+            "thinking: All 12 tests pass.",
+            "user: Which one was the slowest?",
+            "agent: The upload test: 9 s.",
+        ]
+    );
 }
 
 #[test]

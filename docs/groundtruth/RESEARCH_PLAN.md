@@ -591,6 +591,10 @@ records would be the stronger evidence. What the reading rests on:
   and by whether a call stands. All 52 final answers in the turns of hand-overs were
   written while one stood, 15 of them in a later call than the one that had asked. After
   four of them no spoken line follows: their rollouts stop there.
+- **A turn that runs takes more.** Four of the 56 hand-overs joined a turn that an earlier
+  one had opened. No rollout holds a prompt typed into such a turn: the reader takes the
+  person's own label (`user.text`; Codex's context has others) for one, and what the turn
+  writes after it for its answer.
 - **Four more kinds have a name and no evidence.** Codex's app server sends a call's items
   to its clients, and its schema (read at 0.177.3) has `frame`, `bemItemPromoted`,
   `turnInputAccepted` and `sessionInputSaved` beside the three the census holds.

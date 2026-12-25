@@ -25,7 +25,8 @@
 //! text is part of the work: a `thinking` row. What a voice can't say (code, a
 //! table, an image, a link, a page) stays a reply. Once the call has closed
 //! nobody speaks it, and it is the answer. A typed prompt's answer always is
-//! one, also when the voice speaks of it.
+//! one, also when the voice speaks of it, and also when the prompt joined a turn
+//! that a hand-over opened: a turn that runs takes what is typed.
 
 use rosetta_adapter_support::adapter::{LineStatus, NormalizeCtx};
 use rosetta_core::IngestOp;
@@ -33,7 +34,7 @@ use rosetta_core::rows::{MessageKind, Ms};
 use serde_json::Value;
 
 use crate::normalize::{CodexState, row, undeclared};
-use crate::raw::rollout::{EventMsg, RealtimeItem};
+use crate::raw::rollout::{EventMsg, RealtimeItem, ResponseItem};
 use crate::spec;
 
 /// `task_started`: keep the turn's id when a hand-over opened it.
@@ -49,8 +50,23 @@ pub(crate) fn turn_started(state: &mut CodexState, event: &EventMsg) {
     };
 }
 
+/// A user-role message that is no hand-over. Codex labels a person's words
+/// `user.` and its own context otherwise. Once a person has typed into the open
+/// turn, what it writes answers them.
+pub(crate) fn typed(state: &mut CodexState, item: &ResponseItem) {
+    let marks = item.internal_chat_message_metadata_passthrough.as_ref();
+    let labels = marks
+        .and_then(|marks| marks.get("content_item_kinds"))
+        .and_then(Value::as_array);
+    let of_a_person = |label: &Value| label.as_str().is_some_and(|l| l.starts_with("user."));
+    if labels.is_some_and(|labels| labels.iter().any(of_a_person)) {
+        state.voice_turn = None;
+    }
+}
+
 /// Whether the voice speaks `text`, which the thread writes now: a call stands,
-/// a hand-over opened the open turn, and a voice can say it.
+/// a hand-over opened the open turn, nobody has typed into it, and a voice can
+/// say it.
 pub(crate) fn speaks(state: &CodexState, text: Option<&str>) -> bool {
     state.voice_call.is_some()
         && state.turn.is_some()

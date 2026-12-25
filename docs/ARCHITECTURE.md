@@ -5549,9 +5549,10 @@ turn records several ends, the last one stands.
   call stands it is a `thinking` row in the turn's run, and once the call has closed it is a reply.
   What a voice can't say is a reply also while the call stands: a text with a code block, a table, an
   image, a link or a page. None of the 55 texts written for a voice in the recorded calls holds one.
-  A typed prompt's answer always is one. An exchange the voice answers by itself has no turn of
-  Codex's and so no recorded end: it reads `cut_off` once a later turn has one. Codex's normalizer
-  stays at 23, so a call indexed before reads as it did until a rebuild.
+  A typed prompt's answer always is one, also when the prompt joined such a turn while it ran. An
+  exchange the voice answers by itself has no turn of Codex's and so no recorded end: it reads
+  `cut_off` once a later turn has one. Codex's normalizer stays at 23, so a call indexed before reads
+  as it did until a rebuild.
 - **The other agents** record no end rosetta reads yet; their turns read by the rule below.
 - **MCP.** A tool of an MCP server keeps its native name and carries `namespace: "mcp"` and the
   server's name as `provider` (`NativeToolRef`). Claude Code's `mcp__<server>__<tool>` is the first
