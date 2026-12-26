@@ -248,7 +248,7 @@ impl AdmissionSources {
                                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                                 .map_or(source.modified_ms, |time| time.as_millis() as i64);
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) if rosetta_capture::is_gone(&root.join(path), &error) => {}
                         Err(error) => {
                             return Err(rosetta_capture::CaptureError::Io {
                                 operation: "checking source admission",

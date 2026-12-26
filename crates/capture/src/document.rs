@@ -38,7 +38,7 @@ pub enum DocumentOutcome {
 pub fn snapshot(path: &Path, max_bytes: usize) -> Result<DocumentOutcome, CaptureError> {
     let before = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if crate::discovery::is_gone(path, &error) => {
             return Ok(DocumentOutcome::Missing);
         }
         Err(error) => return Err(io_error("statting document", path, error)),
@@ -64,7 +64,7 @@ pub fn snapshot(path: &Path, max_bytes: usize) -> Result<DocumentOutcome, Captur
 
     let after = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if crate::discovery::is_gone(path, &error) => {
             return Ok(DocumentOutcome::Missing);
         }
         Err(error) => return Err(io_error("restatting document", path, error)),

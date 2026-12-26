@@ -28,6 +28,19 @@
 //!   see "docs/ARCHITECTURE.md#8-workspace-layout"
 //! }
 
+/// Every `eprintln!` of the daemon: a line nobody can read any more is not
+/// said. The standard one panics on a pipe whose reader died, and a thread
+/// that was about to end the daemon because its parent is gone (the fence of
+/// `admission.rs`) ended itself instead: the daemon stayed for good.
+macro_rules! eprintln {
+    ($($said:tt)*) => {{
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("{}\n", format_args!($($said)*)),
+        );
+    }};
+}
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;

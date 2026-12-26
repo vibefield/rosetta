@@ -521,7 +521,7 @@ impl Tailer {
         }
         let mut file = match File::open(path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if crate::discovery::is_gone(path, &error) => {
                 return Ok(TailRead::Missing);
             }
             Err(error) => return Err(io_error("opening", path, error)),
@@ -657,7 +657,7 @@ impl Tailer {
         if !pinned {
             let (named_identity, named_len) = match current_file(path) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if crate::discovery::is_gone(path, &error) => {
                     return Ok(TailRead::Retry);
                 }
                 Err(error) => return Err(io_error("rechecking path for", path, error)),
@@ -706,7 +706,7 @@ impl Tailer {
     ) -> Result<CommittedVerification, CaptureError> {
         let mut file = match File::open(path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if crate::discovery::is_gone(path, &error) => {
                 return Ok(CommittedVerification::Missing);
             }
             Err(error) => return Err(io_error("opening", path, error)),

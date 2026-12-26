@@ -405,7 +405,7 @@ fn open_candidate<'a>(
         let path = root.join(relative);
         match File::open(&path) {
             Ok(file) => return Ok(Some((candidate, path, file))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if crate::discovery::is_gone(&path, &e) => continue,
             Err(e) => return Err(io_error("opening transcript representation", &path, e)),
         }
     }
