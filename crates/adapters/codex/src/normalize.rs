@@ -1449,7 +1449,7 @@ fn block_text(blocks: Option<&[ContentBlock]>) -> Option<String> {
 /// The element Codex wrote a user-role message as: its workspace, date and
 /// permission snapshot, or what a voice call handed over (crate::realtime).
 /// The element is the whole message; a person who quotes one writes around it.
-fn injected_context(text: &str) -> Option<&'static str> {
+pub(crate) fn injected_context(text: &str) -> Option<&'static str> {
     let text = text.trim();
     ["environment_context", "realtime_delegation"]
         .into_iter()

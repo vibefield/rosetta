@@ -83,6 +83,14 @@ fn sayable(text: &str) -> bool {
     !to_be_seen.iter().any(|mark| text.contains(mark)) && !text.lines().any(of_dashes)
 }
 
+/// What the person said first, in the words a voice call handed over. Codex
+/// titles a thread that begins with a call with the whole element.
+pub(crate) fn first_said(element: &str) -> Option<&str> {
+    let (_, said) = element.split_once("<transcript_delta>")?;
+    let (said, _) = said.split_once("</transcript_delta>")?;
+    said.lines().find_map(|line| line.strip_prefix("user: "))
+}
+
 /// One record of a call.
 pub(crate) fn item(
     ctx: &mut NormalizeCtx,
