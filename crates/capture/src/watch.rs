@@ -122,24 +122,45 @@ impl NotifyEvents {
 
     fn watch_inner(root: &Path, wake: Option<SyncSender<()>>) -> Result<Self, CaptureError> {
         let (sender, receiver) = channel();
-        // The OS reports resolved paths (macOS FSEvents says /private/var for
-        // a /var root); strip against the canonical root or every hint would
-        // degrade to Rescan.
-        let event_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        // Strip against the root as the watcher spells it, or every hint would
+        // degrade to Rescan: macOS reports resolved paths (FSEvents says
+        // /private/var for a /var root); Windows reports them under the root
+        // it was given, where the canonical one reads \\?\C:\….
+        let event_root = if cfg!(windows) {
+            root.to_path_buf()
+        } else {
+            root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+        };
         let mut watcher = notify::recommended_watcher(move |event| {
             forward(&event_root, &sender, event, wake.as_ref());
         })
         .map_err(|error| CaptureError::InvalidConfig(format!("starting watcher: {error}")))?;
-        watcher
-            .watch(root, RecursiveMode::Recursive)
-            .map_err(|error| {
-                CaptureError::InvalidConfig(format!("watching {}: {error}", root.display()))
-            })?;
+        match watcher.watch(root, RecursiveMode::Recursive) {
+            Ok(()) => {}
+            // A root deleted since it was picked is an empty one, never an
+            // error of its store: ask for a scan once, then poll, as after a
+            // watcher that ended.
+            Err(_) if crate::discovery::is_absent(root) => return Ok(Self::ended(watcher)),
+            Err(error) => {
+                return Err(CaptureError::InvalidConfig(format!(
+                    "watching {}: {error}",
+                    root.display()
+                )));
+            }
+        }
         Ok(Self {
             receiver,
             _watcher: watcher,
             disconnected: false,
         })
+    }
+
+    fn ended(watcher: notify::RecommendedWatcher) -> Self {
+        Self {
+            _watcher: watcher,
+            receiver: channel().1,
+            disconnected: false,
+        }
     }
 }
 
@@ -326,6 +347,14 @@ mod tests {
     }
 
     #[test]
+    fn a_root_deleted_before_its_watch_asks_for_one_scan_and_is_no_error() {
+        let root = TempDir::new().unwrap();
+        let mut events = NotifyEvents::watch(&root.path().join("gone")).unwrap();
+        assert_eq!(events.next_event(Duration::ZERO), Some(SourceEvent::Rescan));
+        assert_eq!(events.next_event(Duration::ZERO), None);
+    }
+
+    #[test]
     fn scripted_events_replay_in_order_with_quiet_gaps() {
         let mut events = ScriptedEvents::default();
         events.push_changed("a.jsonl");
@@ -367,9 +396,10 @@ mod tests {
             match events.next_event(Duration::ZERO) {
                 // FSEvents commonly reports only the containing directory;
                 // Linux and Windows usually report the file. Both are valid
-                // hints because the live runner re-stats declared sources.
-                Some(_) => return,
-                None => continue,
+                // hints because the live runner re-stats declared sources. A
+                // rescan alone names nothing: the write's path was lost.
+                Some(SourceEvent::Changed(path)) if path.starts_with("projects") => return,
+                _ => continue,
             }
         }
         panic!("no hint for the written file within the deadline");

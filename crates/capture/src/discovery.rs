@@ -104,7 +104,13 @@ fn walk_with(
         let entry = match entry {
             Ok(entry) => entry,
             // A directory vanishing mid-walk is normal on live roots.
-            Err(error) if error.io_error().is_some_and(is_not_found) => continue,
+            Err(error)
+                if error
+                    .io_error()
+                    .is_some_and(|io| is_gone(error.path().unwrap_or(root), io)) =>
+            {
+                continue;
+            }
             Err(error) => {
                 let path = error.path().unwrap_or(root).to_path_buf();
                 return Err(io_error(
@@ -134,7 +140,13 @@ fn walk_with(
         }
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
-            Err(error) if error.io_error().is_some_and(is_not_found) => continue,
+            Err(error)
+                if error
+                    .io_error()
+                    .is_some_and(|io| is_gone(error.path().unwrap_or(root), io)) =>
+            {
+                continue;
+            }
             Err(error) => {
                 return Err(io_error(
                     "reading metadata for",
@@ -179,7 +191,7 @@ pub fn first_record(
 ) -> Result<Option<FirstRecord>, CaptureError> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if is_gone(path, &error) => return Ok(None),
         Err(error) => return Err(io_error("opening", path, error)),
     };
     let mut payload = Vec::with_capacity(max_record_bytes.min(64 * 1024));
@@ -240,7 +252,7 @@ pub fn scan_records(
 ) -> Result<Option<RecordScan>, CaptureError> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if is_gone(path, &error) => return Ok(None),
         Err(error) => return Err(io_error("opening", path, error)),
     };
     if byte_budget == 0 || record_budget == 0 {
@@ -288,8 +300,28 @@ pub fn modified_ms(metadata: &std::fs::Metadata) -> i64 {
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 
-fn is_not_found(error: &std::io::Error) -> bool {
+/// Whether `error`, met at `path`, says that nothing is there any more. On
+/// Windows a name lives on after its deletion until the last handle on it
+/// closes (our own watcher holds one on every root it watches), and answers
+/// "access denied" to whoever opens it meanwhile: that is gone too, while a
+/// file or folder we may not open stays the error it is.
+pub fn is_gone(path: &Path, error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return crate::windows::is_deleted(path);
+    }
+    let _ = path;
     error.kind() == std::io::ErrorKind::NotFound
+}
+
+/// Whether nothing stands at `path`, or only what is on its way out (see
+/// [`is_gone`]). A look at its metadata alone does not say the second on
+/// Windows: it answers from the parent's list, where the name still is.
+pub fn is_absent(path: &Path) -> bool {
+    #[cfg(windows)]
+    return crate::windows::is_deleted(path);
+    #[cfg(not(windows))]
+    matches!(std::fs::metadata(path), Err(error) if is_gone(path, &error))
 }
 
 fn portable_relative(path: &Path) -> Option<String> {
@@ -332,7 +364,7 @@ pub fn head_tail(
 ) -> Result<Option<HeadTail>, CaptureError> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if is_gone(path, &error) => return Ok(None),
         Err(error) => return Err(io_error("opening", path, error)),
     };
     let metadata = file

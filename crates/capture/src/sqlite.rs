@@ -62,7 +62,7 @@ pub enum SqliteFileStatus {
 pub fn sqlite_file_status(path: &Path) -> Result<SqliteFileStatus, CaptureError> {
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if crate::discovery::is_gone(path, &error) => {
             return Ok(SqliteFileStatus::Missing);
         }
         Err(error) => return Err(io_error("opening SQLite candidate", path, error)),
@@ -127,7 +127,7 @@ pub fn db_stamp(db_path: &Path) -> Result<Option<DbStamp>, CaptureError> {
                     settled_ms(crate::discovery::modified_ms(&metadata))
                 ));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if crate::discovery::is_gone(&path, &error) => {
                 if path == db_path {
                     return Ok(None);
                 }

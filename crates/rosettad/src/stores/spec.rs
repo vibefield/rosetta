@@ -451,6 +451,9 @@ impl Parse<'_> {
         let state =
             file.root.as_ref().filter(|_| self.probe).and_then(|_| {
                 match std::fs::metadata(&walk_root) {
+                    Ok(_) if rosetta_capture::is_absent(&walk_root) => {
+                        Some("root does not exist yet")
+                    }
                     Ok(metadata) if metadata.is_dir() => None,
                     Ok(_) => Some("root is not a directory"),
                     Err(_) => Some("root does not exist yet"),

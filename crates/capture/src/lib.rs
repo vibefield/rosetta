@@ -21,8 +21,8 @@ pub mod watch;
 pub mod windows;
 
 pub use discovery::{
-    FirstRecord, HeadTail, RecordScan, ScannedFile, WalkReport, first_record, head_tail,
-    scan_records, walk, walk_classified, walk_filtered, walk_pruned,
+    FirstRecord, HeadTail, RecordScan, ScannedFile, WalkReport, first_record, head_tail, is_absent,
+    is_gone, scan_records, walk, walk_classified, walk_filtered, walk_pruned,
 };
 pub use document::{DocumentOutcome, DocumentSnapshot, snapshot as snapshot_document};
 pub use ledger::{
