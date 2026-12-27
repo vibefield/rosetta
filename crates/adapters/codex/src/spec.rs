@@ -36,8 +36,14 @@ pub fn declared_response_items() -> &'static BTreeSet<String> {
     declared("response-items")
 }
 
+/// `realtime_item.payload.type` values the canonical declares
+/// (facet `realtime-items`).
+pub fn declared_realtime_items() -> &'static BTreeSet<String> {
+    declared("realtime-items")
+}
+
 /// The line between "we chose not to project this" and "the agent changed under
-/// us". Both payload vocabularies are open and churn fast upstream, so a
+/// us". The payload vocabularies are open and churn fast upstream, so a
 /// declared subtype this adapter does not map is skipped in silence and only an
 /// UNDECLARED one reports as drift — without the distinction every
 /// `task_started` in the corpus would raise an alarm, which is the fatigue
@@ -90,7 +96,10 @@ pub fn is_rollout(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ROLLOUT, STATE_DB, declared_event_subtypes, declared_response_items, doc};
+    use super::{
+        ROLLOUT, STATE_DB, declared_event_subtypes, declared_realtime_items,
+        declared_response_items, doc,
+    };
 
     #[test]
     fn embedded_canonical_describes_this_agent() {
@@ -122,6 +131,15 @@ mod tests {
             "custom_tool_call_output",
         ] {
             assert!(items.contains(name), "{name} missing from the canonical");
+        }
+
+        let calls = declared_realtime_items();
+        for name in [
+            "realtime_session_started",
+            "transcript_segment",
+            "realtime_session_closed",
+        ] {
+            assert!(calls.contains(name), "{name} missing from the canonical");
         }
     }
 }

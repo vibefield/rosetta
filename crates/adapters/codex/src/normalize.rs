@@ -2,7 +2,7 @@
 //!
 //! Every projection here cites the ground-truth path it rests on
 //! (`groundtruth/codex/groundtruth.json`, stream `rollout`). The rule for the
-//! two open payload vocabularies is in [`crate::spec::declared`]: declared and
+//! open payload vocabularies is in [`crate::spec::declared`]: declared and
 //! unprojected is silence, undeclared is drift.
 //!
 //! Pure by construction — no IO, no clock, no randomness. Ids are deterministic
@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::raw::rollout::{
-    Compacted, ContentBlock, EventMsg, InterAgentCommunication, RealtimeItem, ResponseItem,
-    RolloutLine, RolloutPayload, SessionMeta, TurnContext,
+    Compacted, ContentBlock, EventMsg, InterAgentCommunication, ResponseItem, RolloutLine,
+    RolloutPayload, SessionMeta, TurnContext,
 };
 use crate::raw::{ParsedLine, parse_line};
 use crate::spec;
@@ -149,6 +149,13 @@ pub struct CodexState {
     /// checkpoint taken mid-turn keeps it, so a resumed suffix joins the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) turn: Option<String>,
+    /// The voice call that stands, by its id (crate::realtime).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_call: Option<String>,
+    /// The latest turn, by its id, when a voice call's hand-over opened it and
+    /// nobody has typed into it since (crate::realtime).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) voice_turn: Option<String>,
 }
 
 /// Ingest one rollout line. `stream_id` names the layout stream for drift
@@ -318,8 +325,7 @@ fn project(
                     ops,
                 );
             };
-            realtime_item(ctx, item, &discriminator, ts, ops);
-            LineStatus::Parsed
+            crate::realtime::item(ctx, state, stream_id, item, &discriminator, ts, ops)
         }
         // Declared and unprojected: the world-state snapshot is a full copy of
         // prompt context. Working-directory metadata was settled by the skim.
@@ -416,16 +422,15 @@ fn response_item(
         "message" => {
             let content = block_text(item.content.as_deref());
             let (kind, subtype) = match item.role.as_deref() {
-                // Codex records its generated workspace/date/permission snapshot
-                // as a user-role message. It is prompt context, not human prose.
-                Some("user")
-                    if content
-                        .as_deref()
-                        .is_some_and(is_injected_environment_context) =>
-                {
-                    (MessageKind::System, Some("environment_context".to_owned()))
-                }
-                Some("user") => (MessageKind::User, None),
+                // Codex records context it wrote for the model as a user-role
+                // message. It is prompt context, not human prose.
+                Some("user") => match content.as_deref().and_then(injected_context) {
+                    Some(element) => (MessageKind::System, Some(element.to_owned())),
+                    None => {
+                        crate::realtime::typed(state, item);
+                        (MessageKind::User, None)
+                    }
+                },
                 Some("assistant") => (MessageKind::Agent, None),
                 // `developer` carries the injected skills/instructions preamble:
                 // real content, but not something a user said.
@@ -458,6 +463,11 @@ fn response_item(
                 } else {
                     Vec::new()
                 };
+                // The voice speaks from it, and the spoken line is the answer.
+                // A page has to be seen.
+                if artifacts.is_empty() && crate::realtime::speaks(state, row.content.as_deref()) {
+                    row.kind = MessageKind::Thinking;
+                }
                 push_response(state, row, ops);
                 ops.extend(artifacts);
             } else {
@@ -1237,31 +1247,6 @@ fn inter_agent_communication(
     IngestOp::push_message(ops, row);
 }
 
-fn realtime_item(
-    ctx: &mut NormalizeCtx,
-    item: &RealtimeItem,
-    discriminator: &str,
-    ts: Option<Ms>,
-    ops: &mut Vec<IngestOp>,
-) {
-    if item.item_type != "transcript_segment" {
-        return;
-    }
-    let Some(content) = item.text.clone().filter(|text| !text.trim().is_empty()) else {
-        return;
-    };
-    let kind = match item.role.as_deref() {
-        Some("user") => MessageKind::User,
-        Some("assistant") => MessageKind::Agent,
-        _ => MessageKind::System,
-    };
-    let mut row = row(ctx, discriminator, kind, ts);
-    row.uuid = Some(item.id.clone());
-    row.subtype = Some("realtime_transcript".to_owned());
-    row.content = Some(content);
-    IngestOp::push_message(ops, row);
-}
-
 /// Lifecycle and telemetry events. Token counters project as usage; completed
 /// command items project the native status/exit-code fact that the later
 /// text-only `function_call_output` record cannot provide.
@@ -1287,6 +1272,7 @@ fn event_msg(
         // A turn's bounds (crate::turns).
         "task_started" => {
             crate::turns::open(state, event.turn_id.as_deref());
+            crate::realtime::turn_started(state, event);
             LineStatus::Parsed
         }
         "task_complete" | "turn_aborted" => {
@@ -1410,7 +1396,7 @@ fn command_duration_ms(value: &Value) -> Option<u64> {
 
 // ————— row construction —————————————————————————————————————————————
 
-fn row(
+pub(crate) fn row(
     ctx: &mut NormalizeCtx,
     discriminator: &str,
     kind: MessageKind,
@@ -1460,11 +1446,16 @@ fn block_text(blocks: Option<&[ContentBlock]>) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-fn is_injected_environment_context(text: &str) -> bool {
+/// The element Codex wrote a user-role message as: its workspace, date and
+/// permission snapshot, or what a voice call handed over (crate::realtime).
+/// The element is the whole message; a person who quotes one writes around it.
+pub(crate) fn injected_context(text: &str) -> Option<&'static str> {
     let text = text.trim();
-    text.strip_prefix("<environment_context>")
-        .and_then(|body| body.strip_suffix("</environment_context>"))
-        .is_some()
+    ["environment_context", "realtime_delegation"]
+        .into_iter()
+        .find(|element| {
+            text.starts_with(&format!("<{element}>")) && text.ends_with(&format!("</{element}>"))
+        })
 }
 
 fn status_error(status: Option<&str>) -> Option<bool> {
@@ -1564,7 +1555,7 @@ fn projected_file_edits(action: &ToolAction) -> Vec<PatchEdit> {
 
 /// A payload subtype the canonical does not declare: soft drift, because these
 /// vocabularies grow with every codex release. A declared one is silence.
-fn undeclared(
+pub(crate) fn undeclared(
     ctx: &NormalizeCtx,
     stream_id: &str,
     declared: bool,

@@ -111,6 +111,9 @@ impl AgentAdapter for CodexAdapter {
         // Bumped, though it re-streams every source once: a turn read derives
         // "cut off" from a LATER turn's end, so an appended rollout whose
         // older turns were normalized without ends would read them wrongly.
+        // Still 23 after a voice call's rows were read right (2026-12-24): a
+        // call indexed before keeps its old rows, and re-streaming every source
+        // is not worth it; a rebuild reads it (docs/ARCHITECTURE.md).
         23
     }
 
@@ -354,7 +357,11 @@ fn codex_display_title(name: Option<&str>, native_title: Option<&str>) -> Option
     if let Some(name) = normalized_text(name) {
         return Some(name);
     }
-    let fallback = normalized_text(native_title)?;
+    let first_prompt = match native_title.and_then(crate::normalize::injected_context) {
+        Some(_) => native_title.and_then(crate::realtime::first_said),
+        None => native_title,
+    };
+    let fallback = normalized_text(first_prompt)?;
     if fallback.chars().count() <= CODEX_FALLBACK_TITLE_CHARS {
         return Some(fallback);
     }
@@ -560,6 +567,21 @@ mod tests {
         let fallback = codex_display_title(None, Some(&long)).unwrap();
         assert_eq!(fallback.chars().count(), 36);
         assert!(fallback.ends_with('…'));
+    }
+
+    #[test]
+    fn a_thread_that_begins_with_a_call_is_titled_with_what_the_person_said_first() {
+        let titled = |name, said: &str| {
+            let element = format!(
+                "<realtime_delegation>\n  <input>Run the tests.</input>\n  \
+                 <transcript_delta>{said}</transcript_delta>\n</realtime_delegation>"
+            );
+            codex_display_title(name, Some(&element))
+        };
+        let said = "assistant: Good morning.\nuser: run the tests please\nassistant: On it.";
+        assert_eq!(titled(None, said).as_deref(), Some("run the tests please"));
+        assert_eq!(titled(Some("Tests"), said).as_deref(), Some("Tests"));
+        assert_eq!(titled(None, "assistant: Good morning."), None);
     }
 
     #[test]

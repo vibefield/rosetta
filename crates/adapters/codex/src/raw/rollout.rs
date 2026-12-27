@@ -264,6 +264,11 @@ pub struct EventMsg {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collaboration_mode_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_turn_id: Option<String>,
+    /// task_started: what opened the turn (`turn_trigger`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_attribution: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_agent_message: Option<String>,
     /// token_count: carries CUMULATIVE total_token_usage (not deltas).
     #[serde(skip_serializing_if = "Option::is_none")]

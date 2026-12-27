@@ -5,6 +5,7 @@ status = "captured"
 known_gaps = [
   "Input-image normalization has writer-derived conformance tests; an isolated native image-prompt capture is still needed.",
   "Compaction and the complete persisted rollout vocabulary are pinned from the 0.150.1 writer; an organic compaction fixture is still desirable for end-to-end replay coverage.",
+  "Voice calls are declared from an observed census of 0.179.0 and 0.180.0; a writer document that names their records and a fixture that holds a call are still needed.",
 ]
 
 [agent]

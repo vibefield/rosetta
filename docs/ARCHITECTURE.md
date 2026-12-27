@@ -5539,6 +5539,22 @@ turn records several ends, the last one stands.
   `task_complete` and `stopped` for `turn_aborted`, with the reason Codex gave unless it is
   `interrupted` (a person's stop). Codex records no failed turn that rosetta has evidence for, so a
   Codex turn never reads `failed`.
+- **A voice call in a Codex thread** reads as what was said (2026-12-24,
+  `crates/adapters/codex/src/realtime.rs`). The person's spoken lines are prompts and the voice's
+  are replies. What the voice hands to the thread, and the last words Codex writes there when a call
+  ends, are written for the model: both stay in the ledger, as `<environment_context>` does. Most
+  often they repeat a spoken line. Where a rollout stops at a call's last words, its last line can
+  stand nowhere else, and is then in the ledger alone: 2 of the 132 last words in the recorded calls.
+  What the thread writes in a turn that a hand-over opened is what the voice speaks from, so while a
+  call stands it is a `thinking` row in the turn's run, and once the call has closed it is a reply.
+  What a voice can't say is a reply also while the call stands: a text with a code block, a table, an
+  image, a link or a page. None of the 55 texts written for a voice in the recorded calls holds one.
+  A typed prompt's answer always is one, also when the prompt joined such a turn while it ran. An
+  exchange the voice answers by itself has no turn of Codex's and so no recorded end: it reads
+  `cut_off` once a later turn has one. A thread that begins with a call has the whole element for a
+  title in Codex's own database: without a name, it is titled with the first line the person said
+  there, and has no title when there is none. Codex's normalizer stays at 23, so a call indexed before
+  reads as it did until a rebuild, and its thread gets the new title when it is next used.
 - **The other agents** record no end rosetta reads yet; their turns read by the rule below.
 - **MCP.** A tool of an MCP server keeps its native name and carries `namespace: "mcp"` and the
   server's name as `provider` (`NativeToolRef`). Claude Code's `mcp__<server>__<tool>` is the first
