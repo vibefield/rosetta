@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "date": "2026-12-28T06:56:38Z",
-  "hash": "08817ac0a863cb7e36602c77aa226ca649de35ff99cd03dce82f93b359b46f5c",
+  "date": "2026-12-28T22:42:44Z",
+  "hash": "3c27f57327e3ab41aaa083a2d90dd42be2ba7c4ea41258065fc0b01ab3a7f536",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -1069,6 +1069,9 @@
     ]},
     {"provider": "minimax", "id": "minimax-m4-highspeed", "name": "minimax-m4-highspeed", "names": ["minimax-m4-highspeed"], "periods": [
       {"input": 1600000, "output": 6200000, "cache_read": 100000}
+    ]},
+    {"provider": "moonshotai", "id": "kimi-k3.2-flash", "name": "kimi-k3.2-flash", "names": ["kimi-k3.2-flash"], "periods": [
+      {"input": 300000, "output": 1200000, "cache_read": 6000, "cache_write": 300000}
     ]}
   ],
   "tiers": [
