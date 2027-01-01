@@ -1,7 +1,7 @@
 {
   "format": 1,
-  "date": "2026-12-28T22:42:44Z",
-  "hash": "3c27f57327e3ab41aaa083a2d90dd42be2ba7c4ea41258065fc0b01ab3a7f536",
+  "date": "2027-01-01T07:14:54Z",
+  "hash": "daf0ede37d0dadaa68a751dadf781409d06385a56838265e2965ba722be617f7",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -1072,6 +1072,9 @@
     ]},
     {"provider": "moonshotai", "id": "kimi-k3.2-flash", "name": "kimi-k3.2-flash", "names": ["kimi-k3.2-flash"], "periods": [
       {"input": 300000, "output": 1200000, "cache_read": 6000, "cache_write": 300000}
+    ]},
+    {"provider": "google", "id": "gemini-live-1", "name": "gemini-live-1", "names": ["gemini-live-1"], "periods": [
+      {"input": 750000, "output": 4500000, "cache_read": 37500}
     ]}
   ],
   "tiers": [
