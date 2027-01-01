@@ -1,7 +1,7 @@
 {
   "format": 1,
   "date": "2027-01-01T07:14:54Z",
-  "hash": "daf0ede37d0dadaa68a751dadf781409d06385a56838265e2965ba722be617f7",
+  "hash": "cb1aca9bf94f79557117c44331ec021022e74048576114670312f21cecdb851a",
   "sources": [
     {"name": "pydantic/genai-prices", "url": "https://github.com/pydantic/genai-prices", "revision": "19f8440d4a0dec2bc491e441007e3bdc8b60721d", "sha256": "428bc728bcf9b3cb6088ce4db59e5d26035f01670bfc330118130e41fecf6d7d", "license": "MIT"},
     {"name": "rosetta overlay", "url": "crates/pricing/catalog/overlay.toml", "revision": "gen2", "sha256": "bd717841aa699b0210d1616f119589f117e60938c9380f260f6775dbff47005e", "license": "rosetta"},
@@ -1075,6 +1075,9 @@
     ]},
     {"provider": "google", "id": "gemini-live-1", "name": "gemini-live-1", "names": ["gemini-live-1"], "periods": [
       {"input": 750000, "output": 4500000, "cache_read": 37500}
+    ]},
+    {"provider": "google", "id": "gemini-nano-banana-3", "name": "gemini-nano-banana-3", "names": ["gemini-nano-banana-3"], "periods": [
+      {"input": 1500000, "output": 7500000}
     ]}
   ],
   "tiers": [
